@@ -80,7 +80,32 @@ export function resolveRunMode(env: NodeJS.ProcessEnv): RunMode {
  */
 export const ATTEMPT_ENV = 'TEAMAI_WORKFLOW_ATTEMPT';
 
-/** The variable that names who launched a tool's session: `workflow` for a step, `scorer` for a judge, or the {@link LaunchedBy} caller of one of teamai's own AI calls. */
+/**
+ * The attempt marker `env` carries as it is set, parsed or not, for a presence check or a message; undefined when unset
+ * or empty. `markedAttempt` in `workflow/attempt-marker.ts` parses it. Here, so the CLI entry checks it without loading
+ * the workflow store.
+ */
+export function attemptMarker(env: NodeJS.ProcessEnv): string | undefined {
+  return env[ATTEMPT_ENV] || undefined;
+}
+
+/**
+ * The variable set only in the process of a `command` step that the local driver, a skill driver's runner or a fleet
+ * member runs on its own machine (`commandStepEnv`), to the same `<run>/<attempt>` as {@link ATTEMPT_ENV}: the one
+ * process of an attempt whose shortcut command may run its own run as part of the step.
+ */
+export const STEP_COMMAND_ENV = 'TEAMAI_WORKFLOW_STEP_COMMAND';
+
+// The runtime protocol owns it, so a runtime's agent gets it as it gets RUN_DIR_ENV.
+export { WORKFLOW_DIR_ENV } from '@teamai/runtime-protocol';
+
+/**
+ * The variable every process of a run with no `teamai init` gets: the config file the run built for itself, which
+ * config detection reads in place of any config the process's directory has (`readEphemeralConfig` in `config.ts`).
+ */
+export const EPHEMERAL_CONFIG_ENV = 'TEAMAI_EPHEMERAL_CONFIG';
+
+/** The variable that names who launched a tool's session: `workflow` for a step, `confined` for a run confined to a directory, or the {@link LaunchedBy} caller of one of teamai's own AI calls. */
 export const LAUNCHED_BY_ENV = 'TEAMAI_LAUNCHED_BY';
 
 /**
@@ -125,12 +150,10 @@ const ForwardedSessionRunSchema = z
 export const readSessionRun = ForwardedSessionRunSchema.parse;
 
 /**
- * Who in teamai launched a tool's session, as `TEAMAI_LAUNCHED_BY` carries it: a workflow step, a scorer judge, or the
+ * Who in teamai launched a tool's session, as `TEAMAI_LAUNCHED_BY` carries it: a workflow step, a run confined to a directory, or the
  * module whose AI call started it.
  */
-export type LaunchedBy =
-  | 'workflow' | 'scorer'
-  | 'codebase' | 'deep-enrich' | 'enrich-with-ai' | 'import-local' | 'iwiki-dual' | 'import-mr' | 'recall-promote' | 'quality-update' | 'votes-judge';
+export type LaunchedBy = 'workflow' | 'confined' | 'answer';
 
 /** A tool launched by a workflow step, in the checkout whose pull record has key `checkout`. */
 export type Launch = { by: 'workflow'; tool: string; checkout: string };
@@ -182,7 +205,7 @@ export async function workflowLaunch(config: LocalConfig, tool: string): Promise
  * launched in, and its record holds one complete team delivery for that tool. That holds for any tool the launched one
  * starts there, so its pull cannot move the step's files; one the checkout was not delivered to gets its first delivery
  * at its next session outside the step. Anything else pulls, root seeding included, so a new worktree or a newly
- * enabled tool still gets the team's assets.
+ * enabled tool still gets the team's resources.
  */
 export async function launchHoldsCheckout(config: LocalConfig, launch: Launch): Promise<boolean> {
   const { teamDelivery } = await import('./pull.js');

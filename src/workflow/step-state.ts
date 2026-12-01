@@ -1,16 +1,17 @@
 import { z } from 'zod';
-import { AgentObservationSchema, UsedSchema } from '../agent-observation.js';
+import { AgentObservationSchema, ObservedEffortSchema, ObservedModelSchema, UsedSchema } from '../agent-observation.js';
 import { DriverSchema } from '../driver-identity.js';
 import { RunModeSchema } from '../launch-context.js';
 import { WorkOutcomeSchema } from '../outcomes.js';
-import { JudgeUsageSchema } from '../scorers/label.js';
-import type { TokenUsage } from '../tool-launch/stdout.js';
-import { PrUrlSchema } from './pr-url.js';
+import { ACCESS_LEVELS, CONFINED_LEVELS } from '@teamai/tool-core/launch';
+import { ConfinedUsageSchema, CostSchema, type TokenUsage } from '@teamai/tool-core/stdout';
+import { PrUrlSchema, type PrUrl } from './pr-url.js';
 import { LimitSchema, TurnLimitsSchema, UnenforcedSchema } from './requirements.js';
-import type { RunState, StepLease, WorkflowFailure } from './types.js';
+import type { LeasedConfined, RunState, StepLease, WorkflowFailure } from './types.js';
 import type { WorkspaceMode } from './workspace.js';
 
-const TokenUsageSchema: z.ZodType<TokenUsage> = z.object({
+/** The tokens an attempt spent, as its driver reports them. */
+export const TokenUsageSchema: z.ZodType<TokenUsage> = z.object({
   input: z.number().optional(),
   output: z.number().optional(),
   cachedInput: z.number().optional(),
@@ -48,10 +49,14 @@ export type SessionContinuation = z.infer<typeof SessionContinuationSchema>;
 
 const LeaseSessionSchema = SessionRefSchema.extend({ earlier: z.array(SessionRefSchema).optional() });
 
+/** What a confined lease's report is checked against: the tools it named and the level it asked for, at least. */
+const LeasedConfinedSchema = z.object({ level: z.enum(CONFINED_LEVELS), tools: z.array(z.string().min(1)).min(1) }) satisfies z.ZodType<LeasedConfined>;
+
 const LeaseSchema: z.ZodType<StepLease> = z.object({
   attempt: z.string(), revision: z.number(), driver: DriverSchema, session: LeaseSessionSchema.optional(),
   unenforced: z.array(UnenforcedSchema).optional(), expiresAt: z.string().optional(), leasedAt: z.string().optional(), runMode: RunModeSchema.optional(),
-  limits: TurnLimitsSchema.optional(),
+  runtime: z.string().optional(), limits: TurnLimitsSchema.optional(),
+  confined: LeasedConfinedSchema.optional(),
 });
 
 export const ChangesSchema = z.object({
@@ -71,6 +76,21 @@ export const ReadSchema = z.object({
 
 export type StepRead = z.infer<typeof ReadSchema>;
 
+/**
+ * What a driver reports of a step it ran confined to a directory, as it measured it: the tool, the model and effort it
+ * observed, the level the run reached, what the tool could do there, and what it spent.
+ */
+export const ConfinedRunReportSchema = z.object({
+  tool: z.string().min(1),
+  model: ObservedModelSchema.optional(),
+  effort: ObservedEffortSchema.optional(),
+  isolation: z.enum(CONFINED_LEVELS),
+  access: z.enum(ACCESS_LEVELS),
+  usage: ConfinedUsageSchema.optional(),
+});
+
+export type ConfinedRunReport = z.infer<typeof ConfinedRunReportSchema>;
+
 /** What a driver reports about the attempt that settled a step. */
 const report = {
   exitCode: z.number().optional(),
@@ -78,11 +98,13 @@ const report = {
   tool: z.string().optional(),
   model: z.string().optional(),
   session: z.string().optional(),
+  /** The session of the lease the attempt continued, as its driver reported it: absent when it started a new one. */
+  resumed: SessionRefSchema.optional(),
   tokens: TokenUsageSchema.optional(),
   /** Milliseconds around the tool launch only, as the driver measured it. */
   durationMs: z.number().int().nonnegative().optional(),
   /** What the tool stated the attempt cost, in its own unit. */
-  cost: JudgeUsageSchema.shape.cost,
+  cost: CostSchema.optional(),
   changes: ChangesSchema.optional(),
   read: ReadSchema.optional(),
   /**
@@ -98,10 +120,16 @@ const report = {
   unenforced: z.array(UnenforcedSchema).optional(),
   /** The run mode of the attempt's lease. Absent on passes settled before it was recorded, or whose driver sent none. */
   runMode: RunModeSchema.optional(),
+  /** The runtime of the driver definition the attempt ran on, or `host`, its host command slot (`StepLease.runtime`). */
+  runtime: z.string().optional(),
   /** What the attempt's own commands appended to its outcome file, such as a learning `contribute` recorded (#1387). */
   outcomes: z.array(WorkOutcomeSchema).optional().catch(undefined),
   /** The limit that ended the prompt's turn under `on_limit: end_turn`. */
   limit: LimitSchema.optional(),
+  /** What the run of a step confined to a directory measured. */
+  confined: ConfinedRunReportSchema.optional(),
+  /** The lines the step said as it ran, the last ones its report kept, which a shortcut of the run shows. */
+  progress: z.array(z.string()).optional(),
 };
 
 export const OutcomeSchema = z.enum(['success', 'failed', 'timeout', 'skipped', 'cancelled']);
@@ -109,11 +137,15 @@ export const OutcomeSchema = z.enum(['success', 'failed', 'timeout', 'skipped', 
 /** The outcome an expression reads of a settled step. */
 export type VisibleOutcome = z.infer<typeof OutcomeSchema>;
 
+/** The pull request a step with `deliver: pr` opened or took, which expressions read as `steps.<id>.pr`. */
+const PrSchema = z.object({ url: PrUrlSchema });
+
 const ResultsSchema = z.array(z.object({
   item: z.unknown().optional(),
   outcome: OutcomeSchema,
   outputs: z.unknown().optional(),
   branch: z.string().optional(),
+  pr: PrSchema.optional(),
 }));
 
 export type ItemResult = z.infer<typeof ResultsSchema>[number];
@@ -147,6 +179,7 @@ export const StepPassSchema = z.object({
   outputs: z.unknown().optional(),
   end: z.string().optional(),
   results: ResultsSchema.optional(),
+  pr: PrSchema.optional(),
   failure: FailureSchema.optional(),
   ...report,
   /** What the pass delivered once its agent succeeded, so a pass whose delivery failed or was cancelled is still the agent's success. */
@@ -162,6 +195,8 @@ export const ArchivedPassSchema = StepPassSchema.extend({
   step: z.string(),
   /** The step whose new pass archived this one, and that step's pass when it did. */
   within: z.object({ step: z.string(), pass: z.number().int() }).optional(),
+  /** The item of the fan-out instance the pass belongs to, which the instance's id alone does not say once it is gone. */
+  item: z.unknown().optional(),
 });
 
 export type ArchivedPass = z.infer<typeof ArchivedPassSchema>;
@@ -193,6 +228,7 @@ const settledFields = {
   outputs: z.unknown().optional(),
   end: z.string().optional(),
   results: ResultsSchema.optional(),
+  pr: PrSchema.optional(),
   settledAt: z.number().int().default(0),
   attempt: z.string().optional(),
   /** Kept once the step settles, so a retry of a failed delivery delivers the same branch again. */
@@ -230,7 +266,8 @@ const FailedSchema = StepBaseSchema.extend({
   status: z.literal('failed'), outcome: z.literal('failed').default('failed'), ...settledFields, failure: FailureSchema.optional(),
 });
 
-const SkippedSchema = StepBaseSchema.extend({ status: z.literal('skipped'), settledAt: z.number().int().default(0) });
+/** `message`: why the engine skipped the step. A run file written before every skip carried one may lack it. */
+const SkippedSchema = StepBaseSchema.extend({ status: z.literal('skipped'), settledAt: z.number().int().default(0), message: z.string().optional() });
 
 /** A step cancelled while it delivered keeps what its agent settled, as `delivering` holds it. */
 const CancelledSchema = StepBaseSchema.extend({ status: z.literal('cancelled'), ...settledFields, failure: FailureSchema });
@@ -328,8 +365,8 @@ export function resetIteration(state: StepState): void {
   delete state.iteration;
 }
 
-export function skip(state: StepState, settledAt: number): SkippedStep {
-  return become<SkippedStep>(state, { status: 'skipped', settledAt });
+export function skip(state: StepState, settledAt: number, message: string): SkippedStep {
+  return become<SkippedStep>(state, { status: 'skipped', settledAt, message });
 }
 
 /** A released lease returns the step to `pending` with nothing from the attempt. */
@@ -365,6 +402,32 @@ export function takeOver(step: StepCheckpoint, mode: WorkspaceMode | undefined):
   }
 }
 
+/**
+ * The attempt step `state` holds or last ran, whose work may have left something running: its lease's, or the one it kept
+ * once it settled. None for a step that ran nothing of its own: pending, waiting, a running workflow step, a skipped one.
+ */
+export function attemptOfStep(state: StepState): string | undefined {
+  switch (state.status) {
+    case 'leased':
+      return state.lease.attempt;
+    case 'delivering':
+    case 'succeeded':
+    case 'failed':
+    case 'cancelled':
+      return state.attempt;
+    case 'pending':
+    case 'waiting':
+    case 'running':
+    case 'skipped':
+      return undefined;
+    default: {
+      const unknown: never = state;
+
+      return unknown;
+    }
+  }
+}
+
 export function lease(state: StepState, held: StepLease): LeasedStep {
   return become<LeasedStep>(state, { status: 'leased', attempt: held.attempt, lease: held });
 }
@@ -390,11 +453,11 @@ export function startDelivery(state: StepState, settlement: Settlement<Succeeded
   return become<DeliveringStep>(state, { status: 'delivering', ...settlement, delivery });
 }
 
-/** A delivered step settles as its agent left it, at the revision the agent's report settled it. */
-export function delivered(state: DeliveringStep): SucceededStep {
+/** A delivered step settles as its agent left it, at the revision the agent's report settled it, with the pull request it delivered. */
+export function delivered(state: DeliveringStep, pr: PrUrl): SucceededStep {
   const { id: _id, status: _status, ...settlement } = state;
 
-  return succeed(state, settlement);
+  return succeed(state, { ...settlement, pr: { url: pr } });
 }
 
 /** The failure codes only delivery gives a step, always after its agent succeeded. */
@@ -443,24 +506,29 @@ export function stopAttempt(run: RunState, state: LeasedStep, now: string): void
   (run.stoppedAttempts ??= []).push({ attempt: state.attempt, step: state.id, driver: state.lease.driver, stoppedAt: now });
 }
 
-/** A leased or running step whose deadline passed fails with `timeout`. */
-export function timeOut(state: LeasedStep | RunningStep, failure: WorkflowFailure & { code: 'timeout' }, settledAt: number): FailedStep {
-  return become<FailedStep>(state, { status: 'failed', outcome: 'failed', settledAt, ...stoppedLease(state), message: failure.message, failure });
+/** A leased or running step whose deadline passed fails with `timeout`, keeping `results` when it keeps any (`keptResults`). */
+export function timeOut(state: LeasedStep | RunningStep, failure: WorkflowFailure & { code: 'timeout' }, settledAt: number, results?: ItemResult[]): FailedStep {
+  return become<FailedStep>(state, { status: 'failed', outcome: 'failed', settledAt, ...stoppedLease(state), ...results && { results }, message: failure.message, failure });
 }
 
 /**
  * An open step is cancelled before it settles. A leased one keeps the attempt it no longer settles, and what it did not
- * enforce. A delivering one keeps what its agent settled, and what it delivered, since its agent succeeded whatever
+ * enforce; a running one, `results` when it keeps any (`keptResults`). A delivering one keeps what its agent settled, and what it delivered, since its agent succeeded whatever
  * becomes of the delivery.
  */
-export function cancel(state: StepIn<'pending' | 'waiting' | 'leased' | 'running' | 'delivering'>, failure: WorkflowFailure, settledAt: number): CancelledStep {
+export function cancel(state: StepIn<'pending' | 'waiting' | 'leased' | 'running' | 'delivering'>, failure: WorkflowFailure, settledAt: number, results?: ItemResult[]): CancelledStep {
   if (state.status === 'delivering') {
     const { id: _id, status: _status, ...settlement } = state;
 
     return become<CancelledStep>(state, { ...settlement, status: 'cancelled', failure });
   }
 
-  return become<CancelledStep>(state, { status: 'cancelled', settledAt, ...stoppedLease(state), failure });
+  return become<CancelledStep>(state, { status: 'cancelled', settledAt, ...stoppedLease(state), ...results && { results }, failure });
+}
+
+/** Whether `state` was ever leased: it holds an attempt, settled with one, or a pass of it did. */
+export function wasLeased(state: StepState): boolean {
+  return ('attempt' in state && state.attempt !== undefined) || (state.passes ?? []).some((pass) => pass.attempt !== undefined);
 }
 
 /** The current pass of a settled step, as `passes` keeps it once a loop runs the step again; undefined while it has not settled. */
@@ -639,7 +707,7 @@ export function stopWhere(run: RunState, under: (id: string) => boolean, failure
       case 'pending':
       case 'waiting':
         if (run.finalizing) cancel(state, failure, settledAt);
-        else skip(state, settledAt);
+        else skip(state, settledAt, `Step "${state.id}" was skipped before it started: ${failure.message}`);
         break;
       case 'running':
       case 'delivering':

@@ -1,16 +1,19 @@
+import type { ChildProcess } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import crossSpawn from 'cross-spawn';
+import { spawnCommand } from '@teamai/shared/exec';
 import semver from 'semver';
 import { z } from 'zod';
-import { desktopCodexBinaries } from './codex-desktop.js';
 import { getCurrentVersion } from './package-info.js';
-import type { CodexBuild, CodexBuildSkew, JsonValue } from './types.js';
-import { JsonValueSchema, JsonObjectSchema } from './types.js';
-import { probeBinary } from './utils/exec.js';
-import { lenientList } from './utils/json.js';
-import { log } from './utils/logger.js';
-import { findOnPath } from './utils/lookpath.js';
+import { CODEX_TOOL_ID, type CodexBuild, type CodexBuildSkew } from './types.js';
+import { execCommand, probeBinary } from '@teamai/shared/exec';
+import { lenientList, type JsonValue, JsonValueSchema, JsonObjectSchema } from '@teamai/shared/json';
+import { log } from '@teamai/shared/log';
+import { findOnPath } from '@teamai/shared/lookpath';
+import { isBareCommandName } from '@teamai/shared/cli-path';
+import { signalChild, signalGroup, signalPid } from '@teamai/shared/process-group';
 
 /**
  * Trusting what teamai writes into Codex (#955).
@@ -31,6 +34,8 @@ export type CodexTrust = (
   | { kind: 'disabled' }
   /** No Codex build: no `codex` on PATH and no desktop app. */
   | { kind: 'unavailable'; reason: string }
+  /** A team instance of Codex whose command no one accepted here: only that command trusts its hooks, so none ran. */
+  | { kind: 'unaccepted'; tool: string }
   /** The app-server failed, timed out, or did not load a requested hook. */
   | { kind: 'failed'; reason: string }
 ) & CodexBuildComparison;
@@ -45,9 +50,19 @@ interface CodexBuildComparison {
   uncompared?: CodexBuild[];
 }
 
-export interface CodexHookTrustRequest {
-  /** The Codex home teamai wrote to (`CODEX_HOME` for the app-server). */
+/**
+ * The Codex an app-server call starts: in `codexHome` (its `CODEX_HOME`), the first of `commands` that is on PATH, or
+ * without `commands` the newest of Codex's own builds (`codex` on PATH, then the desktop apps).
+ */
+export interface CodexAt {
   codexHome: string;
+  /** A Codex instance's own accepted command, which hashes the hooks as that build does. */
+  commands?: readonly string[];
+  /** The Codex instance whose own command runs, which starts in `codexHome` through its own variable too; Codex's builds when absent. */
+  tool?: string;
+}
+
+export interface CodexHookTrustRequest extends CodexAt {
   /** Directory whose hook layers are listed. */
   cwd: string;
   /** Exact generated entries, with Codex's file/event/position key; Codex on Windows lists an entry by its `commandWindows`. */
@@ -88,20 +103,23 @@ function canonical(file: string): string {
 
 /** A Codex binary that exists, with the command that starts it and its stat identity. */
 interface CodexCandidate {
-  /** Bare `codex` for the PATH hit, so cross-spawn resolves the Windows `codex.cmd` shim. */
+  /** Bare `codex` for the PATH hit, so spawnCommand resolves the Windows `codex.cmd` shim. */
   command: string;
   path: string;
   identity: string;
 }
 
-/** `codex` on PATH first (it wins a version tie), then the desktop builds. Stat only, no spawn. */
-function codexBuildCandidates(): CodexCandidate[] {
-  const onPath = findOnPath('codex');
+/** `commands`, else `codex` on PATH first (it wins a version tie), then the desktop builds. Stat only, no spawn. */
+async function codexBuildCandidates(commands?: readonly string[]): Promise<CodexCandidate[]> {
+  // The launch registry loads every family's launch profiles: here, where first used, not in every command that imports this module.
+  const { executablesOf } = await import('./launch-registry.js');
 
-  const found = [
-    ...(onPath ? [{ command: 'codex', path: onPath }] : []),
-    ...desktopCodexBinaries().map((binary) => ({ command: binary, path: binary })),
-  ];
+  const found = (commands ?? executablesOf('codex')).flatMap((command) => {
+    if (!isBareCommandName(command)) return [{ command, path: command }];
+    const onPath = findOnPath(command);
+
+    return onPath ? [{ command, path: onPath }] : [];
+  });
 
   const seen = new Set<string>();
 
@@ -125,14 +143,53 @@ function codexBuildCandidates(): CodexCandidate[] {
  * fingerprint: an added, removed, or updated build can change which one
  * answers and how it hashes a hook. Stat only, so a cached pull runs no binary.
  */
-export function codexBuildsIdentity(): string {
-  return codexBuildCandidates().map((c) => c.identity).join('\0\0');
+export async function codexBuildsIdentity(commands?: readonly string[]): Promise<string> {
+  return (await codexBuildCandidates(commands)).map((c) => c.identity).join('\0\0');
 }
 
 async function probeCodexVersion(command: string): Promise<string | null> {
-  const printed = /codex-cli\s+(\S+)/.exec(await probeBinary(command))?.[1];
+  // `codex --version` first sets up its arg0 helpers under $CODEX_HOME/tmp; a throwaway home keeps the member's as it was.
+  const codexHome = await mkdtemp(path.join(os.tmpdir(), 'teamai-codex-version-'));
+  const { toolCommandEnv } = await import('./launch-registry.js');
+  const env = { ...process.env, ...toolCommandEnv(CODEX_TOOL_ID, { kind: 'at', dir: codexHome }) };
 
-  return printed ? semver.valid(printed) : null;
+  try {
+    const printed = /codex-cli\s+(\S+)/.exec(await probeBinary(command, ['--version'], (binary, args, options) => execCommand(binary, args, { ...options, env })))?.[1];
+
+    return printed ? semver.valid(printed) : null;
+  } finally {
+    await rm(codexHome, { recursive: true, force: true });
+  }
+}
+
+const probedVersions = new Map<string, Promise<string | null>>();
+
+/** One `--version` per build identity in a process: the hook form and the trust pass ask the same builds. */
+function codexVersionOf(candidate: CodexCandidate): Promise<string | null> {
+  let version = probedVersions.get(candidate.identity);
+
+  if (!version) {
+    version = probeCodexVersion(candidate.command);
+    probedVersions.set(candidate.identity, version);
+  }
+
+  return version;
+}
+
+/**
+ * The lowest version among the Codex builds that read the member's Codex hook file, or
+ * null when none is found or any build's version cannot be read, so a caller
+ * gating on a floor never guesses for an unknown build.
+ */
+export async function oldestCodexBuildVersion(): Promise<string | null> {
+  const builds = await Promise.all((await codexBuildCandidates()).map(async (c) => ({ path: c.path, version: await codexVersionOf(c) })));
+
+  log.debug(`Codex builds for the hook form: ${builds.map((b) => `${b.path} → "${b.version ?? ''}"`).join(', ') || 'none'}`);
+  const known = builds.flatMap((b) => (b.version === null ? [] : [b.version]));
+
+  if (known.length === 0 || known.length !== builds.length) return null;
+
+  return [...known].sort(semver.compare)[0] ?? null;
 }
 
 type ResolvedCodexBuild = {
@@ -147,8 +204,8 @@ let resolved: { identity: string; build: Promise<ResolvedCodexBuild | null> } | 
  * unparseable version ranking lowest and a tie keeping candidate order. A lone
  * candidate is used without a probe. Memoized while the candidates are unchanged.
  */
-function resolveCodexBuild(): Promise<ResolvedCodexBuild | null> {
-  const candidates = codexBuildCandidates();
+async function resolveCodexBuild(commands?: readonly string[]): Promise<ResolvedCodexBuild | null> {
+  const candidates = await codexBuildCandidates(commands);
   const identity = candidates.map((c) => c.identity).join('\0\0');
 
   if (resolved?.identity !== identity) resolved = { identity, build: pickCodexBuild(candidates) };
@@ -158,7 +215,7 @@ function resolveCodexBuild(): Promise<ResolvedCodexBuild | null> {
 
 async function pickCodexBuild(candidates: CodexCandidate[]): Promise<ResolvedCodexBuild | null> {
   if (candidates.length <= 1) return candidates[0] ? { command: candidates[0].command } : null;
-  const probed = await Promise.all(candidates.map(async (c) => ({ ...c, version: await probeCodexVersion(c.command) })));
+  const probed = await Promise.all(candidates.map(async (c) => ({ ...c, version: await codexVersionOf(c) })));
 
   const [chosen, ...rest] = [...probed].sort((a, b) => {
     if (a.version === null || b.version === null) return Number(a.version === null) - Number(b.version === null);
@@ -187,7 +244,7 @@ async function compareCodexBuilds(
 
   const compared = await Promise.all(versions.others.map(async (other) => ({
     codex: { path: other.path, version: other.version },
-    theirs: await withCodexBuild(req.codexHome, other.command, async (server) => hashes(await listHooks(server, req.cwd))),
+    theirs: await withCodexBuild({ codexHome: req.codexHome, command: other.command }, async (server) => hashes(await listHooks(server, req.cwd))),
   })));
 
   const others = compared.flatMap(({ codex, theirs }) =>
@@ -239,11 +296,16 @@ class AppServerError extends Error {
   }
 }
 
-async function openAppServer(codexHome: string, command: string): Promise<AppServer> {
-  const child = crossSpawn(command, ['app-server'], {
-    env: { ...process.env, CODEX_HOME: codexHome },
+async function openAppServer(codexHome: string, command: string, tool: string): Promise<AppServer> {
+  // A group of its own on POSIX, so closing it also stops what it started, such as a plugin fetch still running.
+  const isGrouped = process.platform !== 'win32';
+  const { toolCommandEnv } = await import('./launch-registry.js');
+
+  const child = spawnCommand(command, ['app-server'], {
+    env: { ...process.env, ...toolCommandEnv(tool, { kind: 'at', dir: codexHome }) },
     stdio: ['pipe', 'pipe', 'ignore'],
     windowsHide: true,
+    detached: isGrouped,
   });
 
   const pending = new Map<number, { method: string; resolve: (v: JsonValue | undefined) => void; reject: (e: Error) => void }>();
@@ -325,7 +387,7 @@ async function openAppServer(codexHome: string, command: string): Promise<AppSer
     close() {
       fail(new AppServerError('closed'));
       child.stdin?.end();
-      child.kill();
+      stopAppServer(child, isGrouped);
     },
   };
 
@@ -340,28 +402,43 @@ async function openAppServer(codexHome: string, command: string): Promise<AppSer
   }
 }
 
+/**
+ * Stops the app-server `child` and, when `isGrouped`, every process of the group it leads. While any process of that
+ * group lives, POSIX gives no process its id; once the server is reaped, a process holding its pid is a later one, which
+ * may lead a later group of that id, so the group is left alone. On Windows only the process teamai started is signalled.
+ */
+function stopAppServer(child: ChildProcess, isGrouped: boolean): void {
+  const { pid } = child;
+  const isReaped = child.exitCode !== null || child.signalCode !== null;
+  const mayStopGroup = isGrouped && pid !== undefined && !(isReaped && signalPid(pid, 0) !== 'gone');
+
+  if (mayStopGroup && signalGroup(pid, 'SIGTERM') === 'sent') return;
+  signalChild(child);
+}
+
 type AppServerFailure = { kind: 'unavailable'; reason: string } | { kind: 'failed'; reason: string };
 
 async function withAppServer<T>(
-  codexHome: string,
+  { codexHome, commands, tool }: CodexAt,
   run: (server: AppServer, build: ResolvedCodexBuild) => Promise<T>,
 ): Promise<T | AppServerFailure> {
-  const build = await resolveCodexBuild();
+  const build = await resolveCodexBuild(commands);
 
-  if (!build) return { kind: 'unavailable', reason: 'codex is not on PATH and no Codex desktop app is installed' };
+  if (!build) {
+    return { kind: 'unavailable', reason: commands === undefined ? 'codex is not on PATH and no Codex desktop app is installed' : `${commands.join(', ') || 'no command'} is not on PATH` };
+  }
 
-  return withCodexBuild(codexHome, build.command, (server) => run(server, build));
+  return withCodexBuild({ codexHome, command: build.command, tool }, (server) => run(server, build));
 }
 
 async function withCodexBuild<T>(
-  codexHome: string,
-  command: string,
+  { codexHome, command, tool = CODEX_TOOL_ID }: { codexHome: string; command: string; tool?: string },
   run: (server: AppServer) => Promise<T>,
 ): Promise<T | AppServerFailure> {
   let server: AppServer | null = null;
 
   try {
-    server = await openAppServer(codexHome, command);
+    server = await openAppServer(codexHome, command, tool);
 
     return await run(server);
   } catch (e) {
@@ -423,10 +500,10 @@ async function ensureProjectTrusted(server: AppServer, project: string, onWritte
  * Codex reads its `.codex/` layer (hooks, MCP servers). A project the member
  * marked untrusted is left as it is.
  */
-export async function trustCodexProject(req: { codexHome: string; project: string }): Promise<CodexTrust> {
+export async function trustCodexProject(req: CodexAt & { project: string }): Promise<CodexTrust> {
   const project = canonical(req.project);
 
-  return withAppServer(req.codexHome, async (server): Promise<CodexTrust> => {
+  return withAppServer(req, async (server): Promise<CodexTrust> => {
     const level = await ensureProjectTrusted(server, project);
 
     return level === 'trusted'
@@ -436,12 +513,12 @@ export async function trustCodexProject(req: { codexHome: string; project: strin
 }
 
 /** Remove a recorded trust grant only while it still contains exactly what teamai wrote. */
-export async function removeOwnedCodexProjectTrust(req: { codexHome: string; project: string }): Promise<
+export async function removeOwnedCodexProjectTrust(req: CodexAt & { project: string }): Promise<
   { kind: 'removed' | 'kept' } | AppServerFailure
 > {
   const project = canonical(req.project);
 
-  return withAppServer(req.codexHome, async (server) => {
+  return withAppServer(req, async (server) => {
     const projects = ProjectsReadSchema.parse(await server.request('config/read', {}));
 
     if (!OwnedProjectTrustSchema.safeParse(projects[project]).success) return { kind: 'kept' as const };
@@ -471,12 +548,28 @@ function hookIds(hook: CodexHookTrustRequest['hooks'][number]): string[] {
 }
 
 /** Where `hooks/list` puts the first cwd's hooks; a reply without them lists none. */
-const HooksListReplySchema = z.object({ data: z.tuple([z.object({ hooks: JsonValueSchema })], JsonValueSchema) });
+const HooksListReplySchema = z.object({
+  data: z.tuple([z.object({ hooks: JsonValueSchema, errors: JsonValueSchema.optional() })], JsonValueSchema),
+});
+
+/** The messages of the config errors `hooks/list` reports for a cwd; entries without a string message are skipped. */
+const ListErrorMessagesSchema = z
+  .array(z.object({ message: z.string() }).transform((e) => e.message).catch(''))
+  .catch([])
+  .transform((messages) => messages.filter((m) => m !== ''));
 
 async function listHooks(server: AppServer, cwd: string): Promise<HookInfo[]> {
   const listed = HooksListReplySchema.safeParse(await server.request('hooks/list', { cwds: [canonical(cwd)] }));
 
-  if (!listed.success || listed.data.data[0].hooks === null) return [];
+  if (!listed.success) return [];
+
+  // Codex answers with no hooks and `errors` when it cannot load its config for the cwd. That says nothing
+  // about trust, so report the Codex error instead of letting every hook read as "not loaded".
+  const errors = ListErrorMessagesSchema.parse(listed.data.data[0].errors);
+
+  if (errors.length > 0) throw new AppServerError(`Codex could not load its config for ${cwd}: ${errors.join('; ')}`);
+
+  if (listed.data.data[0].hooks === null) return [];
   // A hook with another handler, such as `mcp_tool`, is listed without a command; teamai writes none of those.
   const hooks = lenientList(HookInfoSchema).safeParse(listed.data.data[0].hooks);
 
@@ -494,7 +587,7 @@ export async function trustCodexHooks(req: CodexHookTrustRequest): Promise<Codex
   const wanted = new Set(req.hooks.flatMap(hookIds));
   const project = req.project ? canonical(req.project) : undefined;
 
-  return withAppServer(req.codexHome, async (server, build): Promise<CodexTrust> => {
+  return withAppServer(req, async (server, build): Promise<CodexTrust> => {
     const level = project ? await ensureProjectTrusted(server, project, req.onProjectTrusted) : undefined;
     const listed = await listHooks(server, req.cwd);
     const builds = await compareCodexBuilds(req, listed, build);
@@ -546,19 +639,19 @@ function hasApprovalState(hook: HookInfo): boolean {
  * `write` runs even when Codex cannot be asked.
  */
 export async function keepCodexHookTrust(
-  req: { codexHome: string; cwd: string; file: string },
+  req: CodexAt & { cwd: string; file: string },
   retained: ReadonlyMap<string, string>,
   write: () => Promise<void>,
 ): Promise<CodexTrust> {
   const file = canonical(req.file);
-  const before = await withAppServer(req.codexHome, async (server) => hooksByKey(await listHooks(server, req.cwd), file));
+  const before = await withAppServer(req, async (server) => hooksByKey(await listHooks(server, req.cwd), file));
   await write();
 
   if (!(before instanceof Map)) return before;
 
   if (![...before.values()].some(hasApprovalState)) return { kind: 'trusted', hooks: 0 };
 
-  return withAppServer(req.codexHome, async (server): Promise<CodexTrust> => {
+  return withAppServer(req, async (server): Promise<CodexTrust> => {
     const toTrust: HookInfo[] = [];
     const edits: Array<{ keyPath: string; value: JsonValue; mergeStrategy: 'upsert' | 'replace' }> = [];
     const after = hooksByKey(await listHooks(server, req.cwd), file);
@@ -619,7 +712,7 @@ export async function keepCodexHookTrust(
  * a worktree whose `.codex/` does not exist yet). Writes nothing.
  */
 export async function readCodexHookTrust(req: Omit<CodexHookTrustRequest, 'project'>): Promise<CodexHookTrustReport> {
-  return withAppServer(req.codexHome, async (server, build): Promise<CodexHookTrustReport> => {
+  return withAppServer(req, async (server, build): Promise<CodexHookTrustReport> => {
     const listed = await listHooks(server, req.cwd);
     const statuses = new Map(listed.map((h) => [hookId(h.sourcePath, h.command, h.key), h.trustStatus]));
 

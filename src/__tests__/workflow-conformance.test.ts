@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { DRIVER_PROFILES, DRIVERS_UNDER_TEST, JUDGE_PROFILES, runConformanceScenario, speaksAsDriverUnderTest, type ConformanceClient } from '../workflow/conformance-interpreter.js';
+import { DRIVER_PROFILES, PROFILES_UNDER_TEST, profileLacks, runConformanceScenario, speaksAsDriverUnderTest, type ConformanceClient } from '../workflow/conformance-interpreter.js';
 import { benchmarkConformanceScenarios } from '../benchmark/conformance.js';
 import { workflowConformanceScenarios } from '../workflow/conformance/run.js';
 import { RunIdSchema } from '../workflow/store.js';
@@ -21,8 +21,15 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-describe.each(DRIVERS_UNDER_TEST)('workflow protocol conformance in process as %s', (profile) => {
+describe.each(PROFILES_UNDER_TEST)('workflow protocol conformance in process as %s', (profile) => {
   for (const scenario of SCENARIOS) {
+    const lacks = profileLacks(profile, scenario);
+
+    if (lacks !== undefined) {
+      it.skip(`${scenario.name} (${profile} lacks ${lacks})`, () => undefined);
+      continue;
+    }
+
     it(scenario.name, async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-workflow-conformance-'));
       dirs.push(root);
@@ -42,7 +49,8 @@ describe('a protocol scenario that does not speak as the driver under test', () 
 
   it.each(independent.map((scenario) => [scenario.name, scenario] as const))('makes the same calls under every profile: %s', async (_name, scenario) => {
     const calls: Record<string, unknown> = {};
-    for (const profile of DRIVERS_UNDER_TEST) {
+    const profiles = PROFILES_UNDER_TEST.filter((profile) => profileLacks(profile, scenario) === undefined);
+    for (const profile of profiles) {
       vi.useRealTimers();
       vi.unstubAllEnvs();
       const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-workflow-conformance-'));
@@ -62,7 +70,7 @@ describe('a protocol scenario that does not speak as the driver under test', () 
       await runConformanceScenario(scenario, { ...runner, client: sending, expect }, profile);
       calls[profile] = normalized(sent, places);
     }
-    expect(calls).toEqual(Object.fromEntries(DRIVERS_UNDER_TEST.map((profile) => [profile, calls[DRIVERS_UNDER_TEST[0]]])));
+    expect(calls).toEqual(Object.fromEntries(profiles.map((profile) => [profile, calls[PROFILES_UNDER_TEST[0]]])));
   });
 });
 
@@ -90,15 +98,13 @@ Judge the work.
 `;
 
 describe('the skill conformance profiles', () => {
-  it('declare on next and score --next what the skill driver declares', async () => {
+  it('declare on next what the skill driver declares', async () => {
     const nexts: unknown[] = [];
-    const scores: unknown[] = [];
     const harness = await skillHarness({ review: SCORED }, {
       scorers: { quality: QUALITY },
       client: (client) => ({
         ...client,
         next: async (run, body, options) => { nexts.push(body); return client.next(run, body, options); },
-        scoreNext: async (body) => { scores.push(body); return client.scoreNext(body); },
       }),
     });
     dirs.push(harness.root);
@@ -125,8 +131,5 @@ describe('the skill conformance profiles', () => {
     const skill = DRIVER_PROFILES.skill;
     expect(nexts.length).toBeGreaterThan(0);
     expect(declared(nexts)).toEqual(nexts.map(() => ({ kind: skill.kind, can: skill.can, run: undefined })));
-    const judging = JUDGE_PROFILES.skill;
-    expect(scores.length).toBeGreaterThan(0);
-    expect(declared(scores)).toEqual(scores.map(() => ({ kind: DRIVER_PROFILES[judging.as].kind, can: { judge: judging.judge }, run: judging.ownRun ? run : undefined })));
   });
 });

@@ -6,23 +6,24 @@
  * through `host`, and paths are joined in the host's flavor, so a Linux test
  * can resolve a Windows member's paths.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { MCP_SERVER_KEY } from './resources/mcp-format.js';
 import { SESSION_PLATFORM_FACTS, type SessionPlatform, type StoredSessionPlatform } from './session-flow/adapters/platform-facts.js';
+import { TOOLS, type ToolId } from './tools.js';
+import { type Activation, type BlocksFile, type BlocksHeader, type ChannelProbe, type FirstExistingRead, type HomeRead, type HookAdapter, type HookAdapterId, type HookFormat, type HookSettings, type McpProject, type McpUser, type ProjectRead, type ReadGateKind, type RunTime, type SkillReads, type RunTimeVia } from '@teamai/tool-core/definition';
+import { baseToolOf, channelsOf, installGateOf, isToolId, hasDefaultHomeLeftovers, mcpScopeFor, toolOf, toolRootsKeyOf } from './tool-registry.js';
+import { instanceReadPath } from './tool-instances.js';
 import {
-  channelsOf, installGateOf, isToolId, hasDefaultHomeLeftovers, TOOLS,
-  type Activation, type BlocksFile, type BlocksHeader, type ChannelProbe, type FirstExistingRead, type HomeRead, type HookAdapter,
-  type HookAdapterId, type HookFormat, type HookSettings, type McpProject, type McpUser, type ProjectRead, type ReadGateKind, type RunTime, type SkillReads,
-  type RunTimeVia, type ToolId,
-} from './tools.js';
-import {
-  DEFAULT_TOOL_PATHS, isAgentExcluded, isGitExcludeEnabled, isSelfMode, recordedToolRootDir, resolveBaseDir, scopedToolPaths, toolGateRoot,
-  WORKBUDDY_NEW_GENERATION_ROOT, WORKBUDDY_TOOL_ID, WORKBUDDY_TOOL_ROOT,
+  CODEX_TOOL_ID, CURSOR_CONFIG_TOOL_ID, CURSOR_DATA_TOOL_ID,
+  DEFAULT_TOOL_PATHS, isAgentExcluded, isGitExcludeEnabled, isSelfMode, recordedToolHomeDir, resolveBaseDir, scopedToolPaths, toolGateRoot, toolPathRoots,
+  workbuddyLaunchedFrom,
+  WORKBUDDY_AI_ROOT, WORKBUDDY_LIVE_ROOT_LEAVES, WORKBUDDY_TOOL_ID, WORKBUDDY_TOOL_ROOT,
   type HomePaths, type LocalConfig, type Scope, type TeamaiConfig,
 } from './types.js';
-import { absoluteOn, defaultToolHome, homeRoot, movedToolHome, realHost, toolHome, type Host } from './tool-home.js';
+import { absoluteOn, defaultToolHome, movedToolHome, realHost, toolHome, toolHomeOf, type Host } from './tool-home.js';
 import { openclawTeamHookPluginIn, resolveOpenclawConfigPath, resolveOpenclawWorkspace, type OpenclawWorkspace } from './openclaw-home.js';
 import { hasWorkspaceChildren } from './workspace-children.js';
 
@@ -51,6 +52,14 @@ export type Install = {
     readonly keepsKnowledgeInside: boolean;
   }
 );
+
+/** Where teamai delivers: the scope, the team config's tool paths, its instances' included (`withToolInstances`), and the member's tool roots. */
+export type DeliveryPlace = Pick<Install, 'scope' | 'toolPaths' | 'toolRoots'>;
+
+/** The `DeliveryPlace` of the member's config `local` under the team config `team`. */
+export function deliveryPlaceOf(team: Pick<TeamaiConfig, 'toolPaths'>, local: Pick<LocalConfig, 'scope' | 'toolRoots'>): DeliveryPlace {
+  return { scope: local.scope, toolPaths: team.toolPaths, toolRoots: local.toolRoots ?? {} };
+}
 
 /** The one parse of the config shapes into an `Install`; a project config without its root throws `resolveBaseDir`'s error. */
 export function installOf(
@@ -87,6 +96,13 @@ export function installOf(
 
 /** Resources `locate` answers for. */
 export type Resource = 'skills' | 'rules' | 'blocks' | 'agents' | 'mcp' | 'hooks' | 'sessions';
+
+/**
+ * The WorkBuddy surfaces whose path is a leaf under the app's live data root
+ * (#1273). Hooks are absent on purpose: they still land in `.workbuddy/`, so
+ * probing the live root for them would report a delivery the member never got.
+ */
+const LIVE_WORKBUDDY_ROOT_RESOURCES: ReadonlySet<Resource> = new Set(['skills', 'rules', 'blocks', 'agents', 'mcp']);
 
 /** The resources that carry knowledge, rather than a channel the member's roles grant or a session store. */
 export const KNOWLEDGE_RESOURCES = ['skills', 'rules', 'blocks', 'agents'] as const satisfies readonly Resource[];
@@ -148,7 +164,7 @@ export type Read = {
 export type Gate =
   | { readonly kind: 'selected'; readonly met: boolean }
   | { readonly kind: 'installed'; readonly probe: string; readonly met: boolean }
-  /** OpenClaw's instruction files: an openclaw.json teamai cannot parse may name another workspace (#946). */
+  /** OpenClaw's instruction files: an openclaw.json that does not parse may name another workspace (#946). */
   | { readonly kind: 'readable-config'; readonly file: string; readonly met: boolean };
 
 /**
@@ -311,8 +327,48 @@ const LOCATORS: Locators = {
   sessions: locateSessions,
 };
 
+type Walk = {
+  readonly host: Host;
+  readonly answers: { readonly [R in Resource]: Map<string, Promise<Location<R>>> };
+  readonly toolPathsKeys: WeakMap<Install['toolPaths'], string>;
+};
+
+const walks = new AsyncLocalStorage<Walk>();
+
+/**
+ * Runs `walk` with `locate` answering each tool, resource and install once, on `host` as the walk first saw it: for a
+ * walk that asks again for every item and whose writes change no answer but that of a tool writing the same copies.
+ * A caller that passes its own host still asks.
+ */
+export function locatingOnce<T>(walk: () => Promise<T>, host: Host = realHost()): Promise<T> {
+  const answers = { skills: new Map(), rules: new Map(), blocks: new Map(), agents: new Map(), mcp: new Map(), hooks: new Map(), sessions: new Map() };
+
+  return walks.run({ host, answers, toolPathsKeys: new WeakMap() }, walk);
+}
+
+function installKey(install: Install, walk: Walk): string {
+  let toolPaths = walk.toolPathsKeys.get(install.toolPaths);
+
+  if (toolPaths === undefined) walk.toolPathsKeys.set(install.toolPaths, toolPaths = JSON.stringify(install.toolPaths));
+
+  return JSON.stringify({ ...install, toolPaths });
+}
+
 /** Where `tool` takes `resource` on `host` under `install`. */
-export async function locate<R extends Resource>(tool: string, resource: R, install: Install, host: Host = realHost()): Promise<Location<R>> {
+export async function locate<R extends Resource>(tool: string, resource: R, install: Install, host?: Host): Promise<Location<R>> {
+  const walk = host === undefined ? walks.getStore() : undefined;
+
+  if (walk === undefined) return locateOn(tool, resource, install, host ?? realHost());
+  const answers = walk.answers[resource];
+  const key = `${tool}\n${installKey(install, walk)}`;
+  let answer = answers.get(key);
+
+  if (answer === undefined) answers.set(key, answer = locateOn(tool, resource, install, walk.host));
+
+  return answer;
+}
+
+async function locateOn<R extends Resource>(tool: string, resource: R, install: Install, host: Host): Promise<Location<R>> {
   const location = await LOCATORS[resource](tool, install, host);
 
   if (install.scope !== 'project' || !install.keepsKnowledgeInside || !isKnowledgeResource(resource)) return location;
@@ -520,20 +576,50 @@ type Roots = {
 /** `relative`, a `$HOME`-relative path, re-rooted in `tool`'s home where it falls under the home's root, which a recorded or env move relocates. */
 function underToolHome(tool: string, relative: string, host: Host): string {
   const p = host.path;
+  const home = toolHomeOf(tool, host);
 
-  if (isToolId(tool)) {
-    const root = homeRoot(tool);
-
-    if (relative === root || relative.startsWith(`${root}/`)) return p.join(toolHome(tool, host), ...relative.slice(root.length + 1).split('/'));
-  }
+  if (home && (relative === home.root || relative.startsWith(`${home.root}/`))) return p.join(home.dir, ...relative.slice(home.root.length + 1).split('/'));
 
   return p.join(host.home, ...relative.split('/'));
 }
 
+
+/**
+ * The roots a recorded root of `tool` moves: every root its configured paths
+ * hang off, and its shipped default, which `applyToolRoots` adds for a team that
+ * moved paths the default still names (#1886). An instance inherits the roots of
+ * the tool it extends, since its reads are that tool's (#1886).
+ */
+function rootsRecordedRootMoves(tool: string, toolPaths: ToolPaths | undefined): Set<string> {
+  const resolved = toolOf(tool);
+  const shipped = resolved === undefined ? undefined : DEFAULT_TOOL_PATHS[resolved.base];
+  const own = toolPaths ?? (resolved?.instance?.kind === 'instance' ? undefined : shipped);
+
+  return new Set([...(own ? toolPathRoots(own) : []), ...(shipped ? toolPathRoots(shipped) : [])]);
+}
+
+/**
+ * The agents directory teamai writes `tool`'s files to at `place`, as `locate` gives it: in a project the tool's agents
+ * path, every tool's joined to the one project root, and for the member that path under the tool's home.
+ */
+export function agentsDirAt(tool: string, place: DeliveryPlace, host: Host = realHost()): string | null {
+  if (place.scope === 'project') return place.toolPaths[tool]?.agents ?? null;
+
+  // Which tools are selected and whether git excludes the copies take no part in where they land.
+  return rootsOf(tool, { ...place, scope: 'user', agents: {}, gitExclude: false }, host).configured('agents');
+}
+
 function rootsOf(tool: string, install: Install, host: Host): Roots {
   const p = host.path;
-  const at: HomePaths = { home: host.home, path: p };
-  const known = isToolId(tool) ? tool : undefined;
+
+  const at: HomePaths = {
+    home: host.home,
+    path: p,
+    readTextNow: (file) => host.readTextNow(file),
+    existsNow: (file) => host.existsNow(file),
+  };
+
+  const instance = toolOf(tool)?.instance;
   const base = install.scope === 'user' ? host.home : install.projectRoot;
 
   const paths = install.scope === 'user'
@@ -541,11 +627,42 @@ function rootsOf(tool: string, install: Install, host: Host): Roots {
     : install.toolPaths[tool];
 
   const join = (root: string, relative: string): string => p.join(root, ...relative.split('/'));
-  const home = known === undefined ? undefined : { root: homeRoot(known), dir: toolHome(known, host) };
+  const home = toolHomeOf(tool, host);
   const underHome = (relative: string): string => underToolHome(tool, relative, host);
 
-  const relocated = (relative: string): string =>
-    scopedToolPaths({ toolPaths: { [tool]: { skills: relative } } }, { scope: 'user', toolRoots: install.toolRoots }, at)[tool]?.skills ?? relative;
+  // A declared read follows a recorded root only when it hangs off one of the
+  // tool's own roots — the ones `applyToolRoots` moves. Codex reads
+  // `~/.agents/skills` wherever its home is, so re-rooting that read under
+  // `toolRoots.codex` would hide the shared directory teamai writes (#1886).
+  const relocated = (relative: string): string => {
+    if (install.toolRoots?.[toolRootsKeyOf(tool)] === undefined) return relative;
+
+    const roots = rootsRecordedRootMoves(tool, install.toolPaths[tool]);
+    const moves = !relative.includes('/') || [...roots].some((root) => relative === root || relative.startsWith(`${root}/`));
+
+    if (!moves) return relative;
+
+    return scopedToolPaths({ toolPaths: { [tool]: { skills: relative } } }, { scope: 'user', toolRoots: install.toolRoots }, at)[tool]?.skills ?? relative;
+  };
+
+  // WorkBuddy's live data root, resolved through `Host` rather than `fs`, so
+  // `locate` answers about the machine it is inspecting. `scopedToolPaths`
+  // applies the same rule for pull and push; this is its read-only twin for the
+  // user-scope leaves (#1273). Project scope keeps the default root — the swap
+  // there is a project path, not the member's data root.
+  const liveRoot = tool === WORKBUDDY_TOOL_ID && install.scope === 'user' ? liveWorkbuddyRoot(base, host) : null;
+
+  // A path that still spells one of the leaves the swap moves follows it to the
+  // live root. Everything else keeps what it says: `settings.json` because hooks
+  // are resolved from it and hooks stay put, and a team override because the
+  // override names the destination delivery must honour (#1273).
+  const liveRelative = (relative: string): string | null => {
+    if (liveRoot === null || !relative.startsWith(`${WORKBUDDY_TOOL_ROOT}/`)) return null;
+
+    const leaf = relative.slice(WORKBUDDY_TOOL_ROOT.length + 1);
+
+    return WORKBUDDY_LIVE_ROOT_LEAVES.has(leaf) ? join(liveRoot, leaf) : null;
+  };
 
   return {
     base,
@@ -558,13 +675,21 @@ function rootsOf(tool: string, install: Install, host: Host): Roots {
 
       if (install.scope !== 'user') return join(base, relative);
 
+      const live = liveRelative(relative);
+
+      if (live !== null) return live;
+
       // User-scope Copilot paths are relative to its home.
       return tool === 'copilot' && home ? join(home.dir, relative) : underHome(relative);
     },
-    declared: (from, relative) => {
+    declared: (from, declared) => {
+      const relative = instance === undefined ? declared : instanceReadPath(instance, { from, relative: declared });
+
       if (from === 'project') return join(base, relative);
 
-      return underHome(install.scope === 'user' ? relocated(relative) : relative);
+      const live = install.scope === 'user' ? liveRelative(relative) : null;
+
+      return live ?? underHome(install.scope === 'user' ? relocated(relative) : relative);
     },
     codebuddyConfigDir: movedToolHome('codebuddy', host) ?? host.home,
     join,
@@ -584,6 +709,32 @@ export async function userViewOf(install: Install, host: Host = realHost()): Pro
     : install.toolRoots;
 
   return { toolPaths: install.toolPaths, agents: install.agents, toolRoots, gitExclude: install.gitExclude, scope: 'user' };
+}
+
+/**
+ * The WorkBuddy root the app on this machine runs from (#1273).
+ *
+ * `.workbuddy/` is WorkBuddy's data root and `.workbuddy-ai/` is WorkBuddy
+ * AI's; either can outlive the other, and both exist once one of them is
+ * uninstalled. Their `last-launch.json` timestamps name the live one — the app
+ * rewrites that record in the root it starts from, and the root it left keeps
+ * a stale one. With no record on either side — a project directory, or a build
+ * that predates the file — presence decides, the only evidence there was
+ * before (#1290).
+ */
+function liveWorkbuddyRoot(base: string, host: Host): string {
+  const oldRoot = host.path.join(base, WORKBUDDY_TOOL_ROOT);
+  const newRoot = host.path.join(base, WORKBUDDY_AI_ROOT);
+
+  const launched = workbuddyLaunchedFrom(
+    { old: oldRoot, new: newRoot },
+    (file) => host.readTextNow(file),
+    (dir, file) => host.path.join(dir, file),
+  );
+
+  if (launched !== 'undecided') return launched === 'new' ? newRoot : oldRoot;
+
+  return host.existsNow(newRoot) ? newRoot : oldRoot;
 }
 
 async function gatesOf(tool: string, install: Install, host: Host, roots: Roots = rootsOf(tool, install, host), resource?: Resource): Promise<Gate[]> {
@@ -629,17 +780,22 @@ async function installedGateOf(tool: string, install: Install, host: Host, roots
       case 'home':
         return probe(home.dir);
       case 'own-root':
-        // WorkBuddy 5.7+ moved its runtime to `.workbuddy-ai/` and stops
-        // reading `.workbuddy/` (#1273): the new root present means 5.7+ is
-        // the live generation (an upgrade leaves the old root behind as an
-        // unread leftover), so it is the install proof even when both exist —
-        // but only for skills, the one surface with verified 5.7+ delivery
-        // evidence (the 13-skill `/` menu check in #1273). Every other
-        // surface keeps requiring the old root and fails closed on a
-        // 5.7-only member until its real 5.7+ path is confirmed (#1290).
-        if (resource === 'skills' && tool === WORKBUDDY_TOOL_ID
-          && await host.exists(join(roots.base, WORKBUDDY_NEW_GENERATION_ROOT))) {
-          return probe(join(roots.base, WORKBUDDY_NEW_GENERATION_ROOT));
+        // WorkBuddy and WorkBuddy AI keep a root each (`.workbuddy/` and
+        // `.workbuddy-ai/`), and either can be left behind by the other, so the
+        // live root is read from `last-launch.json` rather than assumed (#1273).
+        // Every user-scope surface teamai writes resolves under it —
+        // `<root>/skills`, `/rules`, `/agents`, `/mcp.json` — so the install
+        // proof sits there too. Skills already moved this way in both scopes;
+        // the other surfaces only have a user-scope leaf, so a project keeps
+        // probing the root it writes. Hooks are absent from the set on purpose:
+        // their path belongs to the hooks half of #1273 and still writes
+        // `.workbuddy/`.
+        if (
+          tool === WORKBUDDY_TOOL_ID
+          && resource !== undefined && LIVE_WORKBUDDY_ROOT_RESOURCES.has(resource)
+          && (resource === 'skills' || install.scope === 'user')
+        ) {
+          return probe(liveWorkbuddyRoot(roots.base, host));
         }
 
         return probe(join(roots.base, home.root));
@@ -651,6 +807,8 @@ async function installedGateOf(tool: string, install: Install, host: Host, roots
     }
   }
 
+  // Every user path of an instance with a home is in that home or one the tool reads from any home (~/.agents/skills).
+  if (install.scope === 'user' && home && toolOf(tool)?.instance?.home !== undefined) return probe(home.dir);
   const { paths } = roots;
   // A bare `claudemd` such as `AGENTS.md` is shared by several tools and says nothing about any one of them.
   const nestedClaudemd = paths?.claudemd?.includes('/') ? paths.claudemd : undefined;
@@ -787,10 +945,13 @@ async function readGatesOf(kinds: readonly ReadGateKind[] | undefined, install: 
 
       case 'cursor-mcp-approval': {
         // Cursor CLI 2026.10.21 cursor-config paths: a blank variable counts as unset.
+        // `init` records both roots, and Cursor's other readers (`sessionStoreDir`,
+        // `cursorConfigDir`) follow the record, outside the home directory too: a shell
+        // that does not export the variables must not point the gate at another directory.
         const home = rootsOf('cursor', user, host).declared('home', '.cursor');
-        const data = host.env.CURSOR_DATA_DIR?.trim() ? host.env.CURSOR_DATA_DIR : home;
+        const data = recordedToolHomeDir(CURSOR_DATA_TOOL_ID, user.toolRoots, host) ?? (host.env.CURSOR_DATA_DIR?.trim() ? host.env.CURSOR_DATA_DIR : home);
         const xdg = host.env.XDG_CONFIG_HOME?.trim() ? host.path.join(host.env.XDG_CONFIG_HOME, 'cursor') : home;
-        const config = host.env.CURSOR_CONFIG_DIR?.trim() ? host.env.CURSOR_CONFIG_DIR : xdg;
+        const config = recordedToolHomeDir(CURSOR_CONFIG_TOOL_ID, user.toolRoots, host) ?? (host.env.CURSOR_CONFIG_DIR?.trim() ? host.env.CURSOR_CONFIG_DIR : xdg);
 
         return [{ kind, projects: host.path.join(data, 'projects'), cliConfig: host.path.join(config, 'cli-config.json'), checkout: install.projectRoot }];
       }
@@ -839,24 +1000,27 @@ function samePlaceOn(p: path.PlatformPath, a: Place, b: Place): boolean {
 
 async function locateSkills(tool: string, install: Install, host: Host): Promise<Location<'skills'>> {
   const roots = rootsOf(tool, install, host);
+  // An instance reads its skills where the tool it extends reads its own, under its home (`roots.declared`).
+  const base = toolOf(tool)?.base;
+  const skills: SkillReads | undefined = base === undefined ? undefined : TOOLS[base].skills;
   const configured = roots.configured('skills');
 
   if (configured === null) return { channel: 'files', own: null, shared: null, reads: 'unknown', readGates: [], retired: [], gates: [] };
 
   let own: string | null = configured;
 
-  // WorkBuddy 5.7+ scans skills from `.workbuddy-ai/skills` and stops reading
-  // `.workbuddy/` (#1273), so on an install whose live generation is the new
-  // root, skills land where the app scans. Only the default path swaps —
+  // WorkBuddy and WorkBuddy AI keep a root each, and skills are scanned from
+  // `<root>/skills` in both (#1273), so they land in the live root rather than
+  // in whichever root the paths happen to name. Only the default path swaps —
   // a team that redirected skills on purpose keeps its own. User scope may
   // already carry the swapped default (`scopedToolPaths`), so both spellings
-  // count (#1290: the new root wins even when an upgrade left both behind).
+  // count; whichever one it carries, the live root decides where the app
+  // looks (#1290, and a member running the other app swaps it back).
   if (tool === WORKBUDDY_TOOL_ID) {
     const relative = roots.paths?.skills;
 
-    if ((relative === `${WORKBUDDY_TOOL_ROOT}/skills` || relative === `${WORKBUDDY_NEW_GENERATION_ROOT}/skills`)
-      && await host.exists(roots.join(roots.base, WORKBUDDY_NEW_GENERATION_ROOT))) {
-      own = roots.join(roots.base, `${WORKBUDDY_NEW_GENERATION_ROOT}/skills`);
+    if (relative === `${WORKBUDDY_TOOL_ROOT}/skills` || relative === `${WORKBUDDY_AI_ROOT}/skills`) {
+      own = host.path.join(liveWorkbuddyRoot(roots.base, host), 'skills');
     }
   }
 
@@ -867,7 +1031,8 @@ async function locateSkills(tool: string, install: Install, host: Host): Promise
     own = dir === null ? null : host.path.join(dir, 'skills');
   } else if (tool === 'hermes' && roots.home) {
     own = host.path.join(roots.home.dir, 'skills');
-  } else if (tool === 'codex') {
+  } else if (baseToolOf(tool) === CODEX_TOOL_ID) {
+    // A Codex build reads the shared directory whatever home it runs in, an instance's included.
     shared = roots.join(roots.base, SHARED_AGENT_SKILLS_PATH);
   }
 
@@ -875,19 +1040,13 @@ async function locateSkills(tool: string, install: Install, host: Host): Promise
     channel: 'files',
     own: own === null ? null : { kind: 'dir', path: own },
     shared: shared === null ? null : { kind: 'dir', path: shared },
-    reads: await readsOf(isToolId(tool) ? TOOLS[tool].skills[install.scope] : 'unknown', roots, host),
-    readGates: await readGatesOf(skillReadGatesOf(tool), install, host),
+    reads: await readsOf(skills?.[install.scope] ?? 'unknown', roots, host),
+    readGates: await readGatesOf(skills?.readGates, install, host),
     retired: [],
     gates: await gatesOf(tool, install, host, roots, 'skills'),
   };
 }
 
-function skillReadGatesOf(tool: string): readonly ReadGateKind[] | undefined {
-  if (!isToolId(tool)) return undefined;
-  const skills: SkillReads = TOOLS[tool].skills;
-
-  return skills.readGates;
-}
 
 async function locateRules(tool: string, install: Install, host: Host): Promise<Location<'rules'>> {
   const channel = channelsOf(tool).rules[install.scope];
@@ -896,12 +1055,12 @@ async function locateRules(tool: string, install: Install, host: Host): Promise<
 
   // An earlier release copied team rules verbatim into any configured rules directory (#993).
   if (channel === 'none' || channel === 'unknown') {
-    return { channel, retired: dir === null ? [] : [{ place: { kind: 'dir', path: dir }, was: 'configured' }], gates: await gatesOf(tool, install, host, roots) };
+    return { channel, retired: dir === null ? [] : [{ place: { kind: 'dir', path: dir }, was: 'configured' }], gates: await gatesOf(tool, install, host, roots, 'rules') };
   }
 
   // A team entry written before the tool's rules moved (#938, #946) still names a directory the tool never reads: teamai writes there as the entry says, and doctor fails it.
   if (dir !== null && channel.channel !== 'dir') {
-    return { channel: 'files', own: { kind: 'dir', path: dir }, activation: null, reads: [], readGates: [], retired: [], gates: await gatesOf(tool, install, host, roots) };
+    return { channel: 'files', own: { kind: 'dir', path: dir }, activation: null, reads: [], readGates: [], retired: [], gates: await gatesOf(tool, install, host, roots, 'rules') };
   }
 
   switch (channel.channel) {
@@ -915,7 +1074,7 @@ async function locateRules(tool: string, install: Install, host: Host): Promise<
         reads: await readsOf(channel.reads, roots, host),
         readGates: [],
         retired: [],
-        gates: await gatesOf(tool, install, host, roots),
+        gates: await gatesOf(tool, install, host, roots, 'rules'),
       };
 
       return retiredActivation === undefined ? location : { ...location, retiredActivation };
@@ -930,7 +1089,7 @@ async function locateRules(tool: string, install: Install, host: Host): Promise<
     case 'session-hook':
     case 'extension':
     case 'plugin':
-      return runTimeOf(channel, [], await gatesOf(tool, await userViewOf(install, host), host));
+      return runTimeOf(channel, [], await gatesOf(tool, await userViewOf(install, host), host, undefined, 'rules'));
     default: {
       const unhandled: never = channel;
 
@@ -954,9 +1113,9 @@ async function locateBlocks(tool: string, install: Install, host: Host): Promise
   // An earlier release wrote the blocks into any claudemd the team mapped.
   const configured: Retired<FilePlace> | null = claudemd === null ? null : { place: memberFile(claudemd), was: 'configured' };
 
-  if (channel === 'none' || channel === 'unknown') return { channel, retired: settled(null, [...earlier, configured], p), gates: await gatesOf(tool, install, host, roots) };
+  if (channel === 'none' || channel === 'unknown') return { channel, retired: settled(null, [...earlier, configured], p), gates: await gatesOf(tool, install, host, roots, 'blocks') };
 
-  if (channel.channel !== 'file') return runTimeOf(channel, settled(null, [...earlier, configured], p), await gatesOf(tool, await userViewOf(install, host), host));
+  if (channel.channel !== 'file') return runTimeOf(channel, settled(null, [...earlier, configured], p), await gatesOf(tool, await userViewOf(install, host), host, undefined, 'blocks'));
 
   const [file, other] = install.gitExclude && channel.gitExcluded !== undefined
     ? [channel.gitExcluded, channel.file] : [channel.file, channel.gitExcluded];
@@ -979,7 +1138,7 @@ async function locateBlocks(tool: string, install: Install, host: Host): Promise
     reads: await readsOf(channel.reads, roots, host),
     readGates: [],
     retired: settled(own, [...earlier, otherPlace === null ? null : { place: otherPlace, was: 'git-exclude' }, configured], p),
-    gates: [...await gatesOf(tool, install, host, roots), ...gates],
+    gates: [...await gatesOf(tool, install, host, roots, 'blocks'), ...gates],
   };
 }
 
@@ -1069,7 +1228,7 @@ async function activationOf(activation: Activation | undefined, tool: string, in
 async function locateAgents(tool: string, install: Install, host: Host): Promise<Location<'agents'>> {
   const channel = channelsOf(tool).agents[install.scope];
   const roots = rootsOf(tool, install, host);
-  const gates = await gatesOf(tool, install, host, roots);
+  const gates = await gatesOf(tool, install, host, roots, 'agents');
   const dir = roots.configured('agents');
   const own: DirPlace | null = dir === null ? null : { kind: 'dir', path: dir };
 
@@ -1116,8 +1275,12 @@ function mcpKeyOf(channel: Pick<McpUser, 'format' | 'key'>): readonly [string, .
 }
 
 async function mcpFileOf(
-  channel: McpUser | McpProject, scope: Scope, roots: Roots, host: Host,
+  channel: McpUser | McpProject<ToolId>, scope: Scope, roots: Roots, host: Host,
 ): Promise<{ readonly file: string | null; readonly lookup: McpLookup | null }> {
+  if (scope === 'user' && channel.format === 'openclaw' && host.env.OPENCLAW_CONFIG_PATH?.trim()) {
+    return { file: resolveOpenclawConfigPath(host, openclawStateDir(roots, host)), lookup: null };
+  }
+
   const configured = roots.configured(scope === 'user' ? 'mcp' : 'mcpProject');
 
   if (configured === null || channel.reads === 'unknown') return { file: configured, lookup: null };
@@ -1136,7 +1299,7 @@ async function mcpFileOf(
  * Where a project's servers go instead of the project's file (#915), and
  * whether they go there now: while sharing.gitExclude is on or the workspace
  * has children. A tool keyed by the git common root files every worktree
- * under one key, so not in a single-repo (self) team, where each worktree's
+ * under one key, so not in a self-mode team, where each worktree's
  * branch has its own servers; and not while a selected, installed tool reads
  * the project's file (`writtenBy`).
  */
@@ -1200,10 +1363,16 @@ async function claudeProjectKey(checkout: string, host: Host): Promise<string> {
 }
 
 async function locateMcp(tool: string, install: Install, host: Host): Promise<Location<'mcp'>> {
+  // A tool with no project MCP file takes a project's servers in its user
+  // config, as its skills already land in the one place it reads.
+  if (install.scope === 'project' && mcpScopeFor(tool, install.scope) === 'user') {
+    return locateMcp(tool, await userViewOf(install, host), host);
+  }
+
   const { mcp } = channelsOf(tool);
   const roots = rootsOf(tool, install, host);
   const p = host.path;
-  const gates = await gatesOf(tool, install, host, roots);
+  const gates = await gatesOf(tool, install, host, roots, 'mcp');
 
   if (install.scope === 'user') {
     const channel = mcp.user;
@@ -1276,7 +1445,7 @@ async function mcpGatesOf(tool: string, gates: readonly Gate[], own: EntryPlace 
 }
 
 async function mcpFilesOf(
-  channel: McpUser | McpProject, earlierFiles: readonly string[] | undefined, scope: Scope, roots: Roots, host: Host,
+  channel: McpUser | McpProject<ToolId>, earlierFiles: readonly string[] | undefined, scope: Scope, roots: Roots, host: Host,
 ): Promise<{
   readonly key: readonly [string, ...string[]];
   readonly tree: EntryPlace | null;
@@ -1300,7 +1469,9 @@ async function mcpFilesOf(
       })),
       ...(lookup?.files ?? []).filter((other) => other !== file).map((other): Retired<EntryPlace> => ({ place: entry(other), was: 'lookup' })),
     ],
-    reads: await readsOf(channel.reads, roots, host, key),
+    reads: scope === 'user' && channel.format === 'openclaw' && host.env.OPENCLAW_CONFIG_PATH?.trim() && file !== null
+      ? [{ path: file, key, when: 'always' }]
+      : await readsOf(channel.reads, roots, host, key),
   };
 }
 
@@ -1315,11 +1486,12 @@ const HOOK_LIST_KEY = ['hooks'] as const;
  * self mode too (ZCode's CLI) gets them there whatever `baseDir` says.
  */
 export function hookSettingsFile(tool: string, baseDir: string, relative: string, host: Host = realHost()): string {
-  const p = host.path;
+  return channelsOf(tool).hooks.self === 'user' ? underToolHome(tool, relative, host) : toolPathUnder(tool, baseDir, relative, host);
+}
 
-  if (channelsOf(tool).hooks.self !== 'user' && !samePathOn(p, baseDir, host.home)) return p.join(baseDir, ...relative.split('/'));
-
-  return underToolHome(tool, relative, host);
+/** `relative`, a path of `tool`'s under `baseDir`: under a project as it is, under `$HOME` in the tool's home, which a recorded or env move relocates. */
+export function toolPathUnder(tool: string, baseDir: string, relative: string, host: Host = realHost()): string {
+  return samePathOn(host.path, baseDir, host.home) ? underToolHome(tool, relative, host) : host.path.join(baseDir, ...relative.split('/'));
 }
 
 /** The directory `adapter` writes teamai's hook file into: in its tool's home, which a recorded or env move relocates, on `host`. */
@@ -1476,26 +1648,37 @@ async function adapterHooksOf(tool: string, channel: HookAdapter, install: Insta
 const PiSessionDirSchema = z.object({ sessionDir: z.string() });
 
 /**
+ * The home a session store is looked up in: the member's, following the tool roots they `recorded`, or one `tool-home`
+ * a step runtime gave an attempt (`attemptToolHome`), which the tool's home variable pointed at.
+ */
+export type SessionStoreRoot =
+  | { kind: 'recorded'; toolRoots: Readonly<Record<string, string>> | undefined }
+  | { kind: 'tool-home'; dir: string };
+
+/**
  * Where `platform`'s sessions sit on `host`. A `tool-home` store follows the member's recorded
  * root first, then its tool's home, as that tool's other files do. A recorded root is checked
  * against `host.home`, the home `teamai init` accepted it under. A default store sits under
- * `host.profileHome`, where the tools write it.
+ * `host.profileHome`, where the tools write it. With a `tool-home` root, the store is its own
+ * directory inside that home, whatever the host env says.
  */
 export function sessionStoreDir(
   platform: StoredSessionPlatform,
-  toolRoots: Readonly<Record<string, string>> | undefined,
+  root: SessionStoreRoot,
   host: Host = realHost(),
 ): string {
+  const { store } = SESSION_PLATFORM_FACTS[platform];
+  const p = host.path;
+
+  if (root.kind === 'tool-home') return p.join(root.dir, store.in === 'tool-home' ? store.dir : store.child);
+
   if ((platform === 'pi' || platform === 'omp') && host.env.PI_CODING_AGENT_SESSION_DIR) {
     return absoluteOn(host.env.PI_CODING_AGENT_SESSION_DIR, host);
   }
 
-  const { store } = SESSION_PLATFORM_FACTS[platform];
-  const p = host.path;
-
   switch (store.in) {
     case 'tool-home': {
-      const dir = recordedToolRootDir('root' in store ? store.root : store.home, toolRoots, host)
+      const dir = recordedToolHomeDir('root' in store ? store.root : store.home, root.toolRoots, host)
         ?? toolHome(store.home, { ...host, home: host.profileHome });
 
       if (platform === 'pi') {
@@ -1528,7 +1711,7 @@ async function locateSessions(tool: string, install: Install, host: Host): Promi
   if (!(sessions instanceof Object)) return { channel: sessions, retired: [], gates: [] };
   const [platform] = sessions;
   const { toolRoots } = install.scope === 'user' ? install : await userViewOf(install, host);
-  const own: DirPlace = { kind: 'dir', path: sessionStoreDir(platform, toolRoots, host) };
+  const own: DirPlace = { kind: 'dir', path: sessionStoreDir(platform, { kind: 'recorded', toolRoots }, host) };
 
   return { channel: 'files', own, platform, reads: [{ path: own.path, when: 'always' }], readGates: [], retired: [], gates: [] };
 }

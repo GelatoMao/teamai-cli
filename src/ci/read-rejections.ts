@@ -9,11 +9,12 @@
 
 import { z } from 'zod';
 import { parseMrUrl } from './mr-comment.js';
+import { githubApiUrlFor, githubTokenFor, type GitHubPull } from '../providers/github/api-url.js';
 import { tgitFetch } from '../providers/tgit/rest-auth.js';
 import { getGitLabToken } from '../providers/gitlab/gitlab-api.js';
 import { parseGitLabMRUrl } from '../providers/gitlab/mr-fetch.js';
 import { paginateGitLab } from './gitlab-paginate.js';
-import { log } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
 
 const API_TIMEOUT_MS = 15_000;
 
@@ -63,12 +64,12 @@ const GitHubReactionSchema = z.object({
   content: z.string().optional().catch(undefined), // "+1", "-1", "laugh", etc.
 });
 
-async function githubRequest(path: string): Promise<Response> {
-  const token = process.env['GITHUB_TOKEN'];
+async function githubRequest(host: string, path: string): Promise<Response> {
+  const token = githubTokenFor(host);
 
-  if (!token) throw new Error('GITHUB_TOKEN is not set');
+  if (!token) throw new Error('GITHUB_TOKEN or GH_TOKEN is not set');
 
-  return fetch(`https://api.github.com${path}`, {
+  return fetch(`${githubApiUrlFor(host)}${path}`, {
     headers: {
       Authorization: `Bearer ${token}`,
       Accept: 'application/vnd.github+json',
@@ -78,14 +79,16 @@ async function githubRequest(path: string): Promise<Response> {
   });
 }
 
-async function readGitHubRejections(owner: string, repo: string, prNumber: string): Promise<RejectionResult> {
+async function readGitHubRejections({ host, owner, repo, number: prNumber }: GitHubPull): Promise<RejectionResult> {
   const result: RejectionResult = { rejectedIds: new Set(), approvedIds: new Set(), allIds: new Set() };
 
   // Read all comments
-  const resp = await githubRequest(`/repos/${owner}/${repo}/issues/${prNumber}/comments?per_page=100`);
-
-  if (!resp.ok) throw new Error(`GitHub comments request failed (${resp.status})`);
-  const comments = z.array(GitHubCommentSchema).parse(await resp.json());
+  const comments = await paginateGitLab(
+    (page) => githubRequest(host, `/repos/${owner}/${repo}/issues/${prNumber}/comments?per_page=100&page=${page}`),
+    20,
+    'GitHub comments',
+    { item: GitHubCommentSchema, pagination: 'link' },
+  );
 
   for (const comment of comments) {
     const markerId = extractMarkerId(comment.body);
@@ -94,15 +97,24 @@ async function readGitHubRejections(owner: string, repo: string, prNumber: strin
     result.allIds.add(markerId);
 
     // Read the reactions
-    const reactResp = await githubRequest(
-      `/repos/${owner}/${repo}/issues/comments/${comment.id}/reactions?per_page=100`,
+    const reactions = await paginateGitLab(
+      async (page) => {
+        const resp = await githubRequest(
+          host,
+          `/repos/${owner}/${repo}/issues/comments/${comment.id}/reactions?per_page=100&page=${page}`,
+        );
+
+        if (!resp.ok) {
+          throw new Error(`GitHub reactions request failed for comment ${comment.id} (${resp.status})`);
+        }
+
+        return resp;
+      },
+      20,
+      `GitHub reactions for comment ${comment.id}`,
+      { item: GitHubReactionSchema, stopWhen: (reaction) => reaction.content === '-1', pagination: 'link' },
     );
 
-    if (!reactResp.ok) {
-      throw new Error(`GitHub reactions request failed for comment ${comment.id} (${reactResp.status})`);
-    }
-
-    const reactions = z.array(GitHubReactionSchema).parse(await reactResp.json());
     const hasThumbsDown = reactions.some((r) => r.content === '-1');
 
     if (hasThumbsDown) {
@@ -150,10 +162,12 @@ async function readTGitRejections(owner: string, repo: string, mrIid: string): P
   const mrGlobalId = await getMrGlobalId(projectId, mrIid);
 
   // Read all notes
-  const resp = await tgitRequest(`/projects/${projectId}/merge_requests/${mrGlobalId}/notes?per_page=100`);
-
-  if (!resp.ok) throw new Error(`TGit notes request failed (${resp.status})`);
-  const notes = z.array(TGitNoteSchema).parse(await resp.json());
+  const notes = await paginateGitLab(
+    (page) => tgitRequest(`/projects/${projectId}/merge_requests/${mrGlobalId}/notes?per_page=100&page=${page}`),
+    20,
+    'TGit notes',
+    { item: TGitNoteSchema },
+  );
 
   for (const note of notes) {
     const markerId = extractMarkerId(note.body);
@@ -264,7 +278,7 @@ export async function readRejections(mrUrl: string): Promise<RejectionResult> {
   if (parsed.provider === 'github') {
     log.debug('Reading GitHub reactions...');
 
-    return readGitHubRejections(parsed.owner, parsed.repo, parsed.number);
+    return readGitHubRejections(parsed);
   }
 
   if (parsed.provider === 'gitlab') {

@@ -21,12 +21,16 @@ import {
   dedupeEvents,
   dashboardReport,
   GIT_AT_START_PAYLOAD_KEY,
+  GIT_AT_STOP_PAYLOAD_KEY,
+  readGitStateAtStop,
   readLocalRequestRecords,
 } from '../dashboard-collector.js';
 import { collectSession } from '../session-collector.js';
 import type { DashboardEvent } from '../types.js';
+import { useToolInstances } from '../tool-registry.js';
 import * as pidMonitor from '../pid-monitor.js';
-import { _resetState as resetLogger, _setLogFilePath } from '../utils/logger.js';
+import { _resetState as resetLogger, _setLogFilePath } from '@teamai/shared/debug-log';
+import { signalPid } from '@teamai/shared/process-group';
 
 // ─── Transcript fixtures for intervention scanning ──────
 const INTERRUPT_LINE = JSON.stringify({
@@ -62,11 +66,24 @@ const TOOL_ERROR_LINE = JSON.stringify({
     content: [{ type: 'tool_result', is_error: true, tool_use_id: 'toolu_2', content: 'Error: command not found' }],
   },
 });
+/** A call Claude Code's auto-mode classifier blocked before the tool ran (issue 1821). */
+const HOST_BLOCKED_LINE = JSON.stringify({
+  type: 'user',
+  message: {
+    content: [{
+      type: 'tool_result',
+      is_error: true,
+      tool_use_id: 'toolu_3',
+      content: 'RCH10-CQ-2MM is temporarily unavailable (timed out), so auto mode cannot determine the safety of '
+        + 'Bash right now. Wait a moment and then try this action again.',
+    }],
+  },
+});
 
 // Use a temp dir for each test to avoid cross-test interference
 let tmpDir: string;
 let originalHome: string;
-
+let originalProfile: string;
 /** Simulate Copilot flushing its current shutdown after SessionEnd fires. */
 function appendCopilotShutdownLater(transcript: string, entry: object): NodeJS.Timeout {
   return setTimeout(() => {
@@ -89,15 +106,30 @@ function writeResumedCopilotLog(transcript: string, oldInputTokens: number): voi
 beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-dashboard-test-'));
   originalHome = process.env.HOME ?? '';
+  originalProfile = process.env.USERPROFILE ?? '';
   process.env.HOME = tmpDir;
+  // The tools write their session stores under the home the OS reports, which on
+  // Windows is %USERPROFILE% whatever HOME says (tool-home.ts), so a case that
+  // stubs only HOME reads the developer's real profile there and finds no
+  // transcript.
+  process.env.USERPROFILE = tmpDir;
   _setLogFilePath(path.join(tmpDir, '.teamai', 'debug.log'));
 });
 
 afterEach(() => {
+  useToolInstances(new Map());
   process.env.HOME = originalHome;
+  process.env.USERPROFILE = originalProfile;
   resetLogger();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+/** A Codex instance whose name does not say codex, and a Claude Code instance whose name does. */
+function useInstances(): void {
+  const instance = (name: string, base: 'claude' | 'codex') => ({ kind: 'instance', name, extends: base, source: 'team', file: `/repo/tools/${name}.yaml`, location: `tools/${name}.yaml`, revision: 'r1' } as const);
+
+  useToolInstances(new Map([['acme-agent', instance('acme-agent', 'codex')], ['codex-review', instance('codex-review', 'claude')]]));
+}
 
 // ─── parseHookEvent ─────────────────────────────────────
 
@@ -1179,7 +1211,8 @@ describe('parseHookEvent', () => {
     expect(event?.correction).toBe(false);
   });
 
-  it.each(['tcodex', 'codex-internal'])('extracts Codex answers for %s', async (tool) => {
+  it.each(['tcodex', 'codex-internal', 'acme-agent'])('extracts Codex answers for %s', async (tool) => {
+    useInstances();
     const prompt = '<send_user_message_question_reply>[{"questionItemId":"q1","answer":"Use the web interface."}]</send_user_message_question_reply>';
     const event = await parseHookEvent(JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt }), tool);
     expect(event?.promptSummary).toBe('Use the web interface.');
@@ -1202,8 +1235,9 @@ describe('parseHookEvent', () => {
   });
 
   it('preserves ordinary prompts and wrappers from other tools', async () => {
+    useInstances();
     const wrapper = '<send_user_message_question_reply>[{"answer":"Yes"}]</send_user_message_question_reply>';
-    for (const [tool, prompt] of [['claude', wrapper], ['codex', 'Explain ' + wrapper], ['codex', 'A normal prompt']]) {
+    for (const [tool, prompt] of [['claude', wrapper], ['codex-review', wrapper], ['codex', 'Explain ' + wrapper], ['codex', 'A normal prompt']]) {
       const event = await parseHookEvent(JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt }), tool);
       expect(event?.promptSummary).toBe(prompt);
     }
@@ -2147,6 +2181,23 @@ describe('countInterventions', () => {
     expect(iv.toolError).toBe(2);
   });
 
+  it('counts neither an error nor a rejection for a call the host blocked before it ran', async () => {
+    const p = writeTranscript('t3d.jsonl', [
+      HOST_BLOCKED_LINE, ASSISTANT_LINE, HOST_BLOCKED_LINE, ASSISTANT_LINE, HOST_BLOCKED_LINE,
+    ]);
+    const iv = await countInterventions(p);
+    expect(iv.toolError).toBe(0);
+    expect(iv.toolReject).toBe(0);
+    expect(iv.interrupt).toBe(0);
+  });
+
+  it('still counts ordinary tool errors in a transcript that also has host-blocked calls', async () => {
+    const p = writeTranscript('t3e.jsonl', [HOST_BLOCKED_LINE, TOOL_ERROR_LINE, HOST_BLOCKED_LINE]);
+    const iv = await countInterventions(p);
+    expect(iv.toolError).toBe(1);
+    expect(iv.toolReject).toBe(0);
+  });
+
   it('counts a mix of interrupts and rejections', async () => {
     const p = writeTranscript('t4.jsonl', [INTERRUPT_LINE, REJECT_LINE, NORMAL_USER_LINE, ASSISTANT_LINE, REJECT_LINE]);
     const iv = await countInterventions(p);
@@ -2520,7 +2571,7 @@ describe('events file lock (#804)', () => {
     await ensureEventsDir();
     await fs.promises.writeFile(
       `${eventsPath()}.lock`,
-      JSON.stringify({ pid, startedAt: '2026-01-01T00:00:00Z', owner: 'other' }),
+      JSON.stringify({ pid, startedAt: new Date().toISOString(), owner: 'other' }),
       'utf-8',
     );
   };
@@ -2574,14 +2625,20 @@ describe('events file lock (#804)', () => {
     // lock-free pre-check read runs before it, and the realpath'd target it
     // reads under the lock differs from eventsPath() on macOS (/private
     // prefix), so both are matched by file name.
-    const realReadFile = fs.promises.readFile;
+    const realOpen = fs.promises.open;
     let reads = 0;
-    const spy = vi.spyOn(fs.promises, 'readFile').mockImplementation(async (file, options) => {
-      const content = await realReadFile(file, options);
-      if (path.basename(String(file)) === 'events.jsonl' && fs.existsSync(`${eventsPath()}.lock`) && ++reads === 2) {
-        await appendEvent(event('live-b', { monitorPid: process.pid }));
-      }
-      return content;
+    const spy = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof fs.promises.open>) => {
+      const handle = await realOpen(...args);
+      if (path.basename(String(args[0])) !== 'events.jsonl') return handle;
+      const realRead = handle.readFile.bind(handle);
+      vi.spyOn(handle, 'readFile').mockImplementation(async (options) => {
+        const content = await realRead(options);
+        if (fs.existsSync(`${eventsPath()}.lock`) && ++reads === 2) {
+          await appendEvent(event('live-b', { monitorPid: process.pid }));
+        }
+        return content;
+      });
+      return handle;
     });
     try {
       await compactEvents(eventsPath());
@@ -3080,15 +3137,79 @@ describe('dashboard-report records the git state a session started on', () => {
     expect(stop.gitBranch).toBe('fix-retry');
   });
 
-  it('writes a Stop without its head, in time, when git outlives its time cap with a child holding the pipe (#1387)', async () => {
+  it('records on a Stop the branch by its name when a tag has the same name, from the one git status its background pass read', async () => {
+    const { repo } = committedRepo();
+    git(repo, 'checkout', '-q', '-b', 'release');
+    git(repo, 'tag', 'release');
+
+    await runHook({ hook_event_name: 'Stop', session_id: 'git-tag', cwd: repo, [GIT_AT_STOP_PAYLOAD_KEY]: await readGitStateAtStop(repo) });
+
+    const [stop] = await readEvents();
+    expect([stop.gitHead, stop.gitBranch]).toEqual([git(repo, 'rev-parse', 'HEAD'), 'release']);
+  });
+
+  it('records on a Stop in a bare repository the commit HEAD names, though git status cannot run there', async () => {
+    const { repo, head } = committedRepo();
+    const bare = path.join(tmpDir, 'bare.git');
+    git(tmpDir, 'clone', '-q', '--bare', repo, bare);
+    const handed = await readGitStateAtStop(bare);
+
+    await runHook({ hook_event_name: 'Stop', session_id: 'git-bare', cwd: bare, [GIT_AT_STOP_PAYLOAD_KEY]: handed });
+
+    const [stop] = await readEvents();
+    expect([handed, stop.gitHead]).toEqual([null, head]);
+  });
+
+  it('records on a Stop in a linked worktree that worktree\'s own commit and branch', async () => {
+    const { repo } = committedRepo();
+    const linked = path.join(tmpDir, 'linked');
+    git(repo, 'worktree', 'add', '-q', '-b', 'side', linked);
+    fs.writeFileSync(path.join(linked, 'tracked.txt'), 'side\n');
+    git(linked, 'commit', '-q', '-am', 'on the side');
+
+    await runHook({ hook_event_name: 'Stop', session_id: 'git-linked', cwd: linked, [GIT_AT_STOP_PAYLOAD_KEY]: await readGitStateAtStop(linked) });
+
+    const [stop] = await readEvents();
+    expect([stop.gitHead, stop.gitBranch]).toEqual([git(linked, 'rev-parse', 'HEAD'), 'side']);
+  });
+
+  it('writes a Stop without its head when the git reads remain pending after abort (#1387)', async () => {
+    const { repo } = committedRepo();
+    const gitReads = await import('../utils/git.js');
+    let release = () => {};
+    const pending = new Promise<null>((resolve) => { release = () => resolve(null); });
+    const head = vi.spyOn(gitReads, 'getHeadCommit').mockReturnValue(pending);
+    const branch = vi.spyOn(gitReads, 'getCurrentBranch').mockReturnValue(pending);
+    const started = Date.now();
+
+    try {
+      await runHook({ hook_event_name: 'Stop', session_id: 'git-pending', cwd: repo });
+
+      expect(Date.now() - started).toBeLessThan(4_500);
+      expect(head.mock.calls[0]?.[2]?.aborted).toBe(true);
+      expect(branch.mock.calls[0]?.[1]?.aborted).toBe(true);
+      const [stop] = await readEvents();
+      expect(stop).toMatchObject({ type: 'stop', sessionId: 'git-pending' });
+      expect(stop).not.toHaveProperty('gitHead');
+    } finally {
+      release();
+      head.mockRestore();
+      branch.mockRestore();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('writes a Stop without its head, in time, when git outlives its time cap with a child holding the pipe (#1387)', async () => {
     const { repo } = committedRepo();
     const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).stdout.trim();
     const wrapperDir = path.join(tmpDir, 'git-wrapper');
     fs.mkdirSync(wrapperDir);
-    // Hangs on the two reads a Stop makes, and leaves a child that holds the pipe once it is killed.
+    const holders = path.join(wrapperDir, 'holders');
+    // Hangs on the two reads a Stop makes, ending on the interrupt that stops git as git does, and leaves a child that
+    // holds the pipe once it is killed: a background child of a script ignores the interrupt. It notes that child, which
+    // only the test can stop.
     fs.writeFileSync(path.join(wrapperDir, 'git'), [
       '#!/bin/sh',
-      'case "$*" in *"rev-parse --verify"*|*"symbolic-ref --quiet"*) (sleep 12) & sleep 12 ;; esac',
+      `case "$*" in *"rev-parse --verify"*|*"symbolic-ref --quiet"*) sleep 12 & echo $! >> '${holders}'; exec sleep 12 ;; esac`,
       `exec ${realGit} "$@"`,
       '',
     ].join('\n'), { mode: 0o755 });
@@ -3099,6 +3220,10 @@ describe('dashboard-report records the git state a session started on', () => {
       await runHook({ hook_event_name: 'Stop', session_id: 'git-hangs', cwd: repo });
     } finally {
       process.env.PATH = originalPath;
+
+      for (const pid of fs.existsSync(holders) ? fs.readFileSync(holders, 'utf8').split('\n').filter(Boolean) : []) {
+        signalPid(Number(pid), 'SIGKILL');
+      }
     }
 
     // The Stop handler is stopped after 4.5 seconds, its event unwritten.

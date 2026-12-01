@@ -146,6 +146,7 @@ describe('TeamaiConfigSchema', () => {
     expect(result.toolPaths.openclaw).toEqual({
       skills: '.openclaw/skills',
       claudemd: '.openclaw/workspace/AGENTS.md',
+      mcp: '.openclaw/openclaw.json',
     });
   });
 
@@ -252,6 +253,18 @@ describe('TeamaiConfigSchema reviewers', () => {
   });
 });
 
+describe('SharingConfigSchema role-required skills', () => {
+  it('keeps the optional namespace list without changing the default', () => {
+    expect(SharingConfigSchema.parse({}).skills).toEqual({});
+    expect(SharingConfigSchema.parse({ skills: { roleRequiredNamespaces: ['bus_common', 'ebao', 'health'] } }).skills)
+      .toEqual({ roleRequiredNamespaces: ['bus_common', 'ebao', 'health'] });
+  });
+
+  it.each(['../ebao', '/ebao', 'ebao/health', 'C:ebao', '..', 'CON', 'health.', 42])('rejects invalid namespace %s', (namespace) => {
+    expect(SharingConfigSchema.safeParse({ skills: { roleRequiredNamespaces: [namespace] } }).success).toBe(false);
+  });
+});
+
 describe('SharingConfigSchema env', () => {
   it('should default env.injectShellProfile to true', () => {
     const result = SharingConfigSchema.parse({});
@@ -310,6 +323,14 @@ describe('StateSchema pushedEnvVars', () => {
       pushedEnvVars: ['API_URL', 'TOKEN'],
     });
     expect(result.pushedEnvVars).toEqual(['API_URL', 'TOKEN']);
+  });
+});
+
+describe('StateSchema claudeMdExcludes', () => {
+  // Its folder is the configured Claude settings file's, which only the team config gives.
+  it('keeps the one list an older release kept as it is', () => {
+    const result = StateSchema.parse({ lastPullByWorkspace: { key: { rev: 'r1', targets: ['claude'], claudeMdExcludes: ['/ws/CLAUDE.md'] } } });
+    expect(result.lastPullByWorkspace?.key?.claudeMdExcludes).toEqual(['/ws/CLAUDE.md']);
   });
 });
 

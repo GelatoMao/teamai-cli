@@ -6,7 +6,7 @@ import { loadRolesManifest, saveRolesManifest, findRole, listRoleIds } from './r
 import type { RolesManifest, TeamRole } from './roles.js';
 import { ROLE_ASSIGNMENTS_FILE, type RoleSource } from './role-assignments.js';
 import { pathExists } from './utils/fs.js';
-import { log, setStderrOnly } from './utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { pullLatest, runManifestEdit, pushManifestChange } from './manifest-edit.js';
 import type { GlobalOptions, LocalConfig, TeamaiConfig } from './types.js';
 import { askQuestion, askConfirmation } from './utils/prompt.js';
@@ -15,10 +15,12 @@ import { askQuestion, askConfirmation } from './utils/prompt.js';
  * Parse a comma-separated string into a trimmed, non-empty string array.
  */
 function parseNamespaces(input: string): string[] {
-    return input
+    // A repeated name is kept once, as `projects add --namespaces` does: two
+    // identical entries in a role's resource lists say nothing new.
+    return [...new Set(input
         .split(',')
         .map((s) => s.trim())
-        .filter(Boolean);
+        .filter(Boolean))];
 }
 
 // ─── roles init ─────────────────────────────────────────
@@ -113,6 +115,7 @@ async function initializeRoles(options: GlobalOptions, localConfig: LocalConfig,
 
     if (roles.length === 0) {
         log.error('No roles defined. Aborting.');
+        process.exitCode = 1;
 
         return;
     }
@@ -200,17 +203,7 @@ export function assignedRolesNotice(effective: ReturnType<typeof effectiveRoles>
 }
 
 export async function rolesList(options: { json?: boolean } = {}): Promise<void> {
-    if (!options.json) return listRoles(options);
-    // --json: stdout is the data channel a hook parses. The load may warn — an
-    // assigned role roles.yaml does not declare, a members.yaml that cannot be
-    // read — so every log line goes to stderr, as doctor --json routes them.
-    const stderrOnly = setStderrOnly(true);
-
-    try {
-        await listRoles(options);
-    } finally {
-        setStderrOnly(stderrOnly);
-    }
+    return listRoles(options);
 }
 
 async function listRoles(options: { json?: boolean }): Promise<void> {
@@ -235,6 +228,7 @@ async function listRoles(options: { json?: boolean }): Promise<void> {
     } catch (e) {
         log.error(e instanceof Error ? e.message : String(e));
         log.info('Run `teamai roles init` to create a roles manifest.');
+        process.exitCode = 1;
 
         return;
     }
@@ -296,6 +290,7 @@ export async function rolesSet(
     } catch (e) {
         log.error(e instanceof Error ? e.message : String(e));
         log.info('Run `teamai roles init` to create a roles manifest first.');
+        process.exitCode = 1;
 
         return;
     }
@@ -305,16 +300,18 @@ export async function rolesSet(
     // Validate primary role
     if (!validIds.has(primaryRole)) {
         log.error(`Unknown role "${primaryRole}". Valid roles: ${[...validIds].join(', ')}`);
+        process.exitCode = 1;
 
         return;
     }
 
     // Validate additional roles
-    const additionalRoles = (options.add ?? []).filter((id) => id !== primaryRole);
+    const additionalRoles = [...new Set((options.add ?? []).filter((id) => id !== primaryRole))];
 
     for (const id of additionalRoles) {
         if (!validIds.has(id)) {
             log.error(`Unknown additional role "${id}". Valid roles: ${[...validIds].join(', ')}`);
+            process.exitCode = 1;
 
             return;
         }
@@ -356,6 +353,7 @@ export async function rolesAdd(
 
     if (namespaces.length === 0) {
         log.error('At least one namespace is required. Use --namespaces common,hai');
+        process.exitCode = 1;
 
         return;
     }
@@ -370,6 +368,7 @@ export async function rolesAdd(
         } catch (e) {
             log.error(e instanceof Error ? e.message : String(e));
             log.info('Run `teamai roles init` to create a roles manifest first.');
+            process.exitCode = 1;
 
             return;
         }
@@ -377,6 +376,7 @@ export async function rolesAdd(
         // Check duplicate
         if (findRole(manifest, roleId)) {
             log.error(`Role "${roleId}" already exists. Use \`teamai roles update ${roleId}\` to modify it.`);
+            process.exitCode = 1;
 
             return;
         }
@@ -432,12 +432,14 @@ export async function rolesRemove(
         } catch (e) {
             log.error(e instanceof Error ? e.message : String(e));
             log.info('Run `teamai roles init` to create a roles manifest first.');
+            process.exitCode = 1;
 
             return;
         }
 
         if (!findRole(manifest, roleId)) {
             log.error(`Role "${roleId}" not found. Valid roles: ${listRoleIds(manifest).join(', ')}`);
+            process.exitCode = 1;
 
             return;
         }
@@ -446,6 +448,7 @@ export async function rolesRemove(
 
         if (remaining.length === 0) {
             log.error('Cannot remove the last role. The manifest requires at least one role.');
+            process.exitCode = 1;
 
             return;
         }
@@ -492,6 +495,7 @@ export async function rolesUpdate(
 
     if (!hasAddNs && !hasRemoveNs && !hasDesc) {
         log.error('Nothing to update. Use --add-namespaces, --remove-namespaces, or --description.');
+        process.exitCode = 1;
 
         return;
     }
@@ -506,6 +510,7 @@ export async function rolesUpdate(
         } catch (e) {
             log.error(e instanceof Error ? e.message : String(e));
             log.info('Run `teamai roles init` to create a roles manifest first.');
+            process.exitCode = 1;
 
             return;
         }
@@ -514,6 +519,7 @@ export async function rolesUpdate(
 
         if (!existingRole) {
             log.error(`Role "${roleId}" not found. Valid roles: ${listRoleIds(manifest).join(', ')}`);
+            process.exitCode = 1;
 
             return;
         }
@@ -538,8 +544,9 @@ export async function rolesUpdate(
             updatedNamespaces = updatedNamespaces.filter((ns) => !toRemove.has(ns));
         }
 
-        if (updatedNamespaces.length === 0) {
+        if ((hasAddNs || hasRemoveNs) && updatedNamespaces.length === 0) {
             log.error('Cannot remove all namespaces. A role must have at least one namespace.');
+            process.exitCode = 1;
 
             return;
         }
@@ -547,13 +554,13 @@ export async function rolesUpdate(
         const updatedRole: TeamRole = {
             ...existingRole,
             description: hasDesc ? options.description! : existingRole.description,
-            resources: {
+            resources: hasAddNs || hasRemoveNs ? {
                 // Keeps the hand-declared types (env, hooks, mcp, models, docs).
                 ...existingRole.resources,
                 knowledge: updatedNamespaces,
                 skills: updatedNamespaces,
                 agents: updatedNamespaces,
-            },
+            } : existingRole.resources,
         };
 
         const updatedManifest: RolesManifest = {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { handoffView } from '../dashboard/handoff-view.js';
 import { dashboardMessages } from '../dashboard/locales.js';
-import type { HandoffRow } from '../dashboard/workflow-runs.js';
+import type { HandoffRow, LocalRunRow } from '../dashboard/workflow-runs.js';
 import { RunIdSchema } from '../workflow/store.js';
 
 const messages: Record<string, string> = dashboardMessages;
@@ -32,10 +32,11 @@ function row(run: string, { isMine, offer }: Pick<HandoffRow, 'isMine' | 'offer'
 }
 
 const NONE = { env: [], prompts: [] };
-const RUNNABLE = { at: '2026-10-28T09:05:00.000Z', needs: [], uses: NONE, lacks: [] };
-const GATED = { at: '2026-10-28T09:05:00.000Z', needs: ['only a person can answer the approval at ship'], uses: NONE, lacks: [] };
+const RUNNABLE = { at: '2026-10-28T09:05:00.000Z', needs: [], mayNeed: [], uses: NONE, lacks: [] };
+const GATED = { at: '2026-10-28T09:05:00.000Z', needs: ['only a person can answer the approval at ship'], mayNeed: ['ship'], uses: NONE, lacks: [] };
+const PERHAPS = { at: '2026-10-28T09:05:00.000Z', needs: [], mayNeed: ['pair', 'ship'], uses: NONE, lacks: [] };
 const SIGNED = {
-  at: '2026-10-28T09:05:00.000Z', needs: [], uses: { env: ['SIGNING_KEY'], prompts: ['notes'] },
+  at: '2026-10-28T09:05:00.000Z', needs: [], mayNeed: [], uses: { env: ['SIGNING_KEY'], prompts: ['notes'] },
   lacks: [{ reason: 'sign requires env SIGNING_KEY, which has no value here', fix: 'run teamai env set SIGNING_KEY, or set it in the environment' }],
 };
 
@@ -57,6 +58,19 @@ describe('the Handed-off runs panel', () => {
       'teamai workflow resume r0000000000000004 --claim',
     ]);
     expect(html).toContain('This install drives it');
+  });
+
+  it('tells a run that needs a person now from one that may need a person later, which a runner takes and a person can claim', () => {
+    const now = render([row('r0000000000000002', { isMine: false, offer: GATED })]).html;
+    const later = render([row('r0000000000000003', { isMine: false, offer: PERHAPS })]).html;
+
+    expect(now).toContain('Needs a person now');
+    expect(now).not.toContain('May need a person at');
+    expect(copied(now)).toEqual(['teamai workflow resume r0000000000000002 --claim']);
+    expect(later).toContain('May need a person at');
+    expect(later).toContain('<span data-verbatim>pair, ship</span>');
+    expect(later).not.toContain('Needs a person now');
+    expect(copied(later)).toEqual(['teamai workflow resume --next', 'teamai workflow resume r0000000000000003 --claim']);
   });
 
   it('names a run by its workflow\'s alias, with the workflow\'s name under it', () => {
@@ -83,7 +97,34 @@ describe('the Handed-off runs panel', () => {
       row('r0000000000000004', { isMine: false }),
       row('r0000000000000005', { isMine: true }),
       row('r0000000000000006', { isMine: false, offer: SIGNED }),
+      row('r0000000000000007', { isMine: false, offer: PERHAPS }),
     ], 'zh-CN');
     expect(render([], 'zh-CN').keys.concat(keys).filter((key) => !Object.hasOwn(dashboardMessages, key))).toEqual([]);
+  });
+});
+
+describe('a local run another install took', () => {
+  /** The state the Local runs table shows for `taken`, in `language`, with every message key it asked to translate. */
+  function state(taken: NonNullable<LocalRunRow['elsewhere']>, language: 'en' | 'zh-CN' = 'en'): { text: string; keys: string[] } {
+    const keys: string[] = [];
+    const t = (text: string) => {
+      keys.push(text);
+      return language === 'zh-CN' && Object.hasOwn(dashboardMessages, text) ? messages[text] : text;
+    };
+    const e = (value: unknown) => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    const label = (text: string) => e(t(text));
+    const takenState = new Function('t', 'e', 'label', 'number', 'when', `${handoffView}\nreturn takenState;`)(t, e, label, String, String) as (taken: unknown) => string;
+    return { text: takenState(taken).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim(), keys };
+  }
+
+  const bob = { id: 'install-bob', user: 'bob' };
+
+  it('says who holds it now, or how it ended there, never that it runs here', () => {
+    expect(state({ kind: 'claimed', owner: bob, ownedAt: '2026-10-28T09:00:00.000Z', isOffered: false }).text).toBe('Held by bob');
+    expect(state({ kind: 'claimed', owner: bob, ownedAt: '2026-10-28T09:00:00.000Z', isOffered: true }).text).toBe('Held by bob · Offered');
+    expect(state({ kind: 'ended', owner: bob, status: 'succeeded' }).text).toBe('Succeeded · Ended by bob');
+
+    const keys = [state({ kind: 'claimed', owner: bob, ownedAt: '2026-10-28T09:00:00.000Z', isOffered: true }, 'zh-CN'), state({ kind: 'ended', owner: bob, status: 'cancelled' }, 'zh-CN')].flatMap((shown) => shown.keys);
+    expect(keys.filter((key) => !Object.hasOwn(dashboardMessages, key))).toEqual([]);
   });
 });

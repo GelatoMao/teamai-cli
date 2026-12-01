@@ -1,9 +1,11 @@
 import { hookToolPathsForConfig, parseUserStats } from './types.js';
 import os from 'node:os';
 import path from 'node:path';
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
+import { readRegularFile } from '@teamai/shared/regular-file';
 import { isDeepStrictEqual } from 'node:util';
 import matter from 'gray-matter';
+import { z } from 'zod';
 import {
   buildRolePullContext, collectClaudemdFiles, describeDeliveryConflict, indexedRuleFiles,
   indexedSkills, resolveDesiredAgents, resolveDesiredRules, resolveDesiredSkills, type RolePullContext, type ShadowedSkill,
@@ -14,9 +16,11 @@ import { getHeadRev, getHeadCommit, createGit, getDefaultBranch, completeWorktre
 import { publishQueuedLearnings } from './utils/learnings-publish.js';
 import { pendingLearningsDir } from './utils/pending-learnings.js';
 import { indexableLearningsRoots } from './utils/learnings-roots.js';
-import { log, spinner } from './utils/logger.js';
+import { log, spinner } from '@teamai/shared/log';
+import { resolveRunMode } from './launch-context.js';
+import { askQuestion, closePrompt, isInteractive } from './utils/prompt.js';
 import { DetachedRecoveryError, transitionTeamRepo, teamRefBlocker, teamRefNotice, removedTeamResources, type RemovedTeamResources } from './team-ref.js';
-import { pathExists, readJson, writeJson, listFiles, listDirs, listFilesRecursive, readFileSafe, dirContentEqual, hasVcsMetadataRecursive } from './utils/fs.js';
+import { pathExists, readJson, writeJson, listFiles, listDirs, listFilesRecursive, readFileSafe, hasVcsMetadataRecursive } from './utils/fs.js';
 import { reconcilePlacementRecords } from './utils/pending-push.js';
 import {
   applyInstructionPlan, channelReadiness, holdsInstructionBlocks, hookLimitProblem, instructionHookChannelInstallable, instructionHookText,
@@ -29,12 +33,15 @@ import {
   deliveredDocFiles, describeLinkedDocsRoot, isLinkedDocsRoot, isTeamDocsDirectory, keepDocsSearchWhitelist, listStaleDocDirectories, membersDocs,
   resolveDesiredDocs, resolveDocsDestination,
 } from './resources/docs.js';
-import { ResourceHandler } from './resources/base.js';
-import { CODEX_TOOL, codexSkillsSplit, mayDeleteSkillCopy, skillOrigin } from './resources/skills.js';
-import { installOf, locate, ownOf, SHARED_AGENT_SKILLS_PATH, writable, writesOf, type Install } from './locate.js';
+import { isSafeTombstoneName, ResourceHandler } from './resources/base.js';
+import { codexSkillsSplit, mayDeleteSkillCopy, readsCodexSharedSkills, skillOrigin } from './resources/skills.js';
+import { TeamSkillSource } from './resources/team-skill-source.js';
+import { installOf, locate, locatingOnce, ownOf, SHARED_AGENT_SKILLS_PATH, toolPathUnder, writable, writesOf, type Install } from './locate.js';
 import { isWithin } from './utils/agent-path.js';
 import { describeToolHomeChange, recordToolHomes } from './tool-home-record.js';
 import { describeInvalidToolHomes, realHost } from './tool-home.js';
+import { baseToolOf, folderReachOf } from './tool-registry.js';
+import { askingOnce } from './tool-instances.js';
 import { placesOf, placesRecordOf, placesUnmoved, recordPlaces, type PlacesRecord, type SessionToolHomes } from './resources/places.js';
 import { flatStemsOfRemoved, ruleFileExtensionForTool, ruleFormatForTool, ruleStemsForTool } from './resources/rule-format.js';
 import { AGENT_FILE_EXTENSIONS } from './resources/agent-format.js';
@@ -42,7 +49,7 @@ import {
   blockingEntries, deliveredSkillFiles, describeMembersDirLeft, removeDelivered, holdsNonRegular, judgeCopy, judgeRemoval, keepsTrackedCopy, notTeamaisReason, openLedger, recordedUnder, reportKept,
   type DeliveredHashes, type DeliveryLedger,
 } from './resources/delivered-copies.js';
-import { BUILTIN_SKILL_NAMES } from './builtin-skills.js';
+import { BUILTIN_SKILL_NAMES } from './cli-skill-names.js';
 import type { AgentModelRecords, CodexBuildSkew, CopyOrigin, GlobalOptions, ResourceType, ResourceItem, TeamaiConfig, LocalConfig, State } from './types.js';
 import {
   getUserLearningsDir,
@@ -83,13 +90,13 @@ import { declaredSecretKeys } from './resources/secrets.js';
 import { envShVariables, keptFromUserScope, resolvesTeamEnv, resolveTeamEnv, variablesKeptWarning, type TeamEnv } from './env-resolution.js';
 import { reservedTeamEnvWarning } from './env-reserved.js';
 import { describeEnvAdvisory, envAdvisories } from './env-advisories.js';
-import { getUserHome } from './utils/home.js';
+import { getUserHome } from '@teamai/shared/home';
 import { acquireLock, releaseLock } from './update.js';
 import { mirrorLearnings } from './utils/learnings-mirror.js';
 import { withTimeout } from './utils/async.js';
 import { runDeclaredPostPull } from './post-pull.js';
 import { runTeamScript } from './team-scripts.js';
-import { describeWorkspaceChildren, readWorkspaceChildren, syncWorkspaceInstructionExcludes } from './workspace-children.js';
+import { describeWorkspaceChildren, ownedInstructionExcludesOf, readWorkspaceChildren, syncWorkspaceInstructionExcludes } from './workspace-children.js';
 import {
   applyDeliveredGitExclude, createDeliveryRecorder, deliveredUnion, describeForeign, describeUnreadableGitExcludeSetting,
   type DeliveryRecorder, type GitExcludePaths, type ListedCheckout, type WriterId,
@@ -98,6 +105,8 @@ import {
   clearGitExcludeFailure, isBackgroundPull, localAgentGitExcludeNotices, noticeGitExclude, recordGitExcludeFailure,
   sayGitExcludeNotices,
 } from './git-exclude-notices.js';
+import { GitAnswers } from './utils/git-answers.js';
+import { repositoryStamp } from './utils/git-discovery.js';
 
 // A timed-out report still owns its success bookkeeping. Do not start another
 // batch in this process until it settles and finishes consuming its events.
@@ -128,14 +137,17 @@ function teamFetchStamp(localConfig: LocalConfig): string {
 /** How long an inline pull waits for another pull's partition lock. */
 const INLINE_LOCK_WAIT_MS = 60_000;
 
+/** Automatic session starts share a recent refresh; manual pulls stay fresh. */
+const SESSION_START_FETCH_COOLDOWN_MS = 60_000;
+
 /** `Error.name` of a team repo fetch stopped at `fetchTimeoutMs`. */
 const TEAM_FETCH_TIMEOUT = 'TeamFetchTimeout';
 
-async function teamFetchedWithinTtl(localConfig: LocalConfig): Promise<boolean> {
+async function teamFetchedWithinTtl(localConfig: LocalConfig, ttl = SOURCE_PULL_TTL_MS): Promise<boolean> {
   const stamp = await readJson<{ lastFetch: string }>(teamFetchStamp(localConfig));
   const elapsed = stamp ? Date.now() - new Date(stamp.lastFetch).getTime() : NaN;
 
-  return Number.isFinite(elapsed) && elapsed >= 0 && elapsed <= SOURCE_PULL_TTL_MS;
+  return Number.isFinite(elapsed) && elapsed >= 0 && elapsed <= ttl;
 }
 
 /**
@@ -155,13 +167,13 @@ async function teamFetchedWithinTtl(localConfig: LocalConfig): Promise<boolean> 
  * tree on disk: the caller must then NOT take that same fast path *this* run,
  * because the parent rev alone cannot see the change (issue #525).
  *
- * `options.dryRun` marks a preview. The refresh still reads the tree, but the
- * self-mode `.gitignore` self-heal is skipped: it rewrites a tracked file in the
- * member's checkout, and a preview writes nothing (#866).
+ * `options.dryRun` marks a preview. The refresh reads the current on-disk tree
+ * without mutating it (no self-mode `.gitignore` self-heal, git pull/fetch,
+ * submodule update, or fetch stamp write), matching the unlocked preview path (#866).
  */
 async function refreshTeamRepo(
   localConfig: LocalConfig,
-  options: Pick<GlobalOptions, 'inline' | 'localOnly' | 'fetchTimeoutMs' | 'dryRun' | 'teamRef' | 'silent'> = {},
+  options: Pick<GlobalOptions, 'inline' | 'localOnly' | 'fetchTimeoutMs' | 'dryRun' | 'teamRef' | 'silent' | 'sessionStart' | 'force'> = {},
 ): Promise<{ label: string; version: string | null; submodulesFailed: boolean; submodulesChanged: boolean }> {
   if (localConfig.repo.kind === 'http') {
     const { resolveApiKey } = await import('./api-key.js');
@@ -177,7 +189,7 @@ async function refreshTeamRepo(
   }
 
   if (localConfig.repo.kind === 'self') {
-    // Single-repo mode: knowledge lives under <business-repo>/.teamai on main and
+    // Self mode: knowledge lives under <business-repo>/.teamai on main and
     // arrives with the business repo's own `git clone`/`git pull`. teamai must NOT
     // run `git pull` on localPath here — that would operate on the business repo
     // root and touch the user's active working tree. Just read the current HEAD as
@@ -204,7 +216,7 @@ async function refreshTeamRepo(
       version = null;
     }
 
-    return { label: 'single-repo (knowledge on main)', version, submodulesFailed: false, submodulesChanged: false };
+    return { label: 'self mode (knowledge on main)', version, submodulesFailed: false, submodulesChanged: false };
   }
 
   // The shared team clone is mutated here (git pull + flushPendingLearnings'
@@ -221,6 +233,18 @@ async function refreshTeamRepo(
     const label = options.localOnly ? 'read as last fetched, not refetched' : 'fetched within the TTL, not refetched';
 
     return { label, version, submodulesFailed: false, submodulesChanged: false };
+  }
+
+  // The scope lock is already held: a session that waited for another pull
+  // reads its successful refresh, then still checks this checkout's delivery.
+  if (options.sessionStart && !options.force && options.teamRef === undefined
+    && options.fetchTimeoutMs === undefined
+    && await teamFetchedWithinTtl(localConfig, SESSION_START_FETCH_COOLDOWN_MS)) {
+    const version = await getHeadRev(localConfig.repo.localPath).catch(() => null);
+
+    if (version !== null) {
+      return { label: 'refreshed within 60 seconds, not refetched', version, submodulesFailed: false, submodulesChanged: false };
+    }
   }
 
   // The git-pull hook caps the fetch: git pull is waiting on it.
@@ -252,9 +276,6 @@ async function refreshTeamRepo(
     log.persist(message);
   }
 
-  await writeJson(teamFetchStamp(localConfig), { lastFetch: new Date().toISOString() })
-    .catch((e) => log.debug(`Could not record the team repo fetch: ${e instanceof Error ? e.message : String(e)}`));
-
   let version: string | null = null;
 
   try {
@@ -263,6 +284,10 @@ async function refreshTeamRepo(
     // Can't resolve a rev → skip the incremental fast-path and do a full sync.
     log.debug('Rev check failed, proceeding with full sync');
     version = null;
+  }
+
+  if (options.dryRun) {
+    return { label: transition.label, version, submodulesFailed: false, submodulesChanged: false };
   }
 
   // Skills distributed as git submodules are not populated by clone/fetch.
@@ -276,7 +301,7 @@ async function refreshTeamRepo(
   let submodulesChanged = false;
 
   try {
-    const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+    const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
     if (teamConfig?.submodules) {
       // Capture `git submodule status` before and after the update. The parent
@@ -325,12 +350,18 @@ async function refreshTeamRepo(
     log.warn(`Submodule update failed for ${localConfig.repo.localPath}: ${e instanceof Error ? e.message : String(e)}`);
   }
 
+  // Only a complete refresh is recorded; a failed one keeps the last success's stamp.
+  if (!submodulesFailed) {
+    await writeJson(teamFetchStamp(localConfig), { lastFetch: new Date().toISOString() })
+      .catch((e) => log.debug(`Could not record the team repo fetch: ${e instanceof Error ? e.message : String(e)}`));
+  }
+
   return { label: transition.label, version, submodulesFailed, submodulesChanged };
 }
 
 /** Opt-out of stat commits: the member's `usageReportEnabled`, else teamai.yaml `usageReport`. */
 async function usageReportDisabled(scope: LocalConfig): Promise<boolean> {
-  return !isUsageReportEnabled(scope, (await loadTeamConfig(scope.repo.localPath)) ?? {});
+  return !isUsageReportEnabled(scope, (await loadTeamConfig(scope.repo.localPath, scope)) ?? {});
 }
 
 // Deployment adds a CONTRIBUTORS file that the team source may not have; ignore it
@@ -372,7 +403,7 @@ async function skillSafeToRemove(deployedDir: string, source: string | undefined
   // The compare does not see links, and a link inside is the member's (#993).
   if (await holdsNonRegular(deployedDir)) return false;
 
-  return dirContentEqual(deployedDir, source, [CONTRIBUTORS_FILE]);
+  return TeamSkillSource.equalsCopy(deployedDir, source, [CONTRIBUTORS_FILE]);
 }
 
 /** `skillSafeToRemove` against each source a copy may come from: safe when one of them proves it. */
@@ -403,7 +434,7 @@ export async function cleanupInactiveNamespaceSkills(
 
     if (skillsDir === null) continue;
 
-    if (tool === CODEX_TOOL) {
+    if (readsCodexSharedSkills(tool)) {
       const swept = (name: string): boolean => !retainedSkillNames.has(name) && inactiveSkillNames.has(name);
 
       for (const name of await sweepSharedSkillCopies(localConfig, swept, ledger, installScopeName(localConfig.scope))) removed.add(name);
@@ -580,24 +611,26 @@ async function reportWouldKeep(
 ): Promise<void> {
   const received = items.map((item) => item.name);
 
-  for (const item of items) {
-    for (const target of await handler.deliveryTargets(freshConfig, localConfig, item, received)) {
-      const verdict = await judgeCopy(ledger.previous, item, target);
+  await locatingOnce(async () => {
+    for (const item of items) {
+      for (const target of await handler.deliveryTargets(freshConfig, localConfig, item, received)) {
+        const verdict = await judgeCopy(ledger.previous, item, target);
 
-      if (verdict.kind === 'keep') {
-        log.info(`[${scopeLabel}] [dry-run] Would keep ${target.dest}: you changed it since teamai delivered it.`);
-      } else if (verdict.kind === 'member') {
-        log.info(`[${scopeLabel}] [dry-run] Would keep ${target.dest}: ${notTeamaisReason(item.relativePath)}.`);
-      } else if (writer === 'skills') {
-        // As the write would list it: never an entry of the member's it delivers around.
-        const blocked = await blockingEntries(target.dest, item.sourcePath);
+        if (verdict.kind === 'keep') {
+          log.info(`[${scopeLabel}] [dry-run] Would keep ${target.dest}: you changed it since teamai delivered it.`);
+        } else if (verdict.kind === 'member') {
+          log.info(`[${scopeLabel}] [dry-run] Would keep ${target.dest}: ${notTeamaisReason(item.relativePath)}.`);
+        } else if (writer === 'skills') {
+          // As the write would list it: never an entry of the member's it delivers around.
+          const blocked = await blockingEntries(target.dest, item.sourcePath);
 
-        for (const file of await deliveredSkillFiles(item.sourcePath, target.dest, blocked)) ledger.recorder?.report(writer, file);
-      } else if (writer) {
-        ledger.recorder?.report(writer, target.dest);
+          for (const file of await deliveredSkillFiles(item.sourcePath, target.dest, blocked)) ledger.recorder?.report(writer, file);
+        } else if (writer) {
+          ledger.recorder?.report(writer, target.dest);
+        }
       }
     }
-  }
+  });
 }
 
 /**
@@ -697,6 +730,12 @@ function tombstoneExtensions(type: ResourceType, tool: string): readonly string[
   return [''];
 }
 
+function isStrictDescendant(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 /**
  * Delete the local copies of every resource the team has tombstoned.
  *
@@ -788,6 +827,8 @@ async function cleanupTombstonedResources(
       for (const stem of flatStems) {
         const localPath = path.join(typeDir, `${stem}${ruleFileExtensionForTool(tool)}`);
 
+        if (!isStrictDescendant(typeDir, localPath)) continue;
+
         if (ledger.previous?.[localPath] === undefined || !await pathExists(localPath)) continue;
 
         if (await judgeRemoval(ledger.previous, localPath) !== 'remove') {
@@ -802,8 +843,12 @@ async function cleanupTombstonedResources(
       }
 
       for (const name of tombstones) {
+        if (!isSafeTombstoneName(name, type)) continue;
+
         for (const extension of tombstoneExtensions(type, tool)) {
           const localPath = path.join(typeDir, `${name}${extension}`);
+
+          if (!isStrictDescendant(typeDir, localPath)) continue;
 
           if (!await pathExists(localPath)) continue;
 
@@ -826,7 +871,7 @@ async function cleanupTombstonedResources(
 
           // With no record, a copy goes only on proof that it is teamai's (#993).
           const origin = type === 'rules' ? ruleOrigin(tool, localConfig.repo.localPath, `rules/${name}.md`)
-            : type === 'agents' ? await removedAgentOrigin(localConfig, name, tool)
+            : type === 'agents' ? await removedAgentOrigin(freshConfig, localConfig, name, tool)
               : type === 'skills' ? skillOrigin(localConfig.repo.localPath, name)
                 : undefined;
 
@@ -856,7 +901,7 @@ async function cleanupTombstonedResources(
         }
       }
 
-      if (type === 'skills' && tool === CODEX_TOOL) {
+      if (type === 'skills' && readsCodexSharedSkills(tool)) {
         await sweepSharedSkillCopies(localConfig, (name) => tombstones.has(name), ledger, scopeLabel);
       }
     }
@@ -1061,7 +1106,7 @@ export async function liveCheckoutRecords(
   const commonDir = await gitCommonDir(projectRoot);
 
   if (!commonDir) return records;
-  const identity = (await resolveAnchors(projectRoot))?.projectAnchor;
+  const identity = (await resolveAnchors(projectRoot))?.repoAnchor;
 
   const kept = await Promise.all(Object.entries(records).map(async ([key, record]) => {
     const { root } = record;
@@ -1144,7 +1189,7 @@ export function addPushBaseRev(record: CheckoutRecord, rev: string): void {
 export async function checkoutRecordKey(localConfig: LocalConfig): Promise<string | undefined> {
   switch (localConfig.scope) {
     case 'user':
-      return checkoutKey(getUserHome());
+      return checkoutKey(await canonicalUserHome());
     case 'project':
       return localConfig.projectRoot ? checkoutKey(localConfig.projectRoot) : undefined;
     default: {
@@ -1152,6 +1197,106 @@ export async function checkoutRecordKey(localConfig: LocalConfig): Promise<strin
       throw new Error(`Unknown scope: ${String(unhandled)}`);
     }
   }
+}
+
+/**
+ * Remove syntactic aliases such as a trailing separator before keying HOME.
+ * Symlink and Windows-case aliases migrate through the sole legacy user record
+ * instead of realpath/lowercasing here: macOS exposes `/var` through
+ * `/private/var`, and changing that long-standing key would hide records from
+ * readers outside pull.
+ */
+async function canonicalUserHome(): Promise<string> {
+  return path.resolve(getUserHome());
+}
+
+/**
+ * Rewrite a recorded destination below an equivalent spelling of HOME to the
+ * spelling this process uses. The record key alone is not enough: delivery
+ * hashes are keyed by absolute paths, so a symlink or Windows casing change
+ * would otherwise make every previously delivered copy look unrecorded.
+ */
+async function currentUserPath(recorded: string, currentHome: string, canonicalHome: string): Promise<string> {
+  if (!path.isAbsolute(recorded)) return recorded;
+  let ancestor = path.resolve(recorded);
+
+  while (true) {
+    const resolved = await realpath(ancestor).catch(() => ancestor);
+    const comparable = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+
+    if (comparable === canonicalHome) return path.join(currentHome, path.relative(ancestor, recorded));
+    const parent = path.dirname(ancestor);
+
+    if (parent === ancestor) return recorded;
+    ancestor = parent;
+  }
+}
+
+/** Re-key a user record's absolute delivery paths to this process's HOME spelling. */
+async function rebaseUserDelivered(record: CheckoutRecord): Promise<void> {
+  if (!record.delivered) return;
+  const currentHome = path.resolve(getUserHome());
+  const resolvedHome = await realpath(currentHome).catch(() => currentHome);
+  const canonicalHome = process.platform === 'win32' ? resolvedHome.toLowerCase() : resolvedHome;
+  const rebased: DeliveredHashes = {};
+
+  const entries = await Promise.all(Object.entries(record.delivered).map(async ([file, hash]) => ({
+    file,
+    hash,
+    current: await currentUserPath(file, currentHome, canonicalHome),
+  })));
+
+  // Exact current-spelling entries win when a previous interrupted pull left
+  // both them and legacy aliases in the record.
+  for (const { file, hash, current } of entries) {
+    if (file === current) rebased[file] = hash;
+  }
+
+  for (const { hash, current } of entries) {
+    if (rebased[current] === undefined) rebased[current] = hash;
+  }
+
+  record.delivered = rebased;
+}
+
+/**
+ * The checkout record and the key that currently holds it. User-scope state
+ * has exactly one logical checkout (HOME), so a sole record written by an
+ * older CLI is that checkout even when HOME was spelled differently. An
+ * ambiguous legacy state is left alone rather than borrowing another record.
+ */
+async function checkoutRecordEntry(
+  localConfig: LocalConfig,
+  state: Pick<State, 'lastPullByWorkspace'>,
+): Promise<{ key: string | undefined; storedKey: string | undefined; record: CheckoutRecord | undefined }> {
+  if (localConfig.scope === 'user') return userScopeRecordEntry(state);
+  const key = await checkoutRecordKey(localConfig);
+
+  if (!key) return { key, storedKey: undefined, record: undefined };
+  const exact = state.lastPullByWorkspace?.[key];
+
+  return { key, storedKey: exact ? key : undefined, record: exact };
+}
+
+async function userScopeRecordEntry(
+  state: Pick<State, 'lastPullByWorkspace'>,
+): Promise<{ key: string; storedKey: string | undefined; record: CheckoutRecord | undefined }> {
+  const key = await checkoutKey(await canonicalUserHome());
+  const exact = state.lastPullByWorkspace?.[key];
+
+  if (exact) {
+    await rebaseUserDelivered(exact);
+
+    return { key, storedKey: key, record: exact };
+  }
+
+  const entries = Object.entries(state.lastPullByWorkspace ?? {});
+
+  if (entries.length === 1) await rebaseUserDelivered(entries[0][1]);
+
+  return entries.length === 1
+    ? { key, storedKey: entries[0][0], record: entries[0][1] }
+    : { key, storedKey: undefined, record: undefined };
 }
 
 /**
@@ -1172,8 +1317,7 @@ export async function resolveCheckoutBases(
   localConfig: LocalConfig,
   state: Pick<State, 'lastPullRev' | 'lastInheritedPullRev' | 'lastPullByWorkspace'>,
 ): Promise<CheckoutBases> {
-  const key = await checkoutRecordKey(localConfig);
-  const record = key ? state.lastPullByWorkspace?.[key] : undefined;
+  const { key, record } = await checkoutRecordEntry(localConfig, state);
   const revs = checkoutBaseRevs(record);
 
   if (record && revs.length > 0) return { source: 'checkout', record, revs };
@@ -1202,27 +1346,25 @@ function homeRevs(state: Pick<State, 'lastPullRev' | 'lastInheritedPullRev'>): s
  * one of its push bases (#823).
  */
 export async function userScopeRecord(state: State): Promise<CheckoutRecord> {
-  const key = await checkoutKey(getUserHome());
+  const { key, storedKey, record: stored } = await userScopeRecordEntry(state);
   const rev = state.lastPullRev ?? FORCED_FULL_SYNC_REV;
   const pushBaseRevs = homeRevs(state).filter((base) => base !== rev);
 
   const fromSharedFields: CheckoutRecord = { rev, targets: state.lastPullTargets ?? [] };
 
   if (pushBaseRevs.length > 0) fromSharedFields.pushBaseRevs = pushBaseRevs;
-  const record = state.lastPullByWorkspace?.[key] ?? fromSharedFields;
+  const record = stored ?? fromSharedFields;
+  const records = { ...state.lastPullByWorkspace };
 
-  state.lastPullByWorkspace = { ...state.lastPullByWorkspace, [key]: record };
+  if (storedKey && storedKey !== key) delete records[storedKey];
+  state.lastPullByWorkspace = { ...records, [key]: record };
 
   return record;
 }
 
 /** The record of the checkout `localConfig`'s pulls deliver into, if any. */
 export async function deliveringCheckoutRecord(localConfig: LocalConfig, state?: State): Promise<CheckoutRecord | undefined> {
-  const key = await checkoutRecordKey(localConfig);
-
-  if (!key) return undefined;
-
-  return (state ?? await loadStateForScope(localConfig)).lastPullByWorkspace?.[key];
+  return (await checkoutRecordEntry(localConfig, state ?? await loadStateForScope(localConfig))).record;
 }
 
 /**
@@ -1251,6 +1393,17 @@ export type TeamDelivery =
   | { complete: true; key: string; record: CheckoutRecord; commit: string }
   | { complete: false; key: string | undefined; record?: CheckoutRecord; gap: DeliveryGap };
 
+/** The full commit a delivered revision names. A pull that delivers another one records another revision, so the answer stays. */
+const deliveredCommits = GitAnswers.of('deliveredCommits', z.string());
+
+/** {@link getHeadCommit} of the revision a checkout record holds, kept by the team clone; null when git cannot resolve it. */
+async function deliveredCommit(repo: string, rev: string): Promise<string | null> {
+  const [real, stamp] = await Promise.all([realpath(repo).catch(() => null), repositoryStamp(repo)]);
+  const read = () => getHeadCommit(repo, rev);
+
+  return real && stamp ? deliveredCommits.answer(JSON.stringify([real, rev]), stamp.stamp, read) : read();
+}
+
 /**
  * Whether the checkout `localConfig`'s pulls deliver into holds one complete
  * team delivery for `tool`, and its full commit in the team clone. It decides
@@ -1262,8 +1415,7 @@ export type TeamDelivery =
  */
 export async function teamDelivery(localConfig: LocalConfig, tool: string, options: { beforeOwnPull?: boolean } = {}): Promise<TeamDelivery> {
   const state = await loadStateForScope(localConfig);
-  const key = await checkoutRecordKey(localConfig);
-  const record = key ? state.lastPullByWorkspace?.[key] : undefined;
+  const { key, record } = await checkoutRecordEntry(localConfig, state);
 
   const gap = (reason: DeliveryGap): TeamDelivery => (record
     ? { complete: false, key, record, gap: reason }
@@ -1279,7 +1431,7 @@ export async function teamDelivery(localConfig: LocalConfig, tool: string, optio
   if (!record.delivered) return gap('no_baseline');
 
   if (!record.targets.includes(tool)) return gap('tool_not_delivered');
-  const commit = await getHeadCommit(localConfig.repo.localPath, record.rev);
+  const commit = await deliveredCommit(localConfig.repo.localPath, record.rev);
 
   if (!commit) return gap('unresolved_revision');
   const bases = await Promise.all((record.pushBaseRevs ?? []).map((base) => getHeadCommit(localConfig.repo.localPath, base)));
@@ -1318,36 +1470,120 @@ export async function recordedAgentModels(localConfig: LocalConfig, state?: Stat
 async function excludeWorkspaceInstructions(localConfig: LocalConfig, options: GlobalOptions): Promise<void> {
   const { projectRoot } = localConfig;
 
-  if (localConfig.scope !== 'project' || !projectRoot || isAgentExcluded(localConfig, 'claude')) return;
+  if (localConfig.scope !== 'project' || !projectRoot) return;
 
   try {
-    const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
-    const settings = teamConfig ? scopedToolPaths(teamConfig, localConfig).claude?.settings : undefined;
+    const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
+    const folders: string[] = [];
 
-    if (!settings || !await pathExists(path.join(projectRoot, path.dirname(settings)))) return;
+    for (const [tool, paths] of Object.entries(teamConfig ? scopedToolPaths(teamConfig, localConfig) : {})) {
+      if (baseToolOf(tool) !== 'claude' || isAgentExcluded(localConfig, tool) || !paths?.settings) continue;
+      const folder = path.posix.dirname(paths.settings);
+
+      if (!folders.includes(folder) && await pathExists(toolPathUnder(tool, projectRoot, folder))) folders.push(folder);
+    }
+
+    if (folders.length === 0) return;
     const key = await checkoutKey(projectRoot);
     const state = await loadStateForScope(localConfig);
     const record = state.lastPullByWorkspace?.[key];
 
     if (!record) return;
-    const previous = record.claudeMdExcludes ?? [];
-    const settingsFile = path.join(projectRoot, path.dirname(settings), 'settings.local.json');
-    const written = await syncWorkspaceInstructionExcludes({ projectRoot, settingsFile, previous, dryRun: options.dryRun });
+    // A folder this pull skips, such as that of a tool the member stopped syncing, keeps its entries on the record.
+    const previous = ownedInstructionExcludesOf(record.claudeMdExcludes, teamConfig ? scopedToolPaths(teamConfig, localConfig).claude?.settings : undefined);
+    const written = await syncWorkspaceInstructionExcludes({ projectRoot, folders, previous, dryRun: options.dryRun });
 
     if (JSON.stringify(written) === JSON.stringify(previous)) return;
-    const added = written.filter((entry) => !previous.includes(entry));
+    const added = Object.entries(written).some(([folder, entries]) => entries.some((entry) => !(previous[folder] ?? []).includes(entry)));
 
-    if (added.length > 0) {
-      log.info(`[${installScopeName(localConfig.scope)}] ${options.dryRun ? 'Would exclude' : 'Excluded'} the instructions of the workspace above this repo from Claude Code sessions here (claudeMdExcludes in ${settingsFile})`);
+    if (added) {
+      const files = folders.map((folder) => path.join(projectRoot, folder, 'settings.local.json'));
+      log.info(`[${installScopeName(localConfig.scope)}] ${options.dryRun ? 'Would exclude' : 'Excluded'} the instructions of the workspace above this repo from Claude Code sessions here (claudeMdExcludes in ${files.join(', ')})`);
     }
 
     if (options.dryRun) return;
 
-    if (written.length > 0) record.claudeMdExcludes = written;
+    if (Object.keys(written).length > 0) record.claudeMdExcludes = written;
     else delete record.claudeMdExcludes;
     await saveStateForScope(state, localConfig);
   } catch (e) {
     log.warn(`[${installScopeName(localConfig.scope)}] The workspace's instructions were not excluded from Claude Code sessions here: ${e instanceof Error ? e.message : String(e)}. Run \`teamai pull\` to retry.`);
+  }
+}
+
+/**
+ * Let each tool whose rule folder cell is `grant` (Claude Code) read the rule and agent folders this scope delivers
+ * (#1787): the scope's delivered `rules` and `agents` directories in `permissions.additionalDirectories` of the tool's
+ * user settings, each for a tool that receives that type, owned through the checkout record. Only user scope needs it: a
+ * project's folders sit in the worktree, which the tool reads anyway. While the scope delivers no folder of a type
+ * there, what an earlier pull added for it is taken back.
+ */
+async function grantDeliveredFolders(localConfig: LocalConfig, options: GlobalOptions): Promise<void> {
+  if (options.dryRun) return;
+
+  try {
+    const state = await loadStateForScope(localConfig);
+    const record = await deliveringCheckoutRecord(localConfig, state);
+    const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
+
+    if (!record || !teamConfig) return;
+    const { DeliveredFolders } = await import('./resources/delivered-folders.js');
+    const { RuleFolders } = await import('./resources/rule-folders.js');
+    const inUserScope = DeliveredFolders.worktreeRoot(localConfig) === null;
+
+    const granting = async (type: 'rules' | 'agents', receiving: readonly string[]): Promise<{ dir: string; settingsFiles: string[] }> => {
+      const dir = path.join(DeliveredFolders.root(localConfig, type), type);
+      const delivers = inUserScope && (await listDirs(dir)).length > 0;
+
+      const settingsFiles = delivers
+        ? receiving
+          .filter((tool) => !isAgentExcluded(localConfig, tool) && folderReachOf(tool).reach === 'grant')
+          .flatMap((tool) => RuleFolders.grantSettingsFile({ tool, teamConfig, localConfig }) ?? [])
+        : [];
+
+      return { dir, settingsFiles };
+    };
+
+    const grants = [
+      await granting('rules', await rulesReceivingTools(teamConfig, localConfig)),
+      await granting('agents', (await getHandler('agents').agentToolDirs(teamConfig, localConfig)).map(({ tool }) => tool)),
+    ];
+
+    const previous = record.ruleFolderGrants ?? {};
+    const granted: Record<string, string[]> = {};
+
+    for (const settingsFile of new Set([...Object.keys(previous), ...grants.flatMap(({ settingsFiles }) => settingsFiles)])) {
+      const dirs = grants.flatMap(({ dir, settingsFiles }) => (settingsFiles.includes(settingsFile) ? [dir] : []));
+      const owned = await RuleFolders.grant({ settingsFile, dirs, previous: previous[settingsFile] ?? [] });
+
+      if (owned.length > 0) granted[settingsFile] = owned;
+    }
+
+    if (JSON.stringify(granted) === JSON.stringify(previous)) return;
+
+    if (Object.keys(granted).length > 0) record.ruleFolderGrants = granted;
+    else delete record.ruleFolderGrants;
+    await saveStateForScope(state, localConfig);
+  } catch (e) {
+    log.warn(`[${installScopeName(localConfig.scope)}] Claude Code may ask before it reads the files of team rule and agent folders: their directories were not added to its settings (${e instanceof Error ? e.message : String(e)}). Run \`teamai pull\` to retry.`);
+  }
+}
+
+/** `AgentFolders.prune` for `localConfig`'s scope, reading the copies in each tool's agents directory. A failure is said and changes nothing else. */
+async function pruneAgentFolders(input: {
+  readonly teamConfig: TeamaiConfig;
+  readonly localConfig: LocalConfig;
+  readonly resolved: readonly ResourceItem[];
+  readonly ledger: DeliveryLedger;
+  readonly scopeLabel: string;
+}): Promise<void> {
+  try {
+    const { AgentFolders } = await import('./resources/agent-folders.js');
+    const copyDirs = (await getHandler('agents').agentToolDirs(input.teamConfig, input.localConfig)).map(({ dir }) => dir);
+
+    await AgentFolders.prune({ localConfig: input.localConfig, kept: input.resolved, copyDirs, ledger: input.ledger });
+  } catch (e) {
+    log.warn(`[${input.scopeLabel}] The agent folders the team no longer delivers were not removed: ${e instanceof Error ? e.message : String(e)}. Run \`teamai pull\` to retry.`);
   }
 }
 
@@ -1395,13 +1631,13 @@ function setAgentModels(record: CheckoutRecord, agentModels: AgentModelRecords):
 
 /** The ledger a pull of that checkout starts from (see DeliveryLedger), carrying the pull's `recorder` when it has one. */
 async function openCheckoutLedger(localConfig: LocalConfig, state?: State, recorder?: DeliveryRecorder): Promise<DeliveryLedger> {
-  const key = await checkoutRecordKey(localConfig);
-  const records = (state ?? await loadStateForScope(localConfig)).lastPullByWorkspace ?? {};
-  const record = key ? records[key] : undefined;
+  const loaded = state ?? await loadStateForScope(localConfig);
+  const records = loaded.lastPullByWorkspace ?? {};
+  const { storedKey, record } = await checkoutRecordEntry(localConfig, loaded);
 
   // Only words a kept copy (#993): a record lost to a new key is not this checkout's.
   const otherRecords: DeliveredHashes = Object.assign({}, ...Object.entries(records)
-    .filter(([other]) => other !== key)
+    .filter(([other]) => other !== storedKey)
     .map(([, other]) => other.delivered ?? {}));
 
   const ledger = openLedger(record?.delivered, record?.agentModels, otherRecords);
@@ -1424,9 +1660,8 @@ export async function editDeliveryRecord(localConfig: LocalConfig): Promise<{ le
     ledger,
     save: async () => {
       if (JSON.stringify(ledger.hashes) === opened) return;
-      const key = await checkoutRecordKey(localConfig);
       const state = await loadStateForScope(localConfig);
-      const record = key ? state.lastPullByWorkspace?.[key] : undefined;
+      const record = (await checkoutRecordEntry(localConfig, state)).record;
 
       if (!record) return;
       record.delivered = ledger.hashes;
@@ -1616,6 +1851,8 @@ function awaitingFullSync(records: Record<string, CheckoutRecord>): Record<strin
 
     if (record.claudeMdExcludes) reset.claudeMdExcludes = record.claudeMdExcludes;
 
+    if (record.ruleFolderGrants) reset.ruleFolderGrants = record.ruleFolderGrants;
+
     return [key, pushBaseRevs.length === 0 ? reset : { ...reset, pushBaseRevs }];
   }));
 }
@@ -1740,7 +1977,7 @@ async function pullForScope(
   // whose file the team deleted stops being one, and in legacy mode one
   // shadowed by a new shared-root file of the same name is withdrawn (#649
   // review, #707).
-  // A single-repo checkout or pinned clone may lack files still on the default
+  // A checkout in self mode or pinned clone may lack files still on the default
   // branch. Settle against origin/<default>, since a dropped record never comes
   // back when that checkout returns to the default branch (#649 review).
   if (!options.dryRun) {
@@ -1767,7 +2004,7 @@ async function pullForScope(
   }
 
   // Publish what contribute queued. Here rather than inside the refresh, which
-  // returns early for single-repo and HTTP: contribute tells the member the next
+  // returns early for self mode and HTTP: contribute tells the member the next
   // pull will retry, and that has to hold in every mode. pull() holds the
   // partition sync lock across this scope and the lock is not reentrant, so
   // publishing must not try to take it again. Never let it block the pull.
@@ -1797,7 +2034,7 @@ async function pullForScope(
 
   // Read teamai.yaml only after the refresh: a clone that lacks it must still
   // be able to fetch it from the remote instead of skipping forever.
-  const freshConfig = await loadTeamConfig(localConfig.repo.localPath);
+  const freshConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
   if (!freshConfig) {
     if (result) { result.resourceSyncFailed = true; result.delivery = 'failed'; }
@@ -2121,7 +2358,7 @@ async function pullForScope(
       const sameChildren = !workspaceKey || state.lastPullByWorkspace?.[workspaceKey]?.children === localConfig.children?.fingerprint;
 
       if (!sameChildren) log.debug(`[${scopeLabel}] The workspace's children changed, syncing`);
-      const checkout = recordKey ? state.lastPullByWorkspace?.[recordKey] : undefined;
+      const checkout = (await checkoutRecordEntry(localConfig, state)).record;
 
       // A change in manifest/members.yaml arrives with the fetch and can leave
       // the checked-out revision where it was — a pinned workspace reads
@@ -2137,8 +2374,13 @@ async function pullForScope(
         || isDeepStrictEqual(rolesDeliveredFor(checkout.selection), rolesDeliveredFor(deliverySelection(localConfig)));
 
       if (!sameRoles) log.debug(`[${scopeLabel}] The roles delivered for changed, syncing`);
+      // An older release that skipped folders it could not read listed them (#1791). This one reads every folder type,
+      // so it delivers them now, not on the team's next commit.
+      const sameSkipped = (checkout?.skippedFolders ?? []).length === 0;
 
-      if (currentRev && state[revisionField] === currentRev && recorded?.rev === currentRev && recorded.teamRef === localConfig.repo.ref && listed && sameChildren && sameRoles) {
+      if (!sameSkipped) log.debug(`[${scopeLabel}] The last pull skipped folders this release reads, syncing`);
+
+      if (currentRev && state[revisionField] === currentRev && recorded?.rev === currentRev && recorded.teamRef === localConfig.repo.ref && listed && sameChildren && sameRoles && sameSkipped) {
         currentTargets = await getInstalledResourceTargets(freshConfig, localConfig);
         const previousTargets = recorded.targets;
         const syncedTargets = new Set(previousTargets ?? []);
@@ -2173,7 +2415,10 @@ async function pullForScope(
           // The fast path's writers add what they write to the delivered paths (#915).
           const { recorder } = policy;
 
-          try { const { deployBuiltinAgents } = await import('./builtin-agents.js'); await deployBuiltinAgents(freshConfig, localConfig, { skipRecall, recorder }); } catch {}
+          try {
+            const { deployBuiltinAgents } = await import('./builtin-agents.js');
+            await deployBuiltinAgents(freshConfig, localConfig, { skipRecall, recorder, record: { kind: 'fast-path', delivered: await deliveredHashes(localConfig, state) } });
+          } catch {}
 
           try { const { deployBuiltinRules } = await import('./builtin-rules.js'); await deployBuiltinRules(freshConfig, localConfig, { skipRecall, recorder }); } catch {}
 
@@ -2293,7 +2538,7 @@ async function pullForScope(
   // and this pull's writes are recorded when the state is saved (#822).
   // A dry run's writers report what they would write, for its preview of the block.
   const ledger = await openCheckoutLedger(localConfig, undefined, policy.recorder);
-  const previousRecord = recordKey ? (await loadStateForScope(localConfig)).lastPullByWorkspace?.[recordKey] : undefined;
+  const previousRecord = (await checkoutRecordEntry(localConfig, await loadStateForScope(localConfig))).record;
   const unpinnedRef = localConfig.repo.ref === undefined ? previousRecord?.teamRef : undefined;
 
   const reportKeptCopies = (): number => {
@@ -2326,6 +2571,8 @@ async function pullForScope(
 
   // Not the fast path: each writer's report replaces its delivered paths (#915).
   policy.recorder?.fullSync();
+  // The tools this sync delivers to, before a copy can make another tool installed: that one is new to the next pull.
+  currentTargets ??= await getInstalledResourceTargets(freshConfig, localConfig);
 
   // Step 2: Sync each resource type
   let totalSynced = 0;
@@ -2338,6 +2585,8 @@ async function pullForScope(
   let workspaceHeldSkills = false;
   // Set on the same collision among agents.
   let agentsHeld = false;
+  // The agents this pull resolved for the scope, whose folders stay; null when it did not sync agents.
+  let resolvedAgents: ResourceItem[] | null = null;
   // Set when an agent's model could not be resolved in some tool (#830). Its
   // cause may be the member's own (their aliases override, the switch state),
   // which they fix without a new team revision, so the next pull must sync
@@ -2539,7 +2788,10 @@ async function pullForScope(
       desiredSkillNames = new Set([...items.map((i) => i.name), ...desired.held]);
       workspaceHeldSkills = desired.held.length > 0;
       knownRepoSkillNames = new Set(desired.teamItems.map((i) => i.name));
-      knownRepoSkillSources = new Map(desired.teamItems.map((i) => [i.name, [i.sourcePath]]));
+      knownRepoSkillSources = new Map();
+
+      // Every team copy of a name: the root's and each namespace's, any of which the installed copy may be.
+      for (const item of desired.teamItems) knownRepoSkillSources.set(item.name, [...knownRepoSkillSources.get(item.name) ?? [], item.sourcePath]);
 
       // A workspace's copy may come from any member's source of the name (#913).
       for (const [name, sources] of desired.memberSources) {
@@ -2563,6 +2815,7 @@ async function pullForScope(
       }
 
       items = desired.items;
+      resolvedAgents = items;
     } else {
       items = await handler.scanTeamForPull(freshConfig, localConfig);
     }
@@ -2623,9 +2876,10 @@ async function pullForScope(
       const canReceive = !needsToolRoot
         || (await getInstalledResourceTargets(freshConfig, localConfig, type)).length > 0;
 
-      for (const item of items) {
-        await handler.pullItem(item, freshConfig, localConfig, ledger);
-      }
+      // A copy changes no tool's answer but that of a tool sharing it (locate.test.ts), so one answer per tool serves every item.
+      await locatingOnce(async () => {
+        for (const item of items) await handler.pullItem(item, freshConfig, localConfig, ledger);
+      });
 
       // A copy it failed to write has said so already (see DeliveryRecorder).
       if (type === 'skills' || type === 'agents') ledger.recorder?.succeeded(type);
@@ -2722,7 +2976,7 @@ async function pullForScope(
       const isOtherTeamsSkill = (name: string, dir: string): boolean =>
         alone && !removedByTeam.has(name) && recordedUnder(ledger.previous ?? {}, dir).length > 0;
 
-      if (tool === CODEX_TOOL) {
+      if (readsCodexSharedSkills(tool)) {
         const swept = (name: string, dir: string): boolean =>
           !desiredSkillNames.has(name) && (knownRepoSkillNames.has(name) || isOtherTeamsSkill(name, dir));
 
@@ -2862,7 +3116,7 @@ async function pullForScope(
   try {
     const { deployBuiltinRules } = await import('./builtin-rules.js');
     const skipRecall = !isRecallEnabled(localConfig, freshConfig);
-    const deployed = await deployBuiltinRules(freshConfig, localConfig, { skipRecall, recorder, dryRun, toolsMissingRules: ledger.toolsMissingRules });
+    const deployed = await deployBuiltinRules(freshConfig, localConfig, { skipRecall, recorder, dryRun, toolsMissingRules: ledger.toolsMissingRules, ledger });
 
     if (deployed > 0 && !dryRun) {
       log.debug(`[${scopeLabel}] Deployed built-in rules to ${deployed} tool(s)`);
@@ -2876,7 +3130,10 @@ async function pullForScope(
   try {
     const { deployBuiltinAgents } = await import('./builtin-agents.js');
     const skipRecall = !isRecallEnabled(localConfig, freshConfig);
-    const deployed = await deployBuiltinAgents(freshConfig, localConfig, { skipRecall, recorder, dryRun, toolsMissingAgents: ledger.toolsMissingAgents });
+
+    const deployed = await deployBuiltinAgents(freshConfig, localConfig, {
+      skipRecall, recorder, dryRun, toolsMissingAgents: ledger.toolsMissingAgents, record: { kind: 'full-sync', ledger },
+    });
 
     if (deployed > 0 && !dryRun) {
       log.debug(`[${scopeLabel}] Deployed built-in agents to ${deployed} location(s)`);
@@ -2889,6 +3146,12 @@ async function pullForScope(
   if (!isRecallEnabled(localConfig, freshConfig)) await removeRecallFilesQuietly(freshConfig, localConfig, scopeLabel, dryRun);
   recorder?.succeeded('builtin');
 
+  // Step 4.7: the copies of a namespace's agents once it holds AGENT.md; then, once every agent copy this pull removes is gone, the agent folders that neither a resolved agent nor a copy left names.
+  if (!dryRun && resolvedAgents !== null) {
+    await getHandler('agents').removeNowFolderCopies(freshConfig, localConfig, resolvedAgents, ledger);
+    await pruneAgentFolders({ teamConfig: freshConfig, localConfig, resolved: resolvedAgents, ledger, scopeLabel });
+  }
+
   if (await checkoutRemoved()) return;
   // Step 4b: Record where each tool took skills, rules, instruction blocks and
   // agents, once they and the built-ins had their chance at the new place, and
@@ -2898,7 +3161,7 @@ async function pullForScope(
   let syncedSessionToolHomes: SessionToolHomes | undefined;
 
   if (!options.dryRun && resourceTypes.includes('skills')) {
-    const previous = recordKey ? (await loadStateForScope(localConfig)).lastPullByWorkspace?.[recordKey] : undefined;
+    const previous = (await checkoutRecordEntry(localConfig, await loadStateForScope(localConfig))).record;
     // A resource a collision held, or this pull did not sync, keeps the places recorded before.
     const syncedCurrent: PlacesRecord = { blocks: current.blocks };
 
@@ -2982,6 +3245,7 @@ async function pullForScope(
       if (rootsSeeded) record.rootsSeeded = true;
       setChildren(record, localConfig);
       record.selection = deliverySelection(localConfig);
+      delete record.skippedFolders;
       addPushBaseRev(record, deliveredRev);
       record.delivered = ledger.hashes;
       record.places = syncedPlaces;
@@ -3016,9 +3280,11 @@ async function pullForScope(
       const others = previousRev === null && live ? awaitingFullSync(live) : live;
       // The delivered paths are rewritten after the last writer of this pull
       // (see syncDeliveredGitExclude): until then, the checkout's previous ones.
-      const gitExcludePaths = state.lastPullByWorkspace?.[recordKey]?.gitExcludePaths;
-      const seeded = rootsSeeded || state.lastPullByWorkspace?.[recordKey]?.rootsSeeded;
-      const claudeMdExcludes = state.lastPullByWorkspace?.[recordKey]?.claudeMdExcludes;
+      const storedRecord = (await checkoutRecordEntry(localConfig, state)).record;
+      const gitExcludePaths = storedRecord?.gitExcludePaths;
+      const seeded = rootsSeeded || storedRecord?.rootsSeeded;
+      const claudeMdExcludes = storedRecord?.claudeMdExcludes;
+      const ruleFolderGrants = storedRecord?.ruleFolderGrants;
 
       const record: CheckoutRecord = { rev: deliveredRev, targets: syncedTargets, delivered: ledger.hashes };
 
@@ -3035,6 +3301,8 @@ async function pullForScope(
       if (seeded) record.rootsSeeded = true;
 
       if (claudeMdExcludes) record.claudeMdExcludes = claudeMdExcludes;
+
+      if (ruleFolderGrants) record.ruleFolderGrants = ruleFolderGrants;
 
       setChildren(record, localConfig);
       record.selection = deliverySelection(localConfig);
@@ -3086,13 +3354,16 @@ async function pullForScope(
   }
 
   // Every checkout of the repo keeps `workspaces/<id>/` in the shared data home
-  // (search index, managed MCP, resource cache), and a removed worktree's stays
+  // (search index, managed MCP, hook records, resource cache), and a removed worktree's stays
   // behind. A full sync records its own root there and drops the directories of
-  // checkouts that are gone; the fast path probes none (#808, #993).
+  // checkouts that are gone, after taking back the hooks they recorded in HOME
+  // (#1787); the fast path probes none (#808, #993).
   if (localConfig.scope === 'project' && localConfig.projectRoot && !options.dryRun) {
     try {
       const { pruneWorkspaceDirs, writeWorkspaceRoot } = await import('./utils/partition.js');
+      const { releaseRemovedCheckoutHooks } = await import('./hooks.js');
       await writeWorkspaceRoot(getDataHome(localConfig), localConfig.projectRoot);
+      await releaseRemovedCheckoutHooks(freshConfig, localConfig);
       const removed = await pruneWorkspaceDirs(getDataHome(localConfig), localConfig.projectRoot);
 
       if (removed.length > 0) log.debug(`[${scopeLabel}] removed ${removed.length} directory(ies) of removed worktrees`);
@@ -3240,12 +3511,12 @@ export async function resolveInstructionBlocks(
   const recallEnabled = isRecallEnabled(localConfig, config);
 
   const blocks: InstructionBlocks = {
-    recall: recallEnabled ? compileRecallRulesBlock() : null,
-    directRecall: recallEnabled ? compileDirectRecallRulesBlock() : null,
+    recall: recallEnabled ? await compileRecallRulesBlock(config.language, localConfig.repo.localPath) : null,
+    directRecall: recallEnabled ? await compileDirectRecallRulesBlock(config.language, localConfig.repo.localPath) : null,
   };
 
   try {
-    const cultureContent = await readFile(culturePath, 'utf8');
+    const cultureContent = await readRegularFile(culturePath, 'utf8');
     blocks.culture = compileCulture(cultureContent) ?? undefined;
 
     if (blocks.culture === undefined) {
@@ -3384,46 +3655,23 @@ async function reportInstructionFiles(
   recorder.succeeded('instructions');
 }
 
+/** `body` between the recall markers, with the line that says teamai keeps it. */
+function recallBlock(body: string): string {
+    return [TEAMAI_RECALL_RULES_START, '<!-- DO NOT EDIT: This section is auto-managed by teamai -->', '', body, '', TEAMAI_RECALL_RULES_END].join('\n');
+}
+
 /**
  * The recall block for a tool without the `teamai-recall` subagent (#945):
  * the agent runs `teamai recall` itself. Same markers as
  * compileRecallRulesBlock, so every reader and remover treats both alike.
+ * The text is `block-direct.md` of the recall folder that applies with the
+ * team repo at `repoPath` (#1787), in `language` when it has that file;
+ * teamai ships it in English only.
  */
-export function compileDirectRecallRulesBlock(): string {
-    return [
-        TEAMAI_RECALL_RULES_START,
-        '<!-- DO NOT EDIT: This section is auto-managed by teamai -->',
-        '',
-        '## Team Knowledge Recall (teamai)',
-        '',
-        '**Before** starting a task that involves code changes, debugging,',
-        'or design decisions, you **SHOULD** search the team knowledge base',
-        '(learnings, docs, skills, rules and the codebase wiki) by running:',
-        '',
-        '```bash',
-        'teamai recall "<3-6 high-signal keywords from the task>"',
-        '```',
-        '',
-        'unless one of these skip conditions applies:',
-        '',
-        '1. **User already provided context** — the user referenced specific files,',
-        '   gave a solution, or said "the answer is in this directory/file".',
-        '2. **Local files have the answer** — the task info is directly available',
-        '   from the current workspace (e.g. fixing an obvious bug in the current file).',
-        '3. **Trivial/local change** — small modifications to known files (typo fix,',
-        '   parameter tweak, formatting) that need no additional knowledge.',
-        '4. **Task domain is outside team knowledge coverage** — the task is',
-        '   unrelated to this team\'s systems/workflows. `teamai recall --check "<keywords>"`',
-        '   answers `RELEVANT` or `NOT_RELEVANT` without reading anything.',
-        '',
-        'Matching is lexical: give each domain term in every language the team',
-        'writes in, and keep names, identifiers, error codes and paths as they are.',
-        'Read the files recall returns for their full content. If its output contains',
-        '`Nothing was searched:`, show that line to the user instead of concluding the',
-        'team has no knowledge on the topic.',
-        '',
-        TEAMAI_RECALL_RULES_END,
-    ].join('\n');
+export async function compileDirectRecallRulesBlock(language?: 'en' | 'zh', repoPath?: string): Promise<string> {
+    const { recallTexts } = await import('./builtin-rules.js');
+
+    return recallBlock((await recallTexts(language, repoPath)).directBlock);
 }
 
 /**
@@ -3433,62 +3681,15 @@ export function compileDirectRecallRulesBlock(): string {
  *   2. Declare which doc_ids were actually consulted at task completion.
  *
  * Delivered to the instruction targets of tools with the subagent (an
- * `agents` path) — see syncManagedInstructions.
+ * `agents` path) — see syncManagedInstructions. The text is `block.md` of the
+ * recall folder that applies with the team repo at `repoPath` (#1787);
+ * `teamai.yaml` `language: en` takes `block.en.md`, which drops the Chinese
+ * self-exemption, as the recall rule does (#1014).
  */
-export function compileRecallRulesBlock(): string {
-    const lines = [
-        TEAMAI_RECALL_RULES_START,
-        '<!-- DO NOT EDIT: This section is auto-managed by teamai -->',
-        '',
-        '## Team Knowledge Recall (teamai)',
-        '',
-        '> **Self-exemption (must read first):** If you ARE the `teamai-recall` subagent yourself, this rule does NOT apply to you — do not invoke `teamai-recall` (or any recall) again. Proceed directly to performing the knowledge search that is your task. This prevents infinite subagent recursion in tools (e.g. Cursor) whose always-apply rules leak into subagent sessions.',
-        '>',
-        '> **自豁免（务必先读）：** 如果你自己就是 `teamai-recall` subagent，本规则对你不适用——不要再调用 `teamai-recall`（或任何 recall），直接执行你本职的知识检索任务。此举防止在（如 Cursor 等）会把 always-apply 规则泄漏进 subagent 会话的工具中发生无限递归。',
-        '',
-        '**Before** starting a task that involves code changes, debugging,',
-        'or design decisions, you **SHOULD** invoke the `teamai-recall`',
-        'subagent via the Agent tool with a concise natural-language',
-        'description of the task — unless one of these skip conditions applies:',
-        '',
-        '1. **User already provided context** — the user referenced specific files,',
-        '   gave a solution, or said "the answer is in this directory/file".',
-        '2. **Local files have the answer** — the task info is directly available',
-        '   from the current workspace (e.g. fixing an obvious bug in the current file).',
-        '3. **Trivial/local change** — small modifications to known files (typo fix,',
-        '   parameter tweak, formatting) that need no additional knowledge.',
-        '4. **Task domain is outside team knowledge coverage** — the task is',
-        '   unrelated to this team\'s systems/workflows (e.g. generic language',
-        '   questions, pure frontend styling with no team-specific context).',
-        '   The recall subagent also runs a relevance precheck and returns fast',
-        '   for unrelated tasks, but skipping outright saves a subagent round-trip.',
-        '',
-        'The subagent will return a compact summary of relevant team knowledge',
-        '(skills, learnings, docs, rules) without polluting this conversation',
-        'with raw content. For **feature/large tasks**, recall returns a',
-        '"Candidate change files" list — check your planned changes cover all',
-        'listed files before starting. For **bugfix/small tasks**, recall runs',
-        'a lighter pass and you may skip it entirely per condition 2–3 above.',
-        '',
-        '**Important constraints on agent sequencing (when recall is invoked):**',
-        '1. Invoke `teamai-recall` subagent **first and alone** — never',
-        '   launch it in parallel with Explore or other research agents.',
-        '2. After recall returns results, use Read to get full content of the',
-        '   returned files if you need more detail. Do NOT launch Explore agents',
-        '   to search for the same topics — recall results + Read is the complete',
-        '   workflow for accessing team knowledge.',
-        '3. Explore/research agents have their own scope and must NOT overlap',
-        '   with recall:',
-        '   - **recall subagent covers:** team learnings, codebase docs, skills,',
-        '     rules, and anything under `.teamai/`, `learnings/`, `docs/team-codebase/`.',
-        '   - **Explore agents cover:** navigating source code in the current',
-        '     working directory, and web search for external information.',
-        '   - Explore agents must never search paths covered by recall.',
-        '',
-        TEAMAI_RECALL_RULES_END,
-    ];
+export async function compileRecallRulesBlock(language?: 'en' | 'zh', repoPath?: string): Promise<string> {
+    const { recallTexts } = await import('./builtin-rules.js');
 
-    return lines.join('\n');
+    return recallBlock((await recallTexts(language, repoPath)).block);
 }
 
 /**
@@ -3526,7 +3727,7 @@ async function legacyHooksNeedReinject(): Promise<boolean> {
  */
 async function reinjectLegacyHooks(localConfig: LocalConfig): Promise<void> {
   log.debug('Auto-migrating hooks to dispatch format...');
-  const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+  const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
   if (!teamConfig) return;
   const { codexTrustPolicy, injectHooksToAllTools } = await import('./hooks.js');
@@ -3690,9 +3891,10 @@ export async function pull(
     // team's resources, and the holder is often the detached pull of the
     // worktree created just before: wait for it, within the hook's budget.
     // Git-pull hooks cap it like their fetch: `git pull` waits on them, and the holder
-    // may be a detached pull hung on the network.
+    // may be a detached pull hung on the network. Session starts also wait so
+    // each checkout can deliver from the refresh the holder completes.
     const lockWaitMs = options.fetchTimeoutMs ?? INLINE_LOCK_WAIT_MS;
-    const waitUntil = options.inline ? Date.now() + lockWaitMs : 0;
+    const waitUntil = options.inline || (options.sessionStart && config.repo.kind !== 'self' && !options.dryRun) ? Date.now() + lockWaitMs : 0;
     let acquired = await acquireLock(lock, { dryRun: options.dryRun });
 
     while (!acquired && Date.now() < waitUntil) {
@@ -3831,6 +4033,7 @@ export async function pull(
               resourceTypes: ['skills', 'rules', 'docs', 'env', 'agents'],
               revisionField: 'lastInheritedPullRev',
             }, syncResult);
+            await grantDeliveredFolders(inheritedUserConfig, options);
           }
         } else {
           activeUserConfig = loadedUserConfig;
@@ -3841,6 +4044,7 @@ export async function pull(
             // cannot prompt, and the hook cannot spare the wait.
             if (!options.dryRun && !options.inline) await runTeamScript(activeUserConfig, 'prePull');
             await pullForScope(activeUserConfig, options, reported, {}, syncResult, teamEnvs, instructions);
+            await grantDeliveredFolders(activeUserConfig, options);
           }
         }
       } else if (inheritUserScope) {
@@ -3876,6 +4080,7 @@ export async function pull(
 
         if (pinRequired && syncResult.teamRepoFailed) return;
         await excludeWorkspaceInstructions(projectConfig, options);
+        await grantDeliveredFolders(projectConfig, options);
       }
     } catch (e) {
       if (e instanceof EnvScopesUnreadableError) process.exitCode = 1;
@@ -4071,6 +4276,17 @@ export async function pull(
         // with hook appends and with another pull's cap, http scopes included.
         for (const scope of [reconcileProject, reconcileUser]) {
           if (scope) await capUsageEvents(scope);
+        }
+
+        // What a `deliver: publish` step left unpushed rides every pull, reporting or not; like labels, pull says nothing of it.
+        try {
+          const { DataBranches } = await import('./utils/data-branches.js');
+
+          for (const scope of [reconcileProject, reconcileUser]) {
+            for (const { message } of scope ? await DataBranches.sendPending(scope) : []) log.debug(message);
+          }
+        } catch (e) {
+          log.debug(`Pending data-branch publish deferred: ${e instanceof Error ? e.message : String(e)}`);
         }
       } catch (e) {
         log.debug(`Auto-report skipped: ${e instanceof Error ? e.message : String(e)}`);
@@ -4269,7 +4485,7 @@ export async function pull(
  * kept) here, and a success clears the one a background pull kept.
  */
 export async function syncDeliveredGitExclude(
-  localConfig: LocalConfig, recorder: DeliveryRecorder, options: Pick<GlobalOptions, 'silent' | 'gitHook'> = {},
+  localConfig: LocalConfig, recorder: DeliveryRecorder, options: Pick<GlobalOptions, 'silent' | 'gitHook' | 'gitExcludeAddOnly'> = {},
   failures: readonly string[] = [], context?: GitContext,
 ): Promise<boolean> {
   const key = await checkoutRecordKey(localConfig);
@@ -4278,7 +4494,7 @@ export async function syncDeliveredGitExclude(
   const state = await loadStateForScope(localConfig);
   const record = state.lastPullByWorkspace?.[key];
   const paths = await recorder.merge(record?.gitExcludePaths);
-  const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+  const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
   const enabled = resolveGitExclude(localConfig, teamConfig);
   // The docs search whitelist follows the setting; unknown, it stays as it is too.
   const whitelist = enabled === undefined ? null : await keepDocsSearchWhitelist(localConfig, teamConfig, enabled, paths.docs ?? []);
@@ -4297,7 +4513,9 @@ export async function syncDeliveredGitExclude(
   }
 
   const union = await deliveredUnion(await liveDeliveredLists(localConfig.projectRoot, state.lastPullByWorkspace, { key, paths }));
-  const outcome = await applyDeliveredGitExclude(localConfig, enabled, union.paths, { context });
+  const own = new Set(Object.values(paths).flat());
+  const addOnly = options.gitExcludeAddOnly === true;
+  const outcome = await applyDeliveredGitExclude(localConfig, enabled, addOnly ? union.paths.filter((file) => own.has(file)) : union.paths, { context, addOnly });
 
   if (whitelist?.failure) outcome.failures.push(whitelist.failure);
 
@@ -4331,7 +4549,7 @@ export async function syncDeliveredGitExclude(
 async function reportTeamaiOnlyFiles(
   localConfig: LocalConfig, recorder: DeliveryRecorder, options: Pick<GlobalOptions, 'silent' | 'gitHook' | 'dryRun'>,
 ): Promise<string[]> {
-  const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+  const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
   if (!teamConfig || !localConfig.projectRoot) return [];
   let judged: SharedFileJudgement[];
@@ -4395,7 +4613,7 @@ async function previewDeliveredGitExclude(localConfig: LocalConfig, recorder: De
   if (!key || !localConfig.projectRoot) return;
   const state = await loadStateForScope(localConfig);
   const paths = await recorder.merge(state.lastPullByWorkspace?.[key]?.gitExcludePaths);
-  const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+  const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
   const enabled = resolveGitExclude(localConfig, teamConfig);
 
   if (enabled === undefined) {
@@ -4596,7 +4814,7 @@ async function reconcileHooksAllScopes(
     const scopeRecorder = localConfig === projectConfig ? recorder : undefined;
 
     try {
-      const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+      const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
       if (!teamConfig) {
         scopeRecorder?.failed('hooks');
@@ -4613,6 +4831,7 @@ async function reconcileHooksAllScopes(
           silent: options.silent,
           filterAgents: localConfig.enabledAgents,
           dryRun: options.dryRun,
+          builtinFormFrom: options.inline ? 'installed' : 'version',
         });
       } finally {
         // What holds teamai's hook entries now, a file this pass left alone included (#915).
@@ -4699,6 +4918,22 @@ async function reconcileHooksAllScopes(
   return { errors, unwritten };
 }
 
+/**
+ * The person at this terminal, who answers the question that accepts a team instance's command a trust pass runs; none
+ * in a silent pull (a hook's), an unattended one, or without a terminal.
+ */
+function terminalPerson(options: GlobalOptions): ((question: string) => Promise<string | undefined>) | undefined {
+  if (options.silent || resolveRunMode(process.env) !== 'attended' || !isInteractive() || !process.stderr.isTTY) return undefined;
+
+  return async (question) => {
+    try {
+      return await askQuestion(question);
+    } finally {
+      closePrompt();
+    }
+  };
+}
+
 /** Trust Codex hooks and projects after both hooks and MCP reconciliation. */
 async function trustCodexAllScopes(
   userConfig: LocalConfig | null,
@@ -4708,14 +4943,16 @@ async function trustCodexAllScopes(
   if (options.dryRun) return;
   const scopes = [userConfig, projectConfig].filter((c): c is LocalConfig => !!c);
   let warnedSkew: CodexBuildSkew | undefined;
+  const person = terminalPerson(options);
+  const ask = person && askingOnce(person);
 
   for (const localConfig of scopes) {
     try {
-      const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+      const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
       if (!teamConfig) continue;
       const { reportCodexTrust, trustCodexForScope } = await import('./hooks.js');
-      const trust = await trustCodexForScope(teamConfig, localConfig);
+      const trust = await trustCodexForScope(teamConfig, localConfig, { ask });
       const skewAlreadyWarned = trust?.skew !== undefined && isDeepStrictEqual(trust.skew, warnedSkew);
 
       if (trust?.skew) warnedSkew = trust.skew;
@@ -4748,7 +4985,7 @@ async function reconcileMcpAllScopes(
 
   for (const localConfig of scopes) {
     try {
-      const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+      const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
       if (!teamConfig) {
         errors.push(`[${installScopeName(localConfig.scope)}] MCP: team config could not be loaded`);
@@ -4791,7 +5028,8 @@ async function reconcileMcpAllScopes(
         }
       }
     } catch (e) {
-      log.debug(`[${installScopeName(localConfig.scope)}] MCP reconcile skipped: ${e instanceof Error ? e.message : String(e)}`);
+      log.warn(`[${installScopeName(localConfig.scope)}] Team MCP servers were not applied: ${e instanceof Error ? e.message : String(e)}. `
+        + 'Fix the cause, then run `teamai pull` again.');
       errors.push(`[${installScopeName(localConfig.scope)}] MCP: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
@@ -4814,7 +5052,7 @@ async function reportEnvAdvisories(
 
   for (const localConfig of scopes) {
     try {
-      const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+      const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
       const teamEnv = await scopeEnv(localConfig, teamEnvs);
 
       for (const advisory of await envAdvisories(localConfig, teamConfig, teamEnv)) log.warn(describeEnvAdvisory(advisory));
@@ -4874,7 +5112,7 @@ async function reconcileAutoCompact(localConfig: LocalConfig | null, options: Gl
   if (options.dryRun || !localConfig) return;
 
   try {
-    const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+    const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
     if (!teamConfig) return;
     const { reconcileAutoCompactLocked } = await import('./autocompact-reconcile.js');
@@ -4929,14 +5167,14 @@ async function reconcileCoAuthorAllScopes(
     // stands in the preview of the delivered git exclude block (#915).
     if (projectConfig && recorder) {
       try {
-        const teamConfig = await loadTeamConfig(projectConfig.repo.localPath);
-        const { coAuthorLocalSettingsFile } = await import('./coauthor-reconcile.js');
+        const teamConfig = await loadTeamConfig(projectConfig.repo.localPath, projectConfig);
+        const { coAuthorLocalSettingsFiles } = await import('./coauthor-reconcile.js');
 
-        const local = teamConfig
-          ? await coAuthorLocalSettingsFile(teamConfig, projectConfig, (await loadStateForScope(projectConfig)).coAuthorManaged ?? {})
-          : undefined;
+        const locals = teamConfig
+          ? await coAuthorLocalSettingsFiles(teamConfig, projectConfig, (await loadStateForScope(projectConfig)).coAuthorManaged ?? {})
+          : [];
 
-        if (local?.kind === 'holds') recorder.report('coauthor', local.file);
+        for (const local of locals) if (local.kind === 'holds') recorder.report('coauthor', local.file);
       } catch (e) {
         log.debug(`[dry-run] co-author preview skipped: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -4952,25 +5190,26 @@ async function reconcileCoAuthorAllScopes(
     const scopeRecorder = localConfig === projectConfig ? recorder : undefined;
 
     try {
-      const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+      const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
       if (!teamConfig) {
         scopeRecorder?.failed('coauthor');
         continue;
       }
 
-      const { coAuthorLocalSettingsFile, reconcileCoAuthorForConfig } = await import('./coauthor-reconcile.js');
+      const { coAuthorLocalSettingsFiles, reconcileCoAuthorForConfig } = await import('./coauthor-reconcile.js');
       const state = await loadStateForScope(localConfig);
       const { changes, managed } = await reconcileCoAuthorForConfig(teamConfig, localConfig, state);
 
       if (scopeRecorder) {
         // Read back from the file: the "already applied" skip does not read it.
-        const local = await coAuthorLocalSettingsFile(teamConfig, localConfig, managed);
+        for (const local of await coAuthorLocalSettingsFiles(teamConfig, localConfig, managed)) {
+          if (local.kind === 'holds') scopeRecorder.report('coauthor', local.file);
 
-        if (local.kind === 'holds') scopeRecorder.report('coauthor', local.file);
+          // One that does not parse may still hold it: its line stays while it is on disk.
+          if (local.kind === 'unreadable') scopeRecorder.failed('coauthor');
+        }
 
-        // One that does not parse may still hold it: its line stays while it is on disk.
-        if (local.kind === 'unreadable') scopeRecorder.failed('coauthor');
         scopeRecorder.succeeded('coauthor');
       }
 

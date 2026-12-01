@@ -17,12 +17,12 @@ import { loadTeamConfig } from './config.js';
 import { POST_PULL_BUDGET_SEC } from './post-pull.js';
 import type { LocalConfig, TeamaiConfig } from './types.js';
 import { withTimeout } from './utils/async.js';
-import { captureTail, detachChild } from './utils/exec.js';
+import { captureTail, detachChild } from '@teamai/shared/exec';
 import { resolveAnchors } from './utils/git.js';
-import { log } from './utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { assertSafePath } from './utils/path-safety.js';
 import { closePrompt } from './utils/prompt.js';
-import { redactWithEnv } from './utils/redact.js';
+import { redactWithEnv } from '@teamai/shared/redact';
 
 /** Output kept from a failed budgeted script, for its log line. */
 const TAIL_CHARS = 400;
@@ -77,7 +77,7 @@ export interface TeamScriptOptions {
 
 /**
  * Environment every team script sees. `TEAMAI_PROJECT` is the resolver's
- * `projectAnchor`: the same value for every worktree of one repo.
+ * `repoAnchor`: the same value for every worktree of one repo.
  * `TEAMAI_MAIN_CHECKOUT` is `mainCheckout` when TeamAI resolved one. Scripts
  * use these instead of walking worktrees themselves. A bare anchor is an
  * identity only, not a checkout to write into.
@@ -94,8 +94,8 @@ export async function teamScriptEnv(localConfig: LocalConfig): Promise<NodeJS.Pr
     const anchors = await resolveAnchors(localConfig.projectRoot);
     env.TEAMAI_CHECKOUT = anchors?.workspaceRoot ?? localConfig.projectRoot;
 
-    if (anchors?.projectAnchor) {
-      env.TEAMAI_PROJECT = anchors.projectAnchor;
+    if (anchors?.repoAnchor) {
+      env.TEAMAI_PROJECT = anchors.repoAnchor;
 
       if (anchors.mainCheckout) env.TEAMAI_MAIN_CHECKOUT = anchors.mainCheckout;
     }
@@ -175,7 +175,7 @@ export async function runTeamScript(
  * does not pull team resources before it exits.
  */
 export async function syncMcpAfterPostInit(localConfig: LocalConfig): Promise<void> {
-  const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+  const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
   if (!teamConfig) return;
 
@@ -210,7 +210,7 @@ async function resolveScript(
   repoPath: string,
   event: TeamScriptEvent,
 ): Promise<string | 'absent' | 'unsafe'> {
-  const teamConfig = await loadTeamConfig(repoPath);
+  const teamConfig = await loadTeamConfig(repoPath, null);
   const declared = teamConfig ? scriptPathOf(teamConfig, event) : undefined;
 
   if (!declared) return 'absent';
@@ -244,7 +244,14 @@ function spawnScript(
   stdio: StdioOptions,
   env: NodeJS.ProcessEnv,
 ): ChildProcess {
-  const child = spawn(process.execPath, [scriptPath], { cwd: repoPath, stdio, env });
+  const child = spawn(process.execPath, [scriptPath], {
+    cwd: repoPath,
+    stdio,
+    // Windows opens a console for a child of a process without one (#1805).
+    windowsHide: true,
+    env,
+  });
+
   child.on('error', (e) => {
     log.debug(`scripts: could not run ${scriptPath}: ${e.message}`);
   });

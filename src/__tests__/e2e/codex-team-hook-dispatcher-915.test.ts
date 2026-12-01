@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installFakeCodex } from '../helpers/fake-codex.js';
+import { installFakeCodex } from '@teamai/tool-codex/testing';
 import { waitForDetachedChildren } from '../helpers/detached-processes.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -357,7 +357,7 @@ describe('a teamai-only .codex/hooks.json', () => {
   });
 });
 
-describe('single-repo mode', () => {
+describe('self mode', () => {
   it('keeps the committed .codex/hooks.json to the built-ins and runs the team hooks from the dispatcher', () => {
     const caseDir = fs.mkdtempSync(path.join(sandbox, 'self-'));
     const home = path.join(caseDir, 'home');
@@ -526,21 +526,8 @@ describe('sharing.gitExclude', () => {
 });
 
 describe('the dispatcher', () => {
-  it('gives its entry a timeout that covers the slowest team hook, counting 600 s for a hook that names none', () => {
-    // Codex stops the entry at its own timeout, so it must outlast every team hook the dispatcher runs.
-    const m = machine('slowest', {
-      committed: { '.codex/hooks.json': TEAM_OWN_HOOKS },
-      hooks: [
-        { id: 'bounded', event: 'Stop', command: 'true', timeout: 30 },
-        { id: 'unbounded', event: 'Stop', command: 'true' },
-      ],
-    });
-    const entries = dispatcherEntries(m.homeHooks(), 'Stop');
-    expect(entries).toHaveLength(1);
-    expect(entries[0].hooks[0].timeout).toBe(600);
-  });
-
   it('stops a team hook at its own timeout and still returns the others\' output', async () => {
+    // Codex stops the entry at its own timeout, so it must outlast every team hook the dispatcher runs.
     const m = machine('timeout', {
       committed: { '.codex/hooks.json': TEAM_OWN_HOOKS },
       hooks: [

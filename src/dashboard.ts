@@ -3,24 +3,23 @@ import { dashboardWorkspaces, ownSessionEvents, workspaceEvents, type DashboardW
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { log } from './utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { ensureDir } from './utils/fs.js';
-import { dataHomeKey, readEvents, readLocalRequestRecords, readSessionOutcomes, rebuildSessions, appendEvent, memberEvents, sessionRuns } from './dashboard-collector.js';
+import { dataHomeKey, getEventsPath, readEvents, readLocalRequestRecords, readSessionOutcomes, rebuildSessions, appendEvent, memberEvents, sessionRuns } from './dashboard-collector.js';
 import { isProcessAlive } from './pid-monitor.js';
 import {
   DASHBOARD_DEFAULT_PORT,
   DASHBOARD_PID_CHECK_INTERVAL_MS,
   type DashboardEvent,
   getDataHome,
-  type JsonValue,
   type LocalConfig,
   type RunModeSplit,
 } from './types.js';
+import type { JsonValue } from '@teamai/shared/json';
 import { getDashboardHtml } from './dashboard-html.js';
-import { getUserHome } from './utils/home.js';
 import type { VizSummary } from './viz.js';
 import { aggregateDailySessions, computeDailyStatsDelta, summarizeTrendWindow, summarizeSessionCosts } from './session-trends.js';
-import { HttpError, isLocalWrite, readJsonBody } from './dashboard/http.js';
+import { HttpError, isLocalHost, isLocalWrite, readJsonBody } from './dashboard/http.js';
 import { SessionOutcomes } from './session-outcomes.js';
 import { summarizeTokenCosts } from './dashboard/token-costs.js';
 import type { ReportedHistory } from './dashboard/workflow-runs.js';
@@ -52,7 +51,7 @@ let kbSummaryCache: { ts: number; data: VizSummary } | null = null;
  */
 export async function startDashboard(port?: number): Promise<void> {
   const serverPort = port ?? DASHBOARD_DEFAULT_PORT;
-  const eventsPath = path.join(getUserHome(), '.teamai', 'dashboard', 'events.jsonl');
+  const eventsPath = getEventsPath();
 
   // Ensure events directory exists
   await ensureDir(path.dirname(eventsPath));
@@ -331,8 +330,15 @@ export async function startDashboard(port?: number): Promise<void> {
 
     try {
       if (route === '') {
+        const { judgingHealth } = await import('./dashboard/judging-health.js');
+
         json(200, workspace?.config
-          ? { configured: true, local: await runs.listLocalRuns(workspace.config), reported: await reportedHistory(workspace.id, workspace.config) }
+          ? {
+            configured: true,
+            local: await runs.listLocalRuns(workspace.config),
+            reported: await reportedHistory(workspace.id, workspace.config),
+            judging: await judgingHealth(workspace.config, new Date().toISOString()),
+          }
           : { configured: false });
 
         return;
@@ -489,13 +495,18 @@ export async function startDashboard(port?: number): Promise<void> {
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const url = new URL(req.url ?? '/', `http://localhost:${serverPort}`);
 
-    // CORS headers for local development
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    // The page fetches same-origin, so no CORS header: another site the member
+    // has open must not read prompts and paths. A DNS-rebound name is refused too.
+    if (!isLocalHost(req, serverPort)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Requests must address the local dashboard.' }));
 
-    // Any origin may read (CORS *), so every other method is a write and must
-    // come from this dashboard's own page, whichever route it is for (#1124).
-    // A browser's preflight (OPTIONS) is refused here too, so a cross-site
-    // write is never sent.
+      return;
+    }
+
+    // Every other method is a write and must come from this dashboard's own
+    // page, whichever route it is for (#1124). A browser's preflight (OPTIONS)
+    // is refused here too, so a cross-site write is never sent.
     if (req.method !== 'GET' && req.method !== 'HEAD' && !isLocalWrite(req, serverPort)) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Write requests must come from the local dashboard.' }));
@@ -676,7 +687,7 @@ export async function startDashboard(port?: number): Promise<void> {
         // What pull delivers to a workspace includes its children's selections (#913).
         // Read here, for this request only: session and workspace listing never walk them.
         const config = await readWorkspaceChildren(ownConfig);
-        const teamConfig = await loadTeamConfig(config.repo.localPath);
+        const teamConfig = await loadTeamConfig(config.repo.localPath, config);
 
         // A scope whose clone carries no teamai.yaml pulls no rules.
         const rules = teamConfig
@@ -689,6 +700,34 @@ export async function startDashboard(port?: number): Promise<void> {
         log.debug(`dashboard: /api/resources/rules failed: ${e instanceof Error ? e.message : String(e)}`);
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Failed to load rules.' }));
+      }
+
+      return;
+    }
+
+    if (url.pathname === '/api/resources/layered') {
+      // Which definition of each workflow, hook, MCP server and suite applies
+      // here, and teamai's default hooks against the team's (#1787). Names,
+      // paths, sizes and rendered commands only: never a file's content, a
+      // prompt, or an environment value. Read apart from rules, which it
+      // must not hold up: it runs pull's definition sync, dry.
+      try {
+        const ownConfig = workspace?.config ?? null;
+
+        const [{ loadTeamConfig }, { collectLayeredResources }, { readWorkspaceChildren }] = await Promise.all([
+          import('./config.js'), import('./dashboard/layered-resources.js'), import('./workspace-children.js'),
+        ]);
+
+        // What pull delivers to a workspace includes its children's selections (#913).
+        const config = ownConfig ? await readWorkspaceChildren(ownConfig) : null;
+        const teamConfig = config ? await loadTeamConfig(config.repo.localPath, config) : null;
+
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(config && teamConfig ? { configured: true, ...await collectLayeredResources(config, teamConfig) } : { configured: false }));
+      } catch (e) {
+        log.debug(`dashboard: /api/resources/layered failed: ${e instanceof Error ? e.message : String(e)}`);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Failed to load resource layers.' }));
       }
 
       return;
@@ -743,7 +782,7 @@ export async function startDashboard(port?: number): Promise<void> {
         ]);
 
         const config = await readWorkspaceChildren(ownConfig);
-        const teamConfig = await loadTeamConfig(config.repo.localPath);
+        const teamConfig = await loadTeamConfig(config.repo.localPath, config);
 
         const inventory = teamConfig
           ? await collectSkillsInventory(teamConfig, config, await buildRolePullContext(config))
@@ -782,7 +821,7 @@ export async function startDashboard(port?: number): Promise<void> {
         ]);
 
         const config = await readWorkspaceChildren(ownConfig);
-        const teamConfig = await loadTeamConfig(config.repo.localPath);
+        const teamConfig = await loadTeamConfig(config.repo.localPath, config);
 
         const skill = teamConfig
           ? await skillDetail(teamConfig, config, await buildRolePullContext(config), name, sourcePath)
@@ -838,7 +877,7 @@ export async function startDashboard(port?: number): Promise<void> {
         ]);
 
         const config = await readWorkspaceChildren(ownConfig);
-        const teamConfig = await loadTeamConfig(config.repo.localPath);
+        const teamConfig = await loadTeamConfig(config.repo.localPath, config);
 
         if (!teamConfig) {
           res.writeHead(400, { 'Content-Type': 'application/json' });

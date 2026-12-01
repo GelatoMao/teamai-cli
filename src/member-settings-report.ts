@@ -4,12 +4,14 @@
  * for the selected workspace.
  */
 import path from 'node:path';
-import { parseYaml } from './utils/yaml.js';
+import { parseYaml } from '@teamai/shared/yaml';
 import { z } from 'zod';
 import { hasUserScopeInstall, loadLocalConfig, loadMemberSettings, loadTeamConfig } from './config.js';
 import { RUN_MODES, type RunMode } from './launch-context.js';
 import { SessionPolicy } from './session-flow/session-policy.js';
-import { memberTools } from './tool-launch/call.js';
+import { memberTools } from './workflow/member-tools.js';
+import { resolveDefaultDriver } from './default-driver.js';
+import { DEFAULT_RETENTION, resolveRetention } from './workflow/retention.js';
 import {
   getDataHome,
   getTeamaiHomeDir,
@@ -20,13 +22,11 @@ import {
   MemberSettingsSchema,
   resolveAutoCompactTokens,
   resolveCoAuthor,
-  type JsonValue,
   type LocalConfig,
   type TeamaiConfig,
-  JsonObjectSchema,
 } from './types.js';
 import { readFileSafe } from './utils/fs.js';
-import { parseJson } from './utils/json.js';
+import { parseJson, type JsonValue, JsonObjectSchema } from '@teamai/shared/json';
 
 /** `http-team`: an HTTP team repo, which keeps no session archive, so it turns session publishing off whatever a level sets. */
 export type MemberSettingLevel = 'environment' | 'scope' | 'machine' | 'team' | 'http-team' | 'default';
@@ -120,6 +120,8 @@ const MEMBER_SETTING_REPORT_KEYS = [
   'workflows.auto_approve',
   'workflows.sandbox',
   'workflows.allow.network',
+  'workflows.retention',
+  'workflows.driver',
   'recallEnabled',
   'contributeHintEnabled',
   'mrHintEnabled',
@@ -129,6 +131,7 @@ const MEMBER_SETTING_REPORT_KEYS = [
   'sessions.publish.attended',
   'sessions.publish.unattended',
   'updatePolicy',
+  'updateOtherInstallations',
   'autoCompactTokens',
 ] as const;
 
@@ -137,7 +140,7 @@ function publishMode(key: string): RunMode | undefined {
   return RUN_MODES.find((mode) => key === `sessions.publish.${mode}`);
 }
 
-const MACHINE_WIDE_MEMBER_SETTINGS = new Set(['updatePolicy', 'autoCompactTokens']);
+const MACHINE_WIDE_MEMBER_SETTINGS = new Set(['updatePolicy', 'updateOtherInstallations', 'autoCompactTokens']);
 
 /** A JSON object of a config tree, such as a config file or one of its sections. */
 const ConfigObjectSchema = JsonObjectSchema;
@@ -246,7 +249,7 @@ export async function memberSettingsReport(ctx: { localConfig: LocalConfig; team
   // exists, it decides these values even while doctor is inspecting a project.
   // Load the same team file that pull/update use for that deciding install.
   const decidingTeam = userConfig?.scope === 'user'
-    ? await loadTeamConfig(userConfig.repo.localPath)
+    ? await loadTeamConfig(userConfig.repo.localPath, userConfig)
     : ctx.teamConfig;
 
   const reportKeys = new Set<string>(MEMBER_SETTING_REPORT_KEYS);
@@ -271,6 +274,10 @@ export async function memberSettingsReport(ctx: { localConfig: LocalConfig; team
 
     if (key === 'usageReportEnabled') return selectedTeam?.usageReport;
 
+    if (key === 'workflows.retention') return asJsonTree(selectedTeam?.workflows?.retention);
+
+    if (key === 'workflows.driver') return asJsonTree(selectedTeam?.workflows?.driver);
+
     if (key === 'updatePolicy') return selectedTeam?.autoUpdate === false ? 'skip' : selectedTeam?.autoUpdate === true ? 'auto' : undefined;
     const mode = publishMode(key);
 
@@ -286,6 +293,10 @@ export async function memberSettingsReport(ctx: { localConfig: LocalConfig; team
 
     if (key === 'workflows.allow.network') return true;
 
+    if (key === 'workflows.retention') return DEFAULT_RETENTION;
+
+    if (key === 'workflows.driver') return 'local';
+
     if (key === 'recallEnabled') return false;
 
     if (key === 'contributeHintEnabled' || key === 'mrHintEnabled' || key === 'usageReportEnabled') return true;
@@ -293,6 +304,8 @@ export async function memberSettingsReport(ctx: { localConfig: LocalConfig; team
     if (key === 'coAuthorEnabled' || key === 'codexTrustEnabled') return true;
 
     if (key === 'updatePolicy') return 'auto';
+
+    if (key === 'updateOtherInstallations') return false;
     const mode = publishMode(key);
 
     if (mode) return SessionPolicy.publishDefaults[mode];
@@ -301,6 +314,8 @@ export async function memberSettingsReport(ctx: { localConfig: LocalConfig; team
   };
 
   const publishing = SessionPolicy.publish(ctx.localConfig, ctx.teamConfig).policies;
+  const retention = await resolveRetention(ctx.localConfig, ctx.teamConfig);
+  const defaultDriver = await resolveDefaultDriver(ctx.localConfig, ctx.teamConfig);
 
   const levelsFor = (key: string): MemberSettingSource[] => {
     const parts = reportPathParts(key);
@@ -372,6 +387,16 @@ export async function memberSettingsReport(ctx: { localConfig: LocalConfig; team
 
     if (machineShadowed && machineValue !== undefined) levels.push(settingSource('machine', machineValue, machineFile, undefined, false));
 
+    // resolveRetention and resolveDefaultDriver skip a wrong value, and the next level decides: every level above the one
+    // they took is unused.
+    const resolved = key === 'workflows.retention' ? retention : key === 'workflows.driver' ? defaultDriver : undefined;
+
+    if (resolved) {
+      const decided = levels.findIndex((level) => (level.level === 'default' ? resolved.file === undefined : level.file === resolved.file));
+
+      return levels.map((level, at) => (at < decided ? { ...level, used: false } : level));
+    }
+
     if (mode && publishing[mode].source.kind === 'http-team') {
       return [settingSource('http-team', 'off'), ...levels.map((level) => level.level === 'default' ? level : { ...level, used: false })];
     }
@@ -392,6 +417,10 @@ export async function memberSettingsReport(ctx: { localConfig: LocalConfig; team
     if (key === 'mrHintEnabled') return isMrHintEnabled(ctx.localConfig, ctx.teamConfig ?? {});
 
     if (key === 'usageReportEnabled') return isUsageReportEnabled(ctx.localConfig, ctx.teamConfig ?? {});
+
+    if (key === 'workflows.retention') return retention.text;
+
+    if (key === 'workflows.driver') return defaultDriver.text;
 
     if (key === 'coAuthorEnabled') return resolveCoAuthor(ctx.localConfig, ctx.teamConfig ?? {}) ?? true;
     const mode = publishMode(key);

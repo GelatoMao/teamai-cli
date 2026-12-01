@@ -21,9 +21,10 @@ vi.mock('../utils/git.js', async (importOriginal) => ({
   pullRepo: vi.fn(),
   pushRepoBranch: vi.fn().mockResolvedValue(true),
   generateBranchName: vi.fn().mockReturnValue('teamai/push/test/20260305-120000'),
+  unusedBranchName: vi.fn().mockResolvedValue('teamai/push/test/20260305-120000'),
 }));
 
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
   log: {
     info: vi.fn(),
     success: vi.fn(),
@@ -658,6 +659,23 @@ scope: 'user',
       expect(exists).toBe(true);
       const content = await fse.readFile(path.join(tmpDir, 'rules', '.removed'), 'utf-8');
       expect(content.trim()).toBe('first-rule');
+    });
+
+    it('ignores traversal, dot, absolute, and invalid entries in .removed', async () => {
+      await fse.writeFile(
+        path.join(tmpDir, 'rules', '.removed'),
+        ['.', '..', '../skills/live/SKILL', 'a/../b', '/etc/passwd', 'C:/outside', 'a\\b', 'trailing/', 'a//b', 'valid-rule', 'fe/nested'].join('\n') + '\n',
+      );
+      expect(await handler.readTombstones(localConfig)).toEqual(new Set(['valid-rule', 'fe/nested']));
+
+      const skillsHandler = new SkillsHandler();
+      await fse.outputFile(
+        path.join(tmpDir, 'skills', '.removed'),
+        ['.', '..', '../rules', 'live-skill/references', 'valid-skill'].join('\n') + '\n',
+      );
+      expect(await skillsHandler.readTombstones(localConfig)).toEqual(new Set(['valid-skill']));
+
+      await expect(handler.addTombstone('../escape', localConfig)).rejects.toThrow();
     });
   });
 

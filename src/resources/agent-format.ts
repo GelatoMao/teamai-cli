@@ -8,7 +8,7 @@ import { agyToolsFor } from '../agy-hook-io.js';
 import { getDispatchCommand } from '../builtin-hooks.js';
 import type { AgentToolId } from '../tools.js';
 import type { Scope } from '../types.js';
-import { parseYaml } from '../utils/yaml.js';
+import { parseYaml } from '@teamai/shared/yaml';
 
 // ─── Tool name type ──────────────────────────────────────────────────────────
 
@@ -1175,10 +1175,9 @@ const MERGE_COMMON_FIELDS = [
  * @returns Merged spec if all common fields agree, or conflict details otherwise.
  */
 export function mergeReverseResults(
-  perTool: Partial<Record<ToolName, AgentSpec>>,
+  perTool: Readonly<Record<string, AgentSpec>>,
 ): MergeResult {
-  // SAFETY: perTool is keyed by ToolName, and callers set a key only to a reversed spec, so each entry is a [ToolName, AgentSpec] pair.
-  const entries = Object.entries(perTool) as Array<[ToolName, AgentSpec]>;
+  const entries = Object.entries(perTool);
 
   if (entries.length === 0) {
     return { ok: false, conflicts: [{ field: 'all', values: {} }] };
@@ -1339,7 +1338,9 @@ export function renderForTool(spec: AgentSpec, tool: ToolName, resolved?: Resolv
     case 'joycode': return renderForJoycode(target);
     case 'kiro': return renderForKiro(target);
     case 'opencode': return renderForOpencode(target, fields);
-    case 'workbuddy': return renderForWorkbuddy(target);
+    case 'workbuddy':
+    case 'workbuddypro':
+      return renderForWorkbuddy(target);
     case 'muse': return renderForMuse(target);
     case 'agy': return renderForAgy(spec, resolved);
     case 'trae':
@@ -1398,6 +1399,7 @@ function reverseByParser(tool: ToolName, filePath: string, content: string): Rev
     case 'opencode':
       return reverseFromOpencode(filePath, content);
     case 'workbuddy':
+    case 'workbuddypro':
       return reverseFromWorkbuddy(filePath, content);
     case 'muse':
       return reverseFromMuse(filePath, content);

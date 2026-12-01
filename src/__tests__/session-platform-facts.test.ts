@@ -2,9 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { ADAPTER_REGISTRY } from '../session-flow/adapters/index.js';
 import { SESSION_PLATFORM_FACTS, resumeCommand, sessionPlatformFacts } from '../session-flow/adapters/platform-facts.js';
 import { AgentSession, noAdapter } from '../session-flow/agent-session.js';
-import { sessionPlatformsOf, TOOLS } from '../tools.js';
+import { TOOLS } from '../tools.js';
+import { sessionPlatformsOf } from '../tool-registry.js';
 import { fidelityFromSession } from '../session-flow/migrate.js';
-import type { Session } from '../session-flow/ir.js';
+import type { Session } from '@teamai/tool-core/sessions/ir';
 
 describe('session platform facts (#1140)', () => {
   it('every registered adapter supplies the facts used by its readers and copies', () => {
@@ -49,7 +50,9 @@ describe('session platform facts (#1140)', () => {
   });
 
   it('reads no session platform for a tool whose sessions are none or unknown', () => {
-    for (const tool of ['copilot', 'muse', 'kiro', 'openclaw']) expect(AgentSession.platformForTool(tool)).toBeUndefined();
+    for (const tool of ['kiro', 'openclaw']) expect(AgentSession.platformForTool(tool)).toBeUndefined();
+    expect(AgentSession.platformForTool('copilot')).toBe('copilot');
+    expect(AgentSession.platformForTool('muse')).toBe('muse');
     expect(AgentSession.platformForTool('pi')).toBe('pi');
     expect(AgentSession.platformForTool('omp')).toBe('omp');
     expect(AgentSession.platformForTool('qoder')).toBe('qoder');
@@ -64,6 +67,8 @@ describe('session platform facts (#1140)', () => {
     expect(resumeCommand('qoder', 'id1')).toBe('qodercli --resume id1');
     expect(resumeCommand('qoder-cn', 'id1')).toBe('qoderclicn --resume id1');
     expect(resumeCommand('joycode', 'id1')).toBe('joycode --resume id1');
+    expect(resumeCommand('cursor', 'id1')).toBe('cursor-agent --resume id1');
+    expect(resumeCommand('zcode', 'id1')).toBe('zcode --resume sess_id1');
   });
 
   it('rejects inherited object keys as platform names', () => {

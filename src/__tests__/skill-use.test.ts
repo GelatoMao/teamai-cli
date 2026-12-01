@@ -10,7 +10,8 @@ import path from 'node:path';
 
 import { createDispatcher, HookStdinSchema, type HookStdin } from '../hook-dispatch.js';
 import { buildHandlerRegistry } from '../hook-handlers.js';
-import { isToolId, TOOLS } from '../tools.js';
+import { TOOLS } from '../tools.js';
+import { isToolId } from '../tool-registry.js';
 import { DEFAULT_TOOL_PATHS, type LocalConfig } from '../types.js';
 import { readUsageEvents } from '../usage-tracker.js';
 import { sendWebhook } from '../webhook.js';
@@ -360,6 +361,25 @@ describe('skill use from a prompt mention (#1221)', () => {
     install('.codex/skills');
     await prompt(fixture('codex-real-b-mention'), 'codex');
     expect(await credits()).toEqual([{ skill: SKILL, tool: 'codex' }]);
+  });
+
+  it.each(['qoder', 'qoder-cn'])('credits %s Markdown skill mentions and keeps slash commands', async (tool) => {
+    install(`.${tool}/skills`);
+    for (const text of [
+      'Use [@missing](skill://missing)',
+      `Use [@${SKILL}](https://example.test/${SKILL})`,
+      `Use [@${SKILL}](skill://different-skill)`,
+    ]) {
+      await prompt({ session_id: 'ignored', cwd, prompt: text }, tool);
+    }
+    expect(await credits()).toEqual([]);
+    for (const [index, text] of [
+      `Use [@${SKILL}](skill://${SKILL}) for this task`,
+      `/${SKILL} go`,
+    ].entries()) {
+      await prompt({ session_id: `qoder-${index}`, cwd, prompt: text }, tool);
+    }
+    expect(await credits()).toEqual([{ skill: SKILL, tool }, { skill: SKILL, tool }]);
   });
 
   it('gates Codex mentions on Codex installations', async () => {

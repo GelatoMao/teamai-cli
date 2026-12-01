@@ -1,15 +1,14 @@
 import { spawnSync, type SpawnSyncOptions, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
-import crossSpawn from 'cross-spawn';
+import { spawnCommand, spawnCommandSync } from '@teamai/shared/exec';
 import { z } from 'zod';
-import type { JsonValue } from '../../types.js';
-import { log } from '../../utils/logger.js';
-import { resolveCliPath } from '../../utils/cli-path.js';
+import type { JsonValue } from '@teamai/shared/json';
+import { log } from '@teamai/shared/log';
+import { resolveCliPath } from '@teamai/shared/cli-path';
 import { isInteractive } from '../../utils/prompt.js';
+import { longPathArgs } from '../../utils/git.js';
 import { endedRequest, mergedAs, type CiStatus, type CommitRef, type PullRequestRecord, type PullRequestRef } from '../types.js';
-
-// ─── Constants ───────────────────────────────────────────
-
-const GITHUB_API = 'https://api.github.com';
+import { signalChild } from '@teamai/shared/process-group';
+import { githubApiUrlFor, githubTokenFor } from './api-url.js';
 
 // ─── gh CLI detection ────────────────────────────────────
 
@@ -59,7 +58,7 @@ export interface GhExecResult {
  * Execute a gh CLI command.
  * Returns { stdout, stderr, status }, plus `timedOut` when a deadline fired.
  *
- * Launches through cross-spawn rather than the native `spawnSync`, for the same
+ * Launches through spawnCommandSync rather than the native `spawnSync`, for the same
  * reason `runTool` does: a `gh` that npm installed is a `.cmd` shim, and Node
  * cannot execute `.cmd` directly (EINVAL). Resolving the path alone is not
  * enough — `pickWindowsCommand` accepts `.cmd`, so the launcher has to be able
@@ -93,7 +92,7 @@ export function ghExec(
     };
 
     if (options.timeoutMs) inherited.timeout = options.timeoutMs;
-    const result = crossSpawn.sync(ghPath, args, inherited);
+    const result = spawnCommandSync(ghPath, args, inherited);
     const ran: GhExecResult = { stdout: '', stderr: '', status: result.status ?? 1 };
 
     if (hitTimeout(result)) ran.timedOut = true;
@@ -109,7 +108,7 @@ export function ghExec(
   };
 
   if (options?.timeoutMs) captured.timeout = options.timeoutMs;
-  const result = crossSpawn.sync(ghPath, args, captured);
+  const result = spawnCommandSync(ghPath, args, captured);
 
   const ran: GhExecResult = {
     stdout: (result.stdout ?? '').toString().trim(),
@@ -135,7 +134,7 @@ export async function ensureGhAvailable(): Promise<void> {
     return;
   }
 
-  if (getGitHubToken()) {
+  if (githubTokenFor('github.com')) {
     log.debug('GITHUB_TOKEN env var detected — will use REST API directly');
 
     return;
@@ -153,11 +152,11 @@ export async function ensureGhAvailable(): Promise<void> {
 // ─── Authentication ──────────────────────────────────────
 
 /**
- * Read GITHUB_TOKEN / GH_TOKEN from environment.
- * Returns null if neither is set.
+ * Read github.com's GITHUB_TOKEN / GH_TOKEN from the environment.
+ * Returns null if neither is set or GITHUB_SERVER_URL assigns them to another server.
  */
 export function getGitHubToken(): string | null {
-  return process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN ?? null;
+  return githubTokenFor('github.com');
 }
 
 /**
@@ -174,7 +173,9 @@ export function ghGetOAuthToken(): string | null {
   if (!isGhInstalled()) return null;
 
   try {
-    const result = ghExec(['auth', 'token']);
+    const result = ghExec(['auth', 'token', '--hostname', 'github.com'], {
+      env: { GITHUB_TOKEN: undefined, GH_TOKEN: undefined },
+    });
 
     if (result.status !== 0) return null;
     const token = result.stdout.trim();
@@ -209,7 +210,7 @@ export function ghIsAuthenticated(): boolean {
  */
 export async function ghFetchLogin(token: string): Promise<string | null> {
   try {
-    const resp = await fetch(`${GITHUB_API}/user`, {
+    const resp = await fetch(`${githubApiUrlFor('github.com')}/user`, {
       headers: {
         'Accept': 'application/vnd.github+json',
         'Authorization': `Bearer ${token}`,
@@ -243,7 +244,7 @@ export async function ghAuthWhoami(): Promise<string | null> {
     }
   }
 
-  const token = getGitHubToken();
+  const token = githubTokenFor('github.com');
 
   if (token) {
     return ghFetchLogin(token);
@@ -357,7 +358,7 @@ function ghCredentialHelper(): string {
  * The helper to persist given the resolved `gh` path and whether an env token is
  * set. Split out so the decision rule can be asserted in a unit test: reaching
  * the gh branch would otherwise require spawning a real `gh` (ghExec goes
- * through cross-spawn).
+ * through spawnCommandSync).
  *
  * The gh branch uses the ABSOLUTE path rather than a bare `gh`, and that is not
  * cosmetic: `resolveCliPath` falls back to `bash -lc` / `zsh -lc`, a LOGIN shell
@@ -365,11 +366,13 @@ function ghCredentialHelper(): string {
  * that does not. A `gh` reachable only from a login shell (nvm, ~/.local/bin …)
  * therefore resolves at detection time and still fails the first push with
  * "gh: command not found". The quotes keep paths containing spaces intact.
+ * Clear env tokens before gh resolves its stored login, just as ghGetOAuthToken
+ * does: a later Enterprise CI token must not replace the clone's github.com login.
  */
 export function ghCredentialHelperFor(ghPath: string | null, hasEnvToken: boolean): string {
   if (hasEnvToken || !ghPath) return GH_ENV_CREDENTIAL_HELPER;
 
-  return `!"${ghPath}" auth git-credential`;
+  return `!f() { unset GITHUB_TOKEN GH_TOKEN; "${ghPath}" auth git-credential "$@"; }; f`;
 }
 
 /**
@@ -431,7 +434,7 @@ export function ghRepoClone(repo: string, localPath: string): void {
   const cloneUrl = `https://github.com/${repo}.git`;
 
   // `-c <key>=<val>` is a git-level option, so it must precede `clone`.
-  const args: string[] = [];
+  const args: string[] = [...longPathArgs()];
 
   if (token) {
     args.push('-c', `http.extraHeader=${ghAuthHeader(token)}`);
@@ -514,8 +517,8 @@ export async function ghCreateRepo(owner: string, repo: string): Promise<void> {
   const isOwnerSelf = login && login.toLowerCase() === owner.toLowerCase();
 
   const endpoint = isOwnerSelf
-    ? `${GITHUB_API}/user/repos`
-    : `${GITHUB_API}/orgs/${encodeURIComponent(owner)}/repos`;
+    ? `${githubApiUrlFor('github.com')}/user/repos`
+    : `${githubApiUrlFor('github.com')}/orgs/${encodeURIComponent(owner)}/repos`;
 
   const body = {
     name: repo,
@@ -570,7 +573,7 @@ export async function ghPrCreate(opts: GhPrCreateOptions): Promise<string> {
     return ghPrCreateViaCli(opts);
   }
 
-  if (getGitHubToken()) {
+  if (githubTokenFor('github.com')) {
     return ghPrCreateViaApi(opts);
   }
 
@@ -619,7 +622,7 @@ function ghPrCreateViaCli(opts: GhPrCreateOptions): string {
 }
 
 async function ghPrCreateViaApi(opts: GhPrCreateOptions): Promise<string> {
-  const token = getGitHubToken();
+  const token = githubTokenFor('github.com');
 
   if (!token) {
     throw new Error('GITHUB_TOKEN is not set.');
@@ -633,7 +636,7 @@ async function ghPrCreateViaApi(opts: GhPrCreateOptions): Promise<string> {
   };
 
   const resp = await fetch(
-    `${GITHUB_API}/repos/${opts.repo}/pulls`,
+    `${githubApiUrlFor('github.com')}/repos/${opts.repo}/pulls`,
     {
       method: 'POST',
       headers: authHeaders,
@@ -662,7 +665,7 @@ async function ghPrCreateViaApi(opts: GhPrCreateOptions): Promise<string> {
   if (opts.reviewers && opts.reviewers.length > 0 && pr.number) {
     try {
       await fetch(
-        `${GITHUB_API}/repos/${opts.repo}/pulls/${pr.number}/requested_reviewers`,
+        `${githubApiUrlFor('github.com')}/repos/${opts.repo}/pulls/${pr.number}/requested_reviewers`,
         {
           method: 'POST',
           headers: authHeaders,
@@ -804,11 +807,11 @@ async function ghApiGet(path: string, timeoutMs: number, lookup: GhLookup): Prom
     }
   }
 
-  const token = getGitHubToken();
+  const token = githubTokenFor('github.com');
 
   if (!token) throw new Error('GitHub credentials are unavailable: install gh and log in, or set GITHUB_TOKEN or GH_TOKEN.');
 
-  const response = await fetch(`${GITHUB_API}/${path}`, {
+  const response = await fetch(`${githubApiUrlFor('github.com')}/${path}`, {
     headers: { 'Accept': 'application/vnd.github+json', 'Authorization': `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' },
     redirect: 'manual',
     signal: AbortSignal.timeout(timeoutMs),
@@ -824,14 +827,14 @@ async function ghApiGet(path: string, timeoutMs: number, lookup: GhLookup): Prom
 }
 
 /**
- * Runs gh as `ghExec` does, through cross-spawn with the same arguments, environment and timeout, but without blocking
+ * Runs gh as `ghExec` does, through spawnCommand with the same arguments, environment and timeout, but without blocking
  * the process, which a workflow driver shares with the agents it runs, while gh waits on GitHub.
  */
 function ghSpawn(ghPath: string, args: string[], { env, timeoutMs }: { env: NodeJS.ProcessEnv; timeoutMs: number }): Promise<{ stdout: string; status: number }> {
   log.debug(`gh exec: ${ghPath} ${args.join(' ')}`);
 
   return new Promise((resolve) => {
-    const child = crossSpawn(ghPath, args, { env: { ...process.env, ...env } });
+    const child = spawnCommand(ghPath, args, { env: { ...process.env, ...env } });
     let stdout = '';
     let settled = false;
 
@@ -844,7 +847,7 @@ function ghSpawn(ghPath: string, args: string[], { env, timeoutMs }: { env: Node
 
     const deadline = setTimeout(() => {
       finish(1);
-      child.kill('SIGKILL');
+      signalChild(child, 'SIGKILL');
       child.stdin?.destroy();
       child.stdout?.destroy();
       child.stderr?.destroy();

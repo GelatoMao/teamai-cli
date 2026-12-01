@@ -10,13 +10,13 @@ Where files install, which repo they come from, and who receives them are all he
 
 ### Project checkouts
 
-Linked worktrees of the same repository share the project's TeamAI configuration and data, while each checkout receives resources in its own tool directories. `init` and `pull` install Git checkout hooks that seed a new worktree's enabled tool roots and pull its resources before the checkout command returns. Some agent tools create worktrees without running Git hooks, such as Claude Code's `EnterWorktree` and Codex CLI. Such a worktree is prepared the same way, in the background, on the first session start or tool use there.
+Linked worktrees of the same repository share the project's TeamAI configuration and data, while each checkout receives agent resources in its own tool directories. `init` and `pull` install Git checkout hooks that seed a new worktree's enabled tool roots and pull its resources before the checkout command returns. Some agent tools create worktrees without running Git hooks, such as Claude Code's `EnterWorktree` and Codex CLI. Such a worktree is prepared the same way, in the background, on the first session start or tool use there.
 
 A submodule clone created inside a superproject worktree inherits the original submodule's TeamAI configuration and data partition. Its first pull seeds the clone's tool roots from the original configuration, delivers resources into those roots, and installs hooks owned by that clone. Each checkout keeps its own hook ownership; full uninstall removes hooks recorded for every checkout. For targeted uninstall behavior, see [Uninstall](./faq.md#uninstall).
 
 ### Separate teamai repo
 
-The team's assets live in their own repo. This project points at it.
+The team's resources live in their own repo. This project points at it.
 
 This project:
 
@@ -52,13 +52,15 @@ teamai pull --team-ref main  # use your team's default branch to unpin
 
 The pin stays in this workspace's local config and applies to all its checkouts and hook pulls. Branch pins follow new commits; tags and commits stay fixed. A commit must be reachable from a remote branch. `pull` and `status` show the pin.
 
+A pin is workspace-only: it cannot pin a user-only install or both scopes at once. TeamAI also refuses the pin if the workspace inherits user scope or the user install points to the same team repo, because the user-scope checkout is shared across workspaces. To test branch delivery in workspace scope, use an isolated workspace install without user-scope inheritance or a same-team user install. That checks workspace delivery only, not how the two scopes combine.
+
 A revision switch removes unchanged skill, rule, and agent copies the new revision lacks. Edited copies stay, and unpinning names edits that `push` would send to the default branch. While pinned, `push` sends nothing, and `source add`, `source remove` and `import` into the team wiki refuse; pull still reports usage and learnings. A failed or incomplete pinned pull exits 1. `--team-ref` with `--dry-run` is refused.
 
-This requires a workspace install without user-scope inheritance or the same team installed at user scope. It does not apply to HTTP or single-repo mode. Other workspaces keep their own revision.
+This requires a workspace install without user-scope inheritance or the same team installed at user scope. It does not apply to HTTP or self mode. Other workspaces keep their own revision.
 
 ### Inside the project repo
 
-This repo is the team repo. Assets go in `.teamai/`.
+This repo is the team repo. Resources go in `.teamai/`.
 
 ```bash
 cd /path/to/my-workspace
@@ -103,6 +105,14 @@ sharing:
 
 `teamai push` sends every distributed resource type — skills, rules, agents, docs, env, hooks, mcp, models, claudemd, learnings, wiki, workflows, prompts, scorers, and benchmarks — with `--project` and `--role` namespace placement.
 
+### Shared instructions: `claudemd/` or `agentsmd/`
+
+Shared instructions live in `claudemd/` in the team repo. A team whose convention is `AGENTS.md` can name that directory `agentsmd/` instead — Claude Code reads `AGENTS.md` natively, and the directory name otherwise carries no meaning: the namespace layout, the per-tool delivery and the file format are the same under either name.
+
+- Either directory works; existing `claudemd/` repos keep working, with no migration.
+- A shared-instruction file is authored in the directory it belongs to and pushed from there, so a repo can bring in an `agentsmd/` file while `claudemd/` is still on the team repo.
+- When a repo has **both**, the files of both are collected, and a file name present in both is delivered once — the `agentsmd/` copy wins. Files whose names differ are all delivered, each under its own name. `teamai doctor` names the copy pull delivers and the one it leaves out.
+
 ### Git permissions
 
 Teammates push branches and open pull requests. The default branch stays protected.
@@ -144,7 +154,7 @@ scripts:
 - `preInit` runs during `teamai init`, after local config is saved and before hooks are installed. It can read the terminal. Init waits with no timeout. A non-interactive init (no terminal, `CI`, or `TEAMAI_NONINTERACTIVE`) skips it. Run it later with `teamai script run preInit`.
 - `postInit` runs after hooks are installed. Init waits, then syncs MCP, so a value the script collected takes effect. The same skip rule applies. `teamai script run postInit` runs it again and syncs MCP.
 - `prePull` runs at the start of a full pull, before that scope is synced. It cannot read the terminal. Pull waits up to 90 seconds, then leaves it running. An inline pull does not run it.
-- `postPull` runs after a full pull. A session start waits up to 90 seconds, then leaves it running. An interactive `teamai pull` does not wait. An inline pull does not run it. A failure is a line in `~/.teamai/debug.log`.
+- `postPull` runs after a full pull. A session start waits up to 90 seconds, then leaves it running. An interactive `teamai pull` streams the script's output to the terminal and waits up to the same 90 seconds. An inline pull does not run it. A failure is a line in `~/.teamai/debug.log`.
 - `postDeploy` runs once for each new linked worktree or submodule checkout, when its first delivery finishes. Git's hook runs it before that git command returns, or, when that hook could not reach the team repo, the background pull after it does. For a worktree an agent tool created without Git hooks, or one made before TeamAI was set up, the tool's first session or tool use there runs it in the background. That path does not run `teamai init`. Pull waits up to 15 seconds. Run the script again with `teamai script run postDeploy`. It should be safe to repeat, and it should leave an existing personal file alone.
 
 ## Roles and projects
@@ -153,9 +163,9 @@ A role is a member's job, such as frontend. Someone who sets that role receives 
 
 A project is the service they are working on. After this directory is set to that project, it also receives the resources the project lists.
 
-`knowledge` covers rules and shared instructions (`claudemd/`). A project can also declare learnings, env, hooks, mcp, models, docs, and wiki on its own.
+`knowledge` covers rules and shared instructions (`claudemd/`, or `agentsmd/` when the team uses that name). A project can also declare learnings, env, hooks, mcp, models, docs, and wiki on its own.
 
-Benchmark suites follow `resources.benchmarks`. `benchmarks/<suite>/` goes to everyone. Once a role or project lists `<ns>`, `benchmarks/<ns>/<suite>/` goes only to members who have `<ns>` active, and `benchmarks/<ns>/` holds suites, not a `suite.yaml` of its own.
+Benchmark suites follow `resources.benchmarks`. `benchmarks/<suite>/` goes to everyone. Once a role or project lists `<ns>`, `benchmarks/<ns>/<suite>/` goes only to members who have `<ns>` active, and `benchmarks/<ns>/` holds suites, not a `SUITE.yaml` of its own.
 
 ```yaml
 # manifest/roles.yaml
@@ -245,7 +255,20 @@ This is not a boundary against a determined process running as the member: the a
 
 ## Restricting skills to some members
 
-Namespaces only filter for members who have set a role: a member with no `primaryRole` syncs everything, so `manifest/roles.yaml` alone restricts no one. With `manifest/members.yaml` in place that gap is closed — an unlisted member receives shared resources only. `teamai init` makes new members pick a role; members from before the manifest need `teamai roles set <role-id>` once. Their next pull withdraws teamai-delivered copies outside the new namespaces (locally modified copies are kept).
+By default, namespaces only filter for members who have set a role: a member with no `primaryRole` syncs everything, so `manifest/roles.yaml` alone restricts no one. With `manifest/members.yaml` in place that gap is closed — an unlisted member receives shared resources only. `teamai init` makes new members pick a role; members from before the manifest need `teamai roles set <role-id>` once. Their next pull withdraws teamai-delivered copies outside the new namespaces (locally modified copies are kept).
+
+To require a role for selected skill namespaces while members still choose their own role, set:
+
+```yaml
+# teamai.yaml
+sharing:
+  skills:
+    roleRequiredNamespaces: [bus_common, ebao, health]
+```
+
+A listed namespace is delivered only when an effective role lists it in `resources.skills`. Without a role, pull skips it and names the next step: `teamai roles list`, `teamai roles set developer`, then `teamai pull`. The role must exist in `manifest/roles.yaml`; teamai does not select it for the member. Assigned roles still follow `manifest/members.yaml`. A workflow copy uses its step role.
+
+This condition also applies to tags and project selections. Each workspace child is filtered by its own effective roles before its resources join the workspace. Pull removes unmodified teamai-delivered copies that no longer qualify and keeps local edits. Omit the setting or use `[]` to keep the existing behavior; unlisted namespaces and other resource types keep their existing rules. Names are single directory segments under `skills/`, not paths or globs. All members must upgrade to a CLI that supports this setting before the team relies on it.
 
 To remind members who never set a role, enforce a rule that asks the agent to check `teamai roles list` and prompt them — enforced rules cannot be deleted:
 
@@ -256,7 +279,30 @@ sharing:
     enforced: [set-your-role]
 ```
 
-Tags never restrict: a subscription only adds matching tagged skills. Restrict with namespaces + roles; use tags for opt-in extras.
+Tags add matching skills but cannot bypass `roleRequiredNamespaces`. Use tags for opt-in extras within the allowed skill selection.
+
+### Scoping a directory to one project: `namespaceMerge`
+
+By default a member's role namespaces and the active project namespaces are **unioned**: both dimensions contribute additively, so a member who holds roles for services A and B receives both, in every directory. This is deliberate — there is no runtime priority between the two dimensions.
+
+A team that wants each service directory to load **only that service's** resources can opt into intersection:
+
+```yaml
+# teamai.yaml
+sharing:
+  namespaceMerge: intersect   # default: union
+```
+
+With `intersect`, the role namespaces are the reviewed **ceiling** of what a member may see, and the active projects **scope** what the current directory delivers. A member assigned services A and B who runs `teamai projects set svc-a` in the service-A directory receives only the namespaces both declare (service A plus any shared namespace such as `common`); the service-B directory receives service B. The member's overall access is unchanged — the mode only narrows what a given directory loads.
+
+An axis where either side is empty falls back to the other, so the mode only narrows members who have **both** a role and an active project:
+
+- A member with **no role** keeps whatever their projects select (unchanged from `union`).
+- A directory with **no active project** keeps whatever the roles select (unchanged from `union`).
+- A project namespace the role does **not** list is dropped (the role stays the ceiling).
+- `learnings` stays the role+project union, as it is under `union` (so pull activation and contribution routing agree).
+
+Omit the setting (or use `union`) to keep the existing additive behavior. All members must upgrade to a CLI that supports this setting before the team relies on it.
 
 ### One skill name in the root and in namespaces
 
@@ -277,7 +323,7 @@ skills/legacy/code-review/SKILL.md   the old monorepo checklist; no role lists l
 | role `dev` | `skills/dev/release` | none | none |
 | role `sre` | none | `skills/sre/oncall` | none |
 
-A member with a role gets the namespaces the role receives; a root skill reaches them only through a [tag](#tags), and an active namespace copy replaces it. A member with no role and no project gets every skill: the root copy wins, and between two namespaces the one whose name sorts first wins. Every machine gets the same copy, and `pull` names each one it skipped:
+A member with a role gets the namespaces the role receives; a root skill reaches them only through a [tag](#tags), and an active namespace copy replaces it. Without `roleRequiredNamespaces`, a member with no role and no project gets every skill: the root copy wins, and between two namespaces the one whose name sorts first wins. Every machine gets the same copy, and `pull` names each one it skipped:
 
 ```text
 $ teamai pull

@@ -1,14 +1,15 @@
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readRegularFile } from '@teamai/shared/regular-file';
 
 import chalk from 'chalk';
 import { z } from 'zod';
 
-import type { GlobalOptions } from './types.js';
+import type { GlobalOptions, LocalConfig } from './types.js';
 import type { WikiLintSeverity } from './codebase-wiki-lint.js';
 import type { TeamwikiTarget } from './utils/teamwiki-root.js';
+import type { ShortcutEnd } from './workflow-commands.js';
 import { DetachedTeamRepoError } from './utils/git.js';
-import { log } from './utils/logger.js';
+import { log } from '@teamai/shared/log';
 
 /** The component list of an evidence `_manifest.json`, which deep enrichment needs at least one of. */
 const EvidenceComponentsSchema = z.object({ components: z.array(z.unknown()).optional().catch(undefined) });
@@ -26,6 +27,62 @@ export interface CodebaseCmdOptions extends GlobalOptions {
     status?: boolean;
     reconcile?: boolean;
     deepEnrich?: boolean;
+}
+
+/** The config of the member running here, or null where no teamai init serves this directory. */
+async function memberScope(): Promise<LocalConfig | null> {
+    const { autoDetectInit, NotInitializedError } = await import('./config.js');
+
+    try {
+        return (await autoDetectInit(undefined, { dryRun: true, selfHeal: false, suppressMigrationNotice: true })).localConfig;
+    } catch (error) {
+        if (error instanceof NotInitializedError) return null;
+        throw error;
+    }
+}
+
+/**
+ * Deep-enriches `project` of `target`, as `codebase --deep-enrich` and the hidden `deep-enrich` do, through a
+ * teamai-codebase-deep-enrich run, under the import lock of the team repo when one holds the teamwiki, as every command
+ * that writes it takes. Another teamwiki needs no teamai init: the run then builds a config of its own.
+ */
+export async function startDeepEnrich({ target, project, maxModules = 0, publish = false, json, command }: {
+    target: TeamwikiTarget;
+    project: string;
+    maxModules?: number;
+    /** Have the run commit and push the docs to the team repo that holds the teamwiki. */
+    publish?: boolean;
+    json: boolean;
+    command: string;
+}): Promise<ShortcutEnd | undefined> {
+    const { lockTeamwiki } = await import('./utils/teamwiki-root.js');
+    const { runShortcut } = await import('./workflow-commands.js');
+    const { DefaultFolders } = await import('./default-folders.js');
+    // The run is the member's whatever teamwiki it writes, so an --output teamwiki keeps the team's parameters too.
+    const scope = target.team?.localConfig ?? await memberScope();
+    const { concurrency } = (await DefaultFolders.load({ kind: 'workflows', name: 'teamai-codebase-deep-enrich' }, scope)).params;
+    const releaseLock = await lockTeamwiki(target);
+    const given = { wiki_root: target.wikiRoot, project, max_modules: maxModules, concurrency };
+    // Only a publishing run passes publish, so a team's own teamai-codebase-deep-enrich need not declare it.
+    const inputs = publish ? { ...given, publish } : given;
+
+    try {
+        return await runShortcut({
+            workflow: 'teamai-codebase-deep-enrich',
+            inputs,
+            command,
+            json,
+        });
+    } finally {
+        await releaseLock();
+    }
+}
+
+/** The teamwiki the hidden `deep-enrich` writes, `--wiki-root` or else the team repo's, with the team repo when it holds it. */
+export async function hiddenDeepEnrichTarget(wikiRoot: string | undefined): Promise<TeamwikiTarget> {
+    const { resolveTeamwiki, teamwikiAt } = await import('./utils/teamwiki-root.js');
+
+    return wikiRoot === undefined ? resolveTeamwiki() : teamwikiAt(wikiRoot);
 }
 
 // ─── Command handler ─────────────────────────────────────────────────────────
@@ -81,7 +138,7 @@ export async function codebaseCmd(opts: CodebaseCmdOptions): Promise<void> {
         console.log('teamai codebase — team codebase knowledge management');
         console.log('');
         console.log('Usage:');
-        console.log('  teamai codebase --lint                  Run teamwiki consistency lint; also counts the member\'s asset relations (assets, relations, without a relation, unresolved)');
+        console.log('  teamai codebase --lint                  Run teamwiki consistency lint; also counts the member\'s resource relations (resources, relations, without a relation, unresolved)');
         console.log('  teamai codebase --lint --json           Output JSON report (for CI)');
         console.log('  teamai codebase --lint --severity high  Only report high-severity issues');
         console.log('  teamai codebase --reconcile             Reconcile product and code knowledge');
@@ -156,7 +213,7 @@ export async function codebaseCmd(opts: CodebaseCmdOptions): Promise<void> {
         let componentCount = 0;
 
         try {
-            const manifest = EvidenceComponentsSchema.parse(JSON.parse(await readFile(path.join(evidenceDir, '_manifest.json'), 'utf-8')));
+            const manifest = EvidenceComponentsSchema.parse(JSON.parse(await readRegularFile(path.join(evidenceDir, '_manifest.json'), 'utf-8')));
 
             componentCount = manifest.components?.length ?? 0;
         } catch {
@@ -180,62 +237,9 @@ export async function codebaseCmd(opts: CodebaseCmdOptions): Promise<void> {
             return;
         }
 
-        // In the team repo, write under the import lock and publish deep-enrich
-        // output the way `teamai import` does, so the next `teamai push` does not
+        // In the team repo, the run publishes the docs the way `teamai import` does, so the next `teamai push` does not
         // find the clone dirty.
-        const team = target.team;
-        const { lockTeamwiki } = await import('./utils/teamwiki-root.js');
-        const releaseLock = team ? await lockTeamwiki(target) : async () => {};
-
-        try {
-            const { deepEnrich } = await import('./deep-enrich.js');
-            const result = await deepEnrich({ project, evidenceDir, wikiRoot: teamwikiDir });
-
-            if (opts.json) {
-                console.log(JSON.stringify({
-                    project,
-                    evidenceDir,
-                    complete: result.complete,
-                    missingComponents: result.missingComponents,
-                    missingArchitecture: result.missingArchitecture,
-                }, null, 2));
-            } else if (result.complete) {
-                console.log(`Deep enrichment complete: project=${project}`);
-            } else {
-                const parts: string[] = [];
-
-                if (result.missingComponents.length > 0) {
-                    parts.push(`missing component docs: ${result.missingComponents.join(', ')}`);
-                }
-
-                if (result.missingArchitecture) parts.push('missing architecture.md');
-                console.log(`Deep enrichment incomplete: project=${project}, ${parts.join(', ')}`);
-            }
-
-            if (!result.complete) process.exitCode = 1;
-
-            if (team) {
-                const repoPath = team.localConfig.repo.localPath;
-
-                const publishPaths = [
-                    path.relative(repoPath, evidenceDir),
-                    path.relative(repoPath, path.join(teamwikiDir, 'router.md')),
-                    path.relative(repoPath, path.join(teamwikiDir, 'index.md')),
-                ].filter((rel) => rel && !rel.startsWith('..'));
-
-                const { autoPushTeamRepo } = await import('./utils/git.js');
-
-                const pushed = await autoPushTeamRepo(
-                    repoPath,
-                    `[teamai] Deep enrich: ${project}`,
-                    publishPaths,
-                );
-
-                if (pushed && !opts.json) log.success(`Pushed to team knowledge repo (${team.localConfig.repo.remote})`);
-            }
-        } finally {
-            await releaseLock();
-        }
+        await startDeepEnrich({ target, project, publish: target.team !== undefined, json: opts.json === true, command: `teamai codebase --deep-enrich --project ${project}` });
 
         return;
     }
@@ -259,12 +263,12 @@ export async function codebaseCmd(opts: CodebaseCmdOptions): Promise<void> {
                 console.log(`Reconciliation complete: mappings=${result.mappings}, gaps=${result.gaps.length}, conflicts=${result.conflicts.length}`);
 
                 // Proposed relations are printed only here, and only in a dry
-                // run: a person copies the ones they accept into the asset's
+                // run: a person copies the ones they accept into the resource's
                 // `related:` frontmatter, in an ordinary PR (#1563 part 2).
                 // Until merged there, recall never shows a candidate.
                 if (opts.dryRun && result.relationCandidates.length > 0) {
                     console.log('');
-                    console.log('Relation candidates (copy the ones you accept into the asset\'s related:)');
+                    console.log('Relation candidates (copy the ones you accept into the resource\'s related:)');
 
                     for (const candidate of result.relationCandidates) {
                         console.log(`  ${candidate.from}  ${candidate.relation}  ${candidate.to}   term "${candidate.term}", confidence ${candidate.confidenceScore.toFixed(1)}`);
@@ -295,11 +299,11 @@ export async function codebaseCmd(opts: CodebaseCmdOptions): Promise<void> {
     }
 
     const { lintTeamwiki, formatWikiLintReport } = await import('./codebase-wiki-lint.js');
-    // Standalone `--output` names no member, so there is no asset data (#1562).
-    const assetGraph = opts.output ? null : await lintAssetGraphForMember();
+    // Standalone `--output` names no member, so there is no resource data (#1562).
+    const resourceGraph = opts.output ? null : await lintResourceGraphForMember();
     const report = await lintTeamwiki({ wikiRoot: teamwikiDir, severity: opts.severity });
 
-    if (assetGraph) report.assetGraph = assetGraph;
+    if (resourceGraph) report.resourceGraph = resourceGraph;
 
     if (opts.json) {
         console.log(JSON.stringify(report, null, 2));
@@ -312,13 +316,13 @@ export async function codebaseCmd(opts: CodebaseCmdOptions): Promise<void> {
 
 /**
  * `--lint` without a teamwiki: the graph checks are skipped, but the member's
- * asset counts still print (#1562). With standalone `--output` there is no
- * member, so there is no assetGraph and the output is unchanged.
+ * resource counts still print (#1562). With standalone `--output` there is no
+ * member, so there is no resourceGraph and the output is unchanged.
  */
 async function lintWithoutTeamwiki(opts: CodebaseCmdOptions): Promise<void> {
-    const assetGraph = opts.output ? null : await lintAssetGraphForMember();
+    const resourceGraph = opts.output ? null : await lintResourceGraphForMember();
 
-    if (!assetGraph) {
+    if (!resourceGraph) {
         console.log('No teamwiki found. Run `teamai import` first.');
 
         return;
@@ -333,19 +337,19 @@ async function lintWithoutTeamwiki(opts: CodebaseCmdOptions): Promise<void> {
             issues: [],
             summary: { total: 0, high: 0, medium: 0, low: 0, info: 0 },
             graphHealth: null,
-            assetGraph,
+            resourceGraph,
         }, null, 2));
     } else {
-        const { formatAssetGraphLine } = await import('./codebase-wiki-lint.js');
-        console.log(formatAssetGraphLine(assetGraph));
+        const { formatResourceGraphLine } = await import('./codebase-wiki-lint.js');
+        console.log(formatResourceGraphLine(resourceGraph));
     }
 }
 
 // `--lint` only ever reads: the loaders must preview, not persist, a migration (#850).
-async function lintAssetGraphForMember(): Promise<import('./lint-asset-graph.js').LintAssetGraph | null> {
-    const { lintAssetGraph } = await import('./lint-asset-graph.js');
+async function lintResourceGraphForMember(): Promise<import('./lint-resource-graph.js').LintResourceGraph | null> {
+    const { lintResourceGraph } = await import('./lint-resource-graph.js');
 
-    return lintAssetGraph({ dryRun: true }).catch(() => null);
+    return lintResourceGraph({ dryRun: true }).catch(() => null);
 }
 
 /**
@@ -381,7 +385,7 @@ async function printCodebaseStatus(opts: CodebaseCmdOptions): Promise<void> {
     };
 
     try {
-        manifest = JSON.parse(await readFile(manifestPath, 'utf-8'));
+        manifest = JSON.parse(await readRegularFile(manifestPath, 'utf-8'));
     } catch {
         if (opts.json) {
             console.log(JSON.stringify({ error: 'no-manifest', manifestPath }));

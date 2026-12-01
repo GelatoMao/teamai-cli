@@ -1,39 +1,48 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { LOCAL_DEFINITION, LOCAL_DRIVER } from './driver-name.js';
+import { retryCommand, stepArgument } from './runtimes/retry-command.js';
+import fs from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { z } from 'zod';
+import { CanSchema } from '@teamai/runtime-protocol';
 import { parseReportedAgent, parseReportedUsed, settleObservation, type ReportedAgent, type Used } from '../agent-observation.js';
+import { loadTeamConfig } from '../config.js';
 import { DefaultWorkflows } from '../default-workflows.js';
 import { DriverSchema, sameDriver } from '../driver-identity.js';
-import { RunModeSchema, type RunMode } from '../launch-context.js';
-import { log } from '../utils/logger.js';
-import { getDefaultBranch } from '../utils/git.js';
-import { getDataHome, SYNC_LOCK_FILENAME, type JsonValue, type LocalConfig } from '../types.js';
+import { resolveRunMode, RunModeSchema, type RunMode } from '../launch-context.js';
+import { log } from '@teamai/shared/log';
+import { execCommand } from '@teamai/shared/exec';
+import { checkoutLocation, getDefaultBranch } from '../utils/git.js';
+import { getDataHome, SYNC_LOCK_FILENAME, type LocalConfig } from '../types.js';
+import { JsonObjectSchema, type JsonValue } from '@teamai/shared/json';
 import { acquireLock, releaseLock } from '../update.js';
-import { loadCachedWorkflow, loadWorkflowTree, namespaceConflictOf, startingAlias } from './cache.js';
-import { claimedAway, claimRun, publishRunEnd, reconcileTakenCopies } from './handoff.js';
+import { folderOf, loadCachedWorkflow, loadWorkflowTree, namespaceConflictOf, startingAlias, type PinnedFolder } from './cache.js';
+import { claimRun, leaseRefusal, publishRunEnd, reconcileTakenCopies, takeoverFor, type HandoffError } from './handoff.js';
 import {
   evaluateExpression, expressionPaths, isRecord, isTruthy, parseExpression, pathValue, resolvePath,
   type Expression, type ExpressionPath,
 } from './expression.js';
 import { outputMismatch } from './output.js';
-import { publishRunRecords, queueRunRecord, runRecordState } from './records.js';
-import { freezeVerdicts, isUnsettled, verdictEntries } from './scoring-entries.js';
+import { publishPendingRecords, publishRunRecords, queueRunRecord, runRecordState, type RecordState } from './records.js';
+import { resolveRetention, retentionEnds } from './retention.js';
 import {
-  parseTemplate, renderStrings, renderText, stepExpressions, templatedTexts, templatePaths,
+  parseTemplate, renderLeaseText, renderStrings, renderText, stepExpressions, stepPaths, templatedTexts,
   type StepExpression, type TemplateError,
 } from './template.js';
 import { stageSettledEvidence } from './place/place.js';
+import { outdatedBenchmarkPlan } from '../scorers/engine-hooks.js';
 import { parseStepPath } from './step-path.js';
-import type { LeaseWire } from './lease-wire.js';
+import type { ConfinedLease, LeaseWire } from './lease-wire.js';
+import { decideConfined, type ConfinedDecision } from './confined-place.js';
 import {
-  ReadSchema, answerHitl, fail, inProgress, lease, release, settled, skip, start, startDelivery, stopAttempt, stopWhere, stopped,
-  succeed, waitForAnswer, type ItemResult, type LeasedStep, type StepRead, type StepState,
+  ConfinedRunReportSchema, ReadSchema, answerHitl, fail, inProgress, lease, release, settled, skip, start, startDelivery, stopAttempt, stopWhere, stopped,
+  succeed, waitForAnswer, type ConfinedRunReport, type ItemResult, type LeasedStep, type StepRead, type StepState,
 } from './step-state.js';
 import { allowanceInUse, budgetSpent, countLateTokens, expire, itemsSpent, leaseDeadline, ownDeadline, spendAllowances, spentAllowances, startLimits, turnLimits } from './limits.js';
-import { addItems, afterStanding, expandItems, isItem, itemsAfter, itemsOf, itemsSettled, startedItems } from './fan-out.js';
-import { decideRound, decideStepLoop, exhaustedAtStart, firstPass, isUnder, loopSettled } from './loop.js';
-import { childScope, contextOf, finallyScope, insertChildren, localId, statesIn, stepDefinitions, topScope, type Scope } from './scope.js';
-import { contractClone, deliverableOf, deliveryTarget, planWorkspace, plannedBranch, sessionOf, stepRoleOf, workLeftUndelivered, type LeaseSession, type SessionRef, type WorkspaceContract, type WorkspacePlan } from './workspace.js';
+import { addItems, afterStanding, expandItems, isItem, itemLimit, itemLimitMismatch, itemsAfter, itemsOf, itemsSettled, startedItems } from './fan-out.js';
+import { archiveSteps, decideRound, decideStepLoop, exhaustedAtStart, firstPass, isUnder, loopSettled } from './loop.js';
+import { childScope, contextOf, finallyScope, insertChildren, localId, locateStep, statesIn, stepDefinitions, topScope, type Scope } from './scope.js';
+import { confinedOf, contractClone, deliverableOf, deliveryTarget, isIsolated, isPublishContract, planWorkspace, plannedBranch, sessionOf, sharedWorkspace, stepRoleOf, workLeftUndelivered, type LeaseSession, type SessionRef, type WorkspaceContract, type WorkspacePlan, type WorkspaceRequest } from './workspace.js';
 import {
   deliverPr, deliveryFailure, findDelivered, reportedPrMismatch, type DeliveryJob,
 } from './pr-delivery.js';
@@ -41,35 +50,43 @@ import { sanitizePrUrl, type PrUrl } from './pr-url.js';
 import { completeDelivery, deliveringStep, nextDelivery, resolveCreate, sameCreate, unresolvedCreate } from './delivery-ledger.js';
 import type { DeliveryKey, UnresolvedCreate } from './delivery-schema.js';
 import {
-  CAN_KEYS, CanSchema, LimitSchema, ReportedUnenforcedSchema, heldFor, setsLimit, mergeRequirements, negotiate, reportedUnenforced, requiredEnvKeys, unionUnenforced,
-  type Allow, type DriverCan, type EnvFacts, type Held, type InEffect, type Limit, type Negotiation, type ReportedUnenforced, type Terms, type TurnLimits,
+  CAN_KEYS, LimitSchema, ReportedUnenforcedSchema, heldFor, inProcessRuntimeOf, isPinnedToHost, setsLimit, mergeRequirements, negotiate, reportedUnenforced, requiredEnvKeys, unionUnenforced,
+  type Allow, type DriverCan, type EnvFacts, type Executor, type Held, type InEffect, type Limit, type Missing, type Negotiation, type ReportedUnenforced, type Terms, type TurnLimits,
 } from './requirements.js';
 import { knownSecrets, resolveWorkflowEnv, secretKey, type WorkflowEnv } from '../env-resolution.js';
-import { deliveryLockPath, generateRunId, installOwner, isRunId, readAttemptOutcomes, readRun, updateRun } from './store.js';
+import { TeamPin } from './team-pin.js';
+import { deliveryLockPath, generateRunId, installOwner, isRunId, readAttemptOutcomes, readRun, RunIdSchema, runScratchDir, updateRun, type PartOfStep, type RunLock } from './store.js';
+import { judgeStepAttempt, recordPart } from './part-of-step.js';
+import { cleanUpSucceededRun } from './leftovers.js';
 import { withFileLock } from '../update.js';
 import { admitWorkflow, heldSecret, type Admitted } from './admission.js';
 import { workflowField } from './parse.js';
-import { scoresDir } from '../scorers/attempts.js';
-import { isLeaseRef } from '../scorers/entry.js';
-import { removeSubjectEvidence } from '../scorers/evidence.js';
-import { JudgeUsageSchema, type JudgeUsage } from '../scorers/label.js';
 import type {
   DriverIdentity,
   OutputSchema,
   RunState,
   RunStatus,
+  StartedBy,
+  StepHitl,
   StepLease,
   StepOutcome,
   WorkflowDefinition,
   WorkflowEnvelope,
   AdmittedWorkflow,
   Finalizing,
+  LeasedConfined,
   WorkflowFailure,
   WorkflowStep,
 } from './types.js';
-import { hasAction, stepWorkflow } from './types.js';
+import { hasAction, isWorkflowFile, onlyPersonAnswers, stepWorkflow, workflowRunBy } from './types.js';
+import { wholeFit } from './whole-workflow.js';
+import { Writes } from './writes.js';
 import { describeWorkflow } from './describe.js';
-import type { TokenUsage } from '../tool-launch/stdout.js';
+import { WorkflowFolder } from './folder.js';
+import { CONFINED_LEVELS } from '@teamai/tool-core/launch';
+import { toolOf } from '../tool-registry.js';
+import { CostSchema, type TokenUsage } from '@teamai/tool-core/stdout';
+import type { Unmeasured } from '@teamai/tool-core/step-usage';
 
 /**
  * Recent settled attempt ids kept for `repeated_report`.
@@ -91,13 +108,27 @@ export interface ReportInput {
   /** The lease's `session`, echoed when the attempt continued it, by that id or in a copy, rather than starting a new one. */
   resumed?: SessionRef;
   tokens?: TokenUsage;
+  /**
+   * Process-only, without `tokens`: why a driver that reports tokens read none for this attempt, as a runtime that reads
+   * them from the tool's transcript says it. A budget that cannot count the attempt names the cause and the next step.
+   */
+  unmeasured?: Unmeasured;
   /** Milliseconds around the tool launch only, as the driver measured it. */
   durationMs?: number;
   /** What the tool stated the attempt cost, in its own unit. Never estimated. */
-  cost?: NonNullable<JudgeUsage['cost']>;
+  cost?: z.infer<typeof CostSchema>;
   failure?: WorkflowFailure;
+  /** Process-only: the end a workflow step leased whole reached where it ran. */
+  end?: string;
+  /**
+   * Process-only, with `released`: the attempt's tool started before the driver handed the lease back, as on a usage
+   * limit, so the attempt's place keeps what it did for the step's next attempt.
+   */
+  launched?: true;
   /** The branch this attempt committed, when it ran in a workspace. */
   changes?: { branch: string; base: string; from: string; to: string; commits: string[] };
+  /** As `next`'s `queued`: the driver's other open leases it holds but has not started, whose own timeout counts from this report. */
+  queued?: string[];
   /** `changes.pr_url` as the driver sent it: a pull request it opened itself, kept only once it is sanitized. */
   prUrl?: unknown;
   /** The branch and commit this attempt read, when it ran read-only in a workspace. */
@@ -109,7 +140,14 @@ export interface ReportInput {
   unenforced?: ReportedUnenforced;
   /** The lease limit that ended the prompt's turn, which then succeeded. */
   limit?: Limit;
+  /** What the run of a step leased with `confined` measured. */
+  confined?: ConfinedRunReport;
+  /** The lines the step said as it ran, such as a command's stderr, which a shortcut of the run shows. */
+  progress?: string[];
 }
+
+/** The most progress lines a pass keeps: its last ones, which say how it ended. */
+const PROGRESS_LINES = 200;
 
 /** A protocol rejection that retains its actionable code and message. */
 export function error(code: string, message: string): Extract<WorkflowEnvelope, { error: unknown }> {
@@ -191,10 +229,19 @@ export async function withRun(
 }
 
 interface RenderedLease {
+  /** A prompt step's prompt, or an answer step's `answer`, as its template rendered. */
   prompt?: string;
   env?: Record<string, string>;
+  /** A command step's `writes`, as each template rendered. */
+  writes?: string[];
+  /** The step's `model` as its template rendered; an empty one means the tool's default. */
+  model?: string;
   /** The `defaults.model` in effect for a prompt step, as written. */
   defaultModel?: string;
+  /** The directory of a step with `workspace: { confined }`, as its template rendered. */
+  confined?: string;
+  /** The sourceHash of the workflow folder whose file defines the step, from its scope. */
+  folder?: string;
 }
 
 /** Whether a result that is a plain object or a message is the message. Not for arrays, which are not plain objects. */
@@ -205,30 +252,6 @@ function isMessage<Result extends object>(result: Result | string): result is st
 /** The workflow or inline step name used in engine and control diagnostics. */
 export function workflowLabel(scope: Scope): string {
   return 'name' in scope.definition ? `workflow "${scope.definition.name}"` : `step "${scope.prefix.slice(0, -1)}" inline workflow`;
-}
-
-/** The scope and definition of the step instance at `path`, or undefined when the run file does not describe it. */
-export function locateStep(run: RunState, path: string): { scope: Scope; step: WorkflowStep } | undefined {
-  const segments = parseStepPath(path);
-  let scope = run.definition.finally?.some((step) => step.id === segments[0]?.id) ? finallyScope(run) : topScope(run);
-
-  for (const [index, segment] of segments.entries()) {
-    const step = scope.definition.steps.find((item) => item.id === segment.id);
-
-    if (!step) return undefined;
-
-    if (index === segments.length - 1) return { scope, step };
-    const instance = `${scope.prefix}${segment.id}${segment.index === undefined ? '' : `[${segment.index}]`}`;
-    const states = statesIn(run, scope);
-    // statesIn holds no for_each item.
-    const state = (segment.index === undefined ? states : run.steps).find((item) => item.id === instance);
-    const child = state && childScope(run, scope, states, state, step);
-
-    if (!child) return undefined;
-    scope = child;
-  }
-
-  return undefined;
 }
 
 /** The requirements in effect at each `from` step that runs the workflow producer `path` outputs. */
@@ -268,29 +291,39 @@ function renderLease(scope: Scope, states: StepState[], state: StepState, defini
 
   const rendered = new Map<string, string>();
 
-  for (const { what, text } of templatedTexts(definition)) {
-    if (what.startsWith('with.')) continue;
-    const parsed = parseTemplate(text, Object.hasOwn(context, 'item'));
+  for (const templated of templatedTexts(definition)) {
+    if (templated.what.startsWith('with.')) continue;
+    const value = renderLeaseText(context, state, templated);
 
-    if (!parsed.ok) {
-      const [problem] = parsed.errors;
-
-      return { code: 'invalid_template', message: `step "${state.id}" ${what} template ${problem?.source}: ${problem?.message}` };
-    }
-
-    rendered.set(what, renderText(parsed.template, context));
+    if (!isMessage(value)) return value;
+    rendered.set(templated.what, value);
   }
 
   const env = Object.keys(definition.env ?? {}).map((name) => [name, rendered.get(`env.${name}`) ?? ''] as const);
 
   const texts: RenderedLease = {};
-  const prompt = rendered.get('prompt');
+  const prompt = rendered.get('prompt') ?? rendered.get('answer');
+  const writes = (definition.writes ?? []).map((_, index) => rendered.get(`writes[${index}]`) ?? '');
+  const outside = writes.find((written) => !Writes.isRenderedPath(written));
+
+  if (outside !== undefined) return { code: 'invalid_template', message: `step "${state.id}" writes ${JSON.stringify(outside)}, which is neither a path inside the checkout nor an absolute path; give writes a path relative to the checkout, such as docs/, or an input that names a directory` };
+
+  if (definition.writes) texts.writes = writes;
+  const model = rendered.get('model');
+  const confined = rendered.get('workspace.confined');
 
   if (prompt !== undefined) texts.prompt = prompt;
 
+  if (confined !== undefined) texts.confined = confined;
+
   if (definition.env) texts.env = Object.fromEntries(env);
 
-  if (definition.prompt !== undefined && scope.defaultModel !== undefined) texts.defaultModel = scope.defaultModel;
+  if (model !== undefined) texts.model = model;
+
+  if (scope.folder !== undefined) texts.folder = scope.folder;
+
+  // A model that rendered empty asks for the tool's default, so the defaults' model does not stand in for it.
+  if (definition.prompt !== undefined && scope.defaultModel !== undefined && model !== '') texts.defaultModel = scope.defaultModel;
 
   return texts;
 }
@@ -320,17 +353,14 @@ export function respondCommand(run: string, step: string, choice: string, pass: 
   return `teamai workflow respond ${run} ${stepArgument(step)} ${choice} --pass ${pass}`;
 }
 
-/** The command the person runs to retry step `step` of run `run`, quoted as `respondCommand` quotes it. */
-export function retryCommand(run: string, step: string): string {
-  return `teamai workflow retry ${run} ${stepArgument(step)}`;
-}
+/** The first gate of `run` that waits, as a driver with HITL is asked it; with `byAgent`, only one an agent may answer. */
+function waitingHitl(run: RunState, { byAgent }: { byAgent: boolean }) {
+  const state = run.steps.find((step) => {
+    const hitl = step.status === 'waiting' ? locateStep(run, step.id)?.step.hitl : undefined;
 
-function stepArgument(step: string): string {
-  return /^[A-Za-z0-9_.-]+$/.test(step) ? step : `'${step}'`;
-}
+    return hitl !== undefined && !(byAgent && onlyPersonAnswers(hitl, { autoApprove: true }));
+  });
 
-function waitingHitl(run: RunState) {
-  const state = run.steps.find((step) => step.status === 'waiting');
   const located = state && locateStep(run, state.id);
 
   if (!state || !located?.step.hitl) return undefined;
@@ -364,8 +394,43 @@ function answerOptionalGates(run: RunState, now: string): boolean {
   return changed;
 }
 
-function answerWithoutHitl(config: LocalConfig, run: RunState, now: string, autoApprove?: boolean): boolean {
-  let changed = autoApprove ?? config.workflows?.auto_approve === true ? answerOptionalGates(run, now) : false;
+/**
+ * How a driver nobody attends hands a step only a person can take to one: a driver without HITL, or one whose HITL is an
+ * agent's, which answers optional gates but takes no step only a person can. `offers`: it offers the run to a person, so
+ * the step waits, held for `hitl` as an interactive step is. `unoffered`: it could not, for `reason`, so the step fails
+ * `hitl_required` saying so. A driver without HITL that hands nothing over sends none, and the step fails `hitl_required`.
+ */
+export type PersonHandoff = { kind: 'offers' } | { kind: 'unoffered'; reason: string };
+
+/** Why step `step` of run `run`, which only a person can take, failed `hitl_required` under a driver without HITL. */
+function personRequired(run: string, step: string, unoffered: string | undefined): WorkflowFailure {
+  const retry = `${retryCommand({ run, step })}; then teamai workflow resume ${run}`;
+
+  return unoffered === undefined
+    ? { code: 'hitl_required', message: `Step "${step}" needs a person's answer, and the driver declares no HITL (driver.can.hitl). Retry it, then resume the run where a person answers, from a terminal in an attended run (TEAMAI_MODE=attended, or neither TEAMAI_MODE nor CI set): ${retry}` }
+    : { code: 'hitl_required', message: `Step "${step}" needs a person, and run ${run} could not be offered to one: ${unoffered}. Its state is on this machine. Retry the step here, then resume the run where a person answers: ${retry}` };
+}
+
+/** Fails each waiting step of `run` whose answer only a person gives, as a driver with an agent's HITL that could not offer the run to one, for `reason`. */
+function failForPerson(run: RunState, reason: string): boolean {
+  const definitionOf = stepDefinitions(run);
+  let changed = false;
+
+  for (const state of run.steps) {
+    const hitl = state.status === 'waiting' ? definitionOf(state.id)?.hitl : undefined;
+
+    if (!hitl || !onlyPersonAnswers(hitl, { autoApprove: true })) continue;
+    const failure = personRequired(run.id, state.id, reason);
+    log.warn(failure.message);
+    failStep(state, failure, run.revision);
+    changed = true;
+  }
+
+  return changed;
+}
+
+function answerWithoutHitl(run: RunState, now: string, { autoApprove, handoff }: { autoApprove: boolean; handoff: PersonHandoff | undefined }): boolean {
+  let changed = autoApprove ? answerOptionalGates(run, now) : false;
   const definitionOf = stepDefinitions(run);
 
   for (const state of run.steps) {
@@ -374,8 +439,9 @@ function answerWithoutHitl(config: LocalConfig, run: RunState, now: string, auto
 
     if (!hitl) continue;
 
-    if (hitl.required || hitl.kind === 'choose') {
-      const failure = { code: 'hitl_required', message: `Step "${state.id}" needs a person's answer, and the driver declares no HITL (driver.can.hitl). Retry it, then resume the run where a person answers, from a terminal in an attended run (TEAMAI_MODE=attended, or neither TEAMAI_MODE nor CI set): teamai workflow retry ${run.id} ${state.id}; then teamai workflow resume ${run.id}` };
+    if (onlyPersonAnswers(hitl, { autoApprove })) {
+      if (handoff?.kind === 'offers') continue;
+      const failure = personRequired(run.id, state.id, handoff?.kind === 'unoffered' ? handoff.reason : undefined);
       log.warn(failure.message);
       failStep(state, failure, run.revision);
     } else {
@@ -389,6 +455,41 @@ function answerWithoutHitl(config: LocalConfig, run: RunState, now: string, auto
   return changed;
 }
 
+/** The steps of `run` that wait for an answer only a person gives, as held for `hitl` from a driver without it. */
+function waitingForPerson(run: RunState, { autoApprove }: { autoApprove: boolean }): Held[] {
+  const definitionOf = stepDefinitions(run);
+
+  return run.steps.flatMap((state) => {
+    const hitl = state.status === 'waiting' ? definitionOf(state.id)?.hitl : undefined;
+
+    return hitl && onlyPersonAnswers(hitl, { autoApprove }) ? [heldFor(state.id, ['hitl'])] : [];
+  });
+}
+
+/** A step ready now that only a person can take: one that waits for an answer, by the kind of its request, or an interactive one. */
+export type PersonStep = { step: string; kind: StepHitl['kind'] | 'interactive' };
+
+/**
+ * The steps of `run` ready now that only a person can take, as a driver without HITL meets them in an unattended run
+ * that answers optional gates when `autoApprove`: one waiting for an answer that does not give, or an interactive one.
+ * It settles a copy, so `run` stays as it is.
+ */
+export function personSteps(run: RunState, now: string, { autoApprove }: { autoApprove: boolean }): PersonStep[] {
+  const copy = structuredClone(run);
+  const reconciled = reconcileRun(copy, now);
+  const definitionOf = stepDefinitions(copy);
+
+  const answers = copy.steps.flatMap((state): PersonStep[] => {
+    const hitl = state.status === 'waiting' ? definitionOf(state.id)?.hitl : undefined;
+
+    return hitl && onlyPersonAnswers(hitl, { autoApprove }) ? [{ step: state.id, kind: hitl.kind }] : [];
+  });
+
+  const interactive = 'ready' in reconciled ? reconciled.ready.flatMap((ready): PersonStep[] => (ready.definition.interactive ? [{ step: ready.lease.id, kind: 'interactive' }] : [])) : [];
+
+  return [...answers, ...interactive];
+}
+
 /** The lease `next` answers with: what `LeaseWireSchema` reads, plus the run, the pass, and the gaps the engine names. */
 type LeaseData = Omit<LeaseWire, 'attempt'> & {
   run: string; attempt: LeasedStep['lease']['attempt']; pass: number; unenforced?: LeasedStep['lease']['unenforced'];
@@ -397,8 +498,8 @@ type LeaseData = Omit<LeaseWire, 'attempt'> & {
 type LeaseAnswer = { lease: LeaseData };
 
 function leaseData(
-  run: RunState, state: LeasedStep, definition: WorkflowStep, rendered: RenderedLease,
-  { requires, envScope, maxTurns, setup, role }: Omit<GrantedTerms, 'unenforced' | 'limits'>, plan?: WorkspacePlan,
+  config: LocalConfig, run: RunState, state: LeasedStep, definition: WorkflowStep, rendered: RenderedLease,
+  { requires, envScope, maxTurns, setup, role }: Omit<GrantedTerms, 'unenforced' | 'limits'>, plan?: WorkspacePlan, confined?: ConfinedLease,
 ): LeaseAnswer {
   const expiresAt = leaseDeadline(run, state);
 
@@ -412,9 +513,18 @@ function leaseData(
 
   if (definition.command !== undefined) wire.command = definition.command;
 
+  if (definition.workflow !== undefined) wire.workflow = true;
+
   if (rendered.env) wire.env = rendered.env;
 
+  // No env the step names replaces the folder's.
+  if (rendered.folder !== undefined) wire.env = { ...wire.env, ...WorkflowFolder.env(config, rendered.folder) };
+
   if (rendered.prompt !== undefined) wire.prompt = rendered.prompt;
+
+  if (definition.answer !== undefined) wire.answer = true;
+
+  if (rendered.writes) wire.writes = rendered.writes;
 
   if (definition.agent !== undefined) wire.agent = definition.agent;
 
@@ -422,13 +532,17 @@ function leaseData(
 
   if (definition.permissions !== undefined) wire.permissions = definition.permissions;
 
-  if (definition.model !== undefined) wire.model = definition.model;
+  const model = definition.model instanceof Object ? definition.model : rendered.model;
+
+  if (model) wire.model = model;
 
   if (rendered.defaultModel !== undefined) wire.defaultModel = rendered.defaultModel;
 
   if (definition.output) wire.output = definition.output;
 
   if (plan?.contract) wire.workspace = plan.contract;
+
+  if (confined) wire.confined = confined;
 
   if (role !== undefined) wire.role = role;
 
@@ -462,7 +576,8 @@ function leaseData(
 function rememberCopy(run: RunState, plan: WorkspacePlan, driver: DriverIdentity): void {
   const { contract } = plan;
 
-  if (!contract) return;
+  // A step that publishes to a data branch makes no copy: what it staged is on origin, or pending, once it finished.
+  if (!contract || isPublishContract(contract)) return;
   const { branch } = contract;
   const copy = (run.copies ??= {})[branch];
 
@@ -550,9 +665,9 @@ function enterFinalizing(run: RunState, { outcome, end, failure }: WorkflowResul
 
   if (failure) ending.failure = failure;
   run.finalizing = { ...ending, since: now, until };
-  // A run a retry reopened ran them before; they run again.
-  const own = new Set(steps.map((step) => step.id));
-  run.steps = [...run.steps.filter((state) => !own.has(state.id)), ...steps.map((step): StepState => ({ id: step.id, status: 'pending' }))];
+  // A run a retry reopened ran them before; they run again, and what those ran stays in the archive.
+  archiveSteps(run, new Set(steps.map((step) => step.id)));
+  run.steps = [...run.steps, ...steps.map((step): StepState => ({ id: step.id, status: 'pending' }))];
 
   return true;
 }
@@ -574,10 +689,8 @@ function settleRun(run: RunState, now: string, result: WorkflowResult): void {
 export type Finished = { kind: 'finalizing' } | { kind: 'settled'; queued: boolean };
 
 /**
- * Finishes a run whose steps ended, after any judges it waits for, in one order: the entries of its `sampling: all`
- * scorers freeze as they stand, in `run.verdicts`, and the evidence collected for their passes goes; then its `finally`
- * steps run; then, once they settle, it settles and queues its end record in the same locked operation. So nothing a
- * `finally` step does changes a verdict, and its record holds every verdict.
+ * Finishes a run whose steps ended, in one order: its `finally` steps run; then, once they settle, it settles and queues
+ * its end record in the same locked operation.
  */
 export async function finishRun(
   config: LocalConfig,
@@ -587,19 +700,18 @@ export async function finishRun(
   secrets: Record<string, string>,
   driver?: DriverIdentity,
 ): Promise<Finished> {
-  if (!run.finalizing) {
-    // The run changes now, so an entry is read as of now, as every judge read it.
-    run.updatedAt = now;
-    const verdicts = await freezeVerdicts(config, run, now);
+  // No driver here leases a step of a run whose plan another teamai froze, so it runs no finally step either.
+  if (!await outdatedBenchmarkPlan(run) && enterFinalizing(run, result, now)) return { kind: 'finalizing' };
+  settleRun(run, now, result);
 
-    if (verdicts.length > 0) {
-      run.verdicts = verdicts;
-      await removeSubjectEvidence(scoresDir(config), verdicts.map(({ step, pass }) => ({ runId: run.id, step, pass })));
-    }
+  // The first end only: a run a retry reopened has `limitsFrom`, and another install sweeps by what that end published.
+  if (run.limitsFrom === undefined) {
+    const retainedUntil = retentionEnds(now, await resolveRetention(config, await loadTeamConfig(config.repo.localPath, config)));
+
+    if (retainedUntil !== undefined) run.retainedUntil = new Date(retainedUntil).toISOString();
   }
 
-  if (enterFinalizing(run, result, now)) return { kind: 'finalizing' };
-  settleRun(run, now, result);
+  await fs.rm(runScratchDir(config, run.id), { recursive: true, force: true });
   const queued = await queueRunRecord(config, run, driver, 'end', secrets);
   run.endRecordQueued = queued;
 
@@ -624,8 +736,14 @@ export function runData(run: RunState): RunData {
 
 /** The end `next` answers once the run has settled. */
 type DoneData = {
-  done: { run: string; outcome: RunStatus; end?: string; failure?: WorkflowFailure; prs?: string[]; outputs?: Record<string, JsonValue>; finally?: FinallyStopped[] };
+  done: {
+    run: string; outcome: RunStatus; end?: string; failure?: WorkflowFailure; prs?: string[]; outputs?: Record<string, JsonValue>; finally?: FinallyStopped[];
+    progress?: StepProgress[];
+  };
 };
+
+/** The progress lines a step's latest pass reported. */
+type StepProgress = { step: string; lines: string[] };
 
 function doneData(run: RunState): DoneData {
   const prs = (run.deliveries ?? []).map((receipt) => receipt.url);
@@ -642,6 +760,9 @@ function doneData(run: RunState): DoneData {
   if (outputs) done.outputs = outputs;
 
   if (unfinished.length > 0) done.finally = unfinished;
+  const progress = run.steps.flatMap((step): StepProgress[] => ('progress' in step && step.progress ? [{ step: step.id, lines: step.progress }] : []));
+
+  if (progress.length > 0) done.progress = progress;
 
   return { done };
 }
@@ -693,21 +814,7 @@ function stepsRead(paths: ExpressionPath[]): Set<string> {
  */
 function readsOf(step: WorkflowStep, item: boolean): Set<string> {
   const bindsItem = item || step.forEach !== undefined;
-
-  const paths = [
-    ...stepExpressions(step).flatMap(({ source }) => {
-      const parsed = parseExpression(source);
-
-      return parsed.ok ? expressionPaths(parsed.expression) : [];
-    }),
-    ...templatedTexts(step).flatMap(({ text }) => {
-      const template = parseTemplate(text, bindsItem);
-
-      return template.ok ? templatePaths(template.template) : [];
-    }),
-  ];
-
-  const ids = stepsRead(paths);
+  const ids = stepsRead(stepPaths(step, bindsItem));
   const child = stepWorkflow(step);
 
   if (child?.kind === 'inline') {
@@ -794,25 +901,49 @@ export function parseReads(run: RunState, scope: Scope): RunReads | string {
   return parsedReads;
 }
 
+/** How a settled step that stops what comes after it ended, as a skip message says it. */
+function endedAs(step: StepState): string {
+  return step.status === 'skipped' ? 'was skipped' : step.status === 'cancelled' ? 'was cancelled' : 'failed';
+}
+
 /**
  * Marks every pending step of a workflow that can no longer run as `skipped`, until nothing changes:
- * a stopped need its `if` does not read, all needs skipped, or a ready step whose `if` is false. A step that waits for a loop is neither skipped
- * nor ready until that loop is settled.
+ * a stopped need its `if` does not read, all needs skipped, or a ready step whose `if` is false, each with that reason. A step that waits for
+ * a loop is neither skipped nor ready until that loop is settled. A ready `deliver: publish` step of an isolated run is skipped too, so no
+ * driver needs the team workspace for what the run keeps off the team's data anyway.
  * Returns whether a step is ready: everything it needs and everything its `if` and templates read has settled.
  */
 function skipUnreachable(run: RunState, scope: Scope, states: StepState[], { conditions, reads, waits }: RunReads): (step: StepState) => boolean {
   const byId = new Map(states.map((step) => [localId(scope, step), step]));
   const declared = new Map(scope.definition.steps.map((step) => [step.id, step.needs ?? []]));
+  const publishes = new Set(isIsolated(run) ? scope.definition.steps.filter((step) => step.deliver === 'publish').map((step) => step.id) : []);
   const needs = (step: StepState): Array<StepState | undefined> => (declared.get(localId(scope, step)) ?? []).map((id) => byId.get(id));
   const waiting = (step: StepState): boolean => (waits.get(localId(scope, step)) ?? []).some((owner) => !loopSettled(byId.get(owner)));
 
   const ready = (step: StepState): boolean => !waiting(step) && needs(step).every(settled)
     && [...reads.get(localId(scope, step)) ?? []].every((id) => settled(byId.get(id)));
 
-  const conditionHolds = (step: StepState): boolean => {
-    const condition = conditions.get(localId(scope, step));
+  const ifOf = new Map(scope.definition.steps.map((step) => [step.id, step.if]));
 
-    return !condition || isTruthy(evaluateExpression(condition, contextOf(scope, states, step)));
+  const skipReason = (step: StepState): string | undefined => {
+    const id = localId(scope, step);
+    const condition = conditions.get(id);
+    const read = stepsRead(condition ? expressionPaths(condition) : []);
+    const stepNeeds = needs(step);
+    const stoppedNeed = stepNeeds.find((need) => need && stopped(need) && !read.has(localId(scope, need)));
+
+    if (stoppedNeed) return `Step "${step.id}" was skipped: it needs "${stoppedNeed.id}", which ${endedAs(stoppedNeed)}.`;
+    const skippedNeeds = stepNeeds.filter((need) => need?.status === 'skipped');
+
+    if (stepNeeds.length > 0 && skippedNeeds.length === stepNeeds.length) {
+      return `Step "${step.id}" was skipped: every step it needs was skipped: ${skippedNeeds.map((need) => `"${need?.id}"`).join(', ')}.`;
+    }
+
+    if (!ready(step)) return undefined;
+
+    if (condition && !isTruthy(evaluateExpression(condition, contextOf(scope, states, step)))) return `Step "${step.id}" was skipped: its if is false: ${ifOf.get(id)}`;
+
+    return publishes.has(id) ? `Step "${step.id}" was skipped: this run is isolated, so it publishes nothing to a data branch.` : undefined;
   };
 
   for (let changed = true; changed;) {
@@ -820,14 +951,10 @@ function skipUnreachable(run: RunState, scope: Scope, states: StepState[], { con
 
     for (const step of states) {
       if (step.status !== 'pending' || waiting(step)) continue;
-      const condition = conditions.get(localId(scope, step));
-      const read = stepsRead(condition ? expressionPaths(condition) : []);
-      const stoppedNeed = needs(step).some((need) => need && stopped(need) && !read.has(localId(scope, need)));
-      const allSkipped = needs(step).length > 0 && needs(step).every((need) => need?.status === 'skipped');
-      const conditionFalse = ready(step) && !conditionHolds(step);
+      const reason = skipReason(step);
 
-      if (!stoppedNeed && !allSkipped && !conditionFalse) continue;
-      skip(step, run.revision);
+      if (reason === undefined) continue;
+      skip(step, run.revision, reason);
       changed = true;
     }
   }
@@ -853,30 +980,40 @@ type Settled =
   | { unreadable: string };
 
 /**
+ * The inputs workflow `child` starts with when step `state` runs it: its `with` rendered in the step's own workflow,
+ * over the defaults the workflow declares, and checked against its inputs. Or why it cannot start.
+ */
+function childInputs(scope: Scope, states: StepState[], state: StepState, step: WorkflowStep, child: Scope): { inputs: Scope['inputs'] } | WorkflowFailure {
+  // An inline workflow takes no `with`: it already reads the enclosing inputs.
+  if (!('name' in child.definition)) return { inputs: undefined };
+  const rendered = renderStrings(step.with ?? {}, contextOf(scope, states, state));
+
+  if (!rendered.ok) return withTemplateFailure(state, rendered.error);
+  const given = withInputDefaults(child.definition, rendered.value);
+  const mismatch = inputsMismatch(child.definition.name, child.definition.inputs, given ?? rendered.value);
+
+  if (mismatch) return { code: 'invalid_inputs', message: `step "${state.id}" with does not fit workflow "${child.definition.name}": ${mismatch}` };
+  const unfit = itemLimitMismatch(child.definition.steps, given);
+
+  if (unfit) return { code: 'invalid_inputs', message: `step "${state.id}" with does not fit workflow "${child.definition.name}": ${unfit}` };
+
+  // inputsMismatch has checked that the rendered value is an object.
+  return { inputs: child.definition.inputs && given ? given : undefined };
+}
+
+/**
  * Starts the workflow a step runs with the values its `with` renders to in the step's own workflow.
  * Its steps join the run right after the step, which is `running` until they settle.
  */
 function startWorkflowStep(
   run: RunState, scope: Scope, states: StepState[], state: StepState, step: WorkflowStep, child: Scope, now: string,
 ): WorkflowFailure | undefined {
-  // An inline workflow takes no `with`: it already reads the enclosing inputs.
-  let inputs: Scope['inputs'];
+  const given = childInputs(scope, states, state, step, child);
 
-  if ('name' in child.definition) {
-    const rendered = renderStrings(step.with ?? {}, contextOf(scope, states, state));
+  if ('code' in given) return given;
+  const { inputs } = given;
 
-    if (!rendered.ok) return withTemplateFailure(state, rendered.error);
-    const mismatch = inputsMismatch(child.definition.name, child.definition.inputs, rendered.value);
-
-    if (mismatch) return { code: 'invalid_inputs', message: `step "${state.id}" with does not fit workflow "${child.definition.name}": ${mismatch}` };
-
-    // inputsMismatch has checked that the rendered value is an object.
-    if (child.definition.inputs && isRecord(rendered.value)) {
-      inputs = rendered.value;
-      child.inputs = inputs;
-    }
-  }
-
+  if (inputs) child.inputs = inputs;
   start(state, inputs, startLimits(run, state, step, now));
 
   const steps = child.definition.steps.map((childStepDef): StepState => {
@@ -896,12 +1033,13 @@ function startWorkflowStep(
 }
 
 /**
- * A step takes how what it ran settled: a workflow step, the outcome, the end, and the outputs of its workflow; a
- * `for_each` step, the outcome and the results of its items. A workflow step or `for_each` item that delivers goes on
- * to deliver what it wrote; a `for_each` step delivers nothing of its own, its items do.
+ * A step takes how what it ran settled: a workflow step, the outcome, the end, and the outputs of its workflow, run here
+ * as its children or by a runtime that took it whole, whose attempt's own fields (`attempt`) the step keeps beside the
+ * result; a `for_each` step, the outcome and the results of its items. A workflow step or `for_each` item that delivers
+ * goes on to deliver what it wrote; a `for_each` step delivers nothing of its own, its items do.
  */
-function finishStep(run: RunState, state: StepState, definition: WorkflowStep, result: WorkflowResult): void {
-  const settlement: Parameters<typeof succeed>[1] = { settledAt: result.settledAt };
+function finishStep(run: RunState, state: StepState, definition: WorkflowStep, result: WorkflowResult, attempt: Omit<Parameters<typeof succeed>[1], 'settledAt'> = {}): StepState {
+  const settlement: Parameters<typeof succeed>[1] = { ...attempt, settledAt: result.settledAt };
 
   if (result.end !== undefined) settlement.end = result.end;
 
@@ -917,9 +1055,7 @@ function finishStep(run: RunState, state: StepState, definition: WorkflowStep, r
       failed.failure = result.failure;
     }
 
-    fail(state, failed);
-
-    return;
+    return fail(state, failed);
   }
 
   const delivers = definition.deliver === 'pr' && (!definition.forEach || isItem(state));
@@ -927,12 +1063,16 @@ function finishStep(run: RunState, state: StepState, definition: WorkflowStep, r
   // A branch that holds nothing beyond the run base opens no pull request, so work a step inside wrote elsewhere would be lost.
   const left = delivers && !delivery && definition.workflow !== undefined ? workLeftUndelivered(run, state) : undefined;
 
-  if (delivery) startDelivery(state, settlement, delivery);
-  else if (left) {
+  if (delivery) return startDelivery(state, settlement, delivery);
+
+  if (left) {
     const key = { step: state.id, pass: state.pass ?? 1, settledAt: result.settledAt, branch: left.branch, head: left.head };
     const failure = deliveryFailure({ runId: run.id, key }, { kind: 'child_work_left_out', step: left.child.step, branch: left.child.branch });
-    fail(state, { ...settlement, message: failure.message, failure });
-  } else succeed(state, settlement);
+
+    return fail(state, { ...settlement, message: failure.message, failure });
+  }
+
+  return succeed(state, settlement);
 }
 
 function childOrUnreadable(run: RunState, scope: Scope, states: StepState[], state: StepState, definition: WorkflowStep): Scope | { unreadable: string } {
@@ -991,11 +1131,48 @@ function advanceInstance(
   const child = childOrUnreadable(run, scope, states, state, definition);
 
   if ('unreadable' in child) return child;
+
+  // A workflow a runtime of the run's driver can run whole waits unstarted for `next`, which leases it whole or starts it
+  // for its asker. One whose inputs do not fit starts here, and fails as any workflow step does, at the same point of
+  // the run; so does every one once the driver has no such runtime, so a gate inside it is asked as soon as it is reached.
+  if (run.takesWhole !== false && 'runs' in wholeFit(definition, workflowRunBy(run, definition, scope.prefix), { requires: mergeRequirements(scope.requires, definition.requires), around: scope.workflow }) && !('code' in childInputs(scope, states, state, definition, child))) {
+    return { ready: [{ lease: state, definition, rendered: {} }] };
+  }
+
   const failure = startWorkflowStep(run, scope, states, state, definition, child, now);
 
   if (failure) failStep(state, failure, run.revision);
 
   return undefined;
+}
+
+/**
+ * The items `path` runs under that run beside the other items of their step, outermost first: each `<step>[<n>]` on
+ * the way whose `for_each` declares `max_parallel`.
+ */
+function parallelItems(run: RunState, path: string): string[] {
+  const segments = parseStepPath(path);
+
+  return segments.flatMap((segment, index) => {
+    if (segment.index === undefined) return [];
+    const at = segments.slice(0, index + 1).map((part) => (part.index === undefined ? part.id : `${part.id}[${part.index}]`));
+    const fanOut = [...at.slice(0, -1), segment.id].join('.');
+
+    return locateStep(run, fanOut)?.step.forEach?.maxParallel === undefined ? [] : [at.join('.')];
+  });
+}
+
+/**
+ * Whether the step at `path` may run while the one at `other` does, for a driver that runs one step at a time: only
+ * when they run under two items of one `for_each` that declares `max_parallel`, which bounds how many start.
+ */
+function runsBeside(run: RunState, path: string, other: string): boolean {
+  const mine = parallelItems(run, path);
+  const theirs = parallelItems(run, other);
+  const split = mine.findIndex((item, index) => item !== theirs[index]);
+  const fanOut = (item: string | undefined): string | undefined => item?.replace(/\[\d+\]$/u, '');
+
+  return split !== -1 && theirs[split] !== undefined && fanOut(mine[split]) === fanOut(theirs[split]);
 }
 
 /**
@@ -1016,6 +1193,18 @@ function settleItems(
     return { outcome: 'failed', failure, settledAt: run.revision };
   }
 
+  // A start checks the template against its inputs, so only a changed run file fails here.
+  const limited = itemLimit(definition, scope.inputs);
+
+  if (!limited.ok) {
+    const failure = { code: 'invalid_inputs', message: limited.message };
+    stopWhere(run, isUnder(state.id), failure, run.revision, now);
+
+    return { outcome: 'failed', failure, settledAt: run.revision };
+  }
+
+  const maxParallel = limited.limit;
+
   for (;;) {
     const items = itemsOf(run, state);
     const after = itemsAfter(state.id, items.map((item) => item.item));
@@ -1025,7 +1214,6 @@ function settleItems(
     const standing = (index: number): ReturnType<typeof afterStanding> => afterStanding(dependencies(index));
     const dependents: number[][] = items.map(() => []);
     after.forEach((others, index) => others.forEach((other) => dependents[other]!.push(index)));
-    const maxParallel = definition.forEach?.maxParallel;
     let started = startedItems(items);
     let changed = false;
     const ready: Ready[] = [];
@@ -1037,7 +1225,8 @@ function settleItems(
 
         for (const next of skippable) {
           if (items[next]!.status !== 'pending' || standing(next) !== 'skip') continue;
-          skip(items[next]!, run.revision);
+          const before = dependencies(next).find((other) => stopped(other) || other.status === 'skipped');
+          skip(items[next]!, run.revision, `Step "${items[next]!.id}" was skipped: it runs after ${before ? `"${before.id}", which ${endedAs(before)}` : 'an item that did not succeed'}.`);
           skippable.push(...dependents[next]!);
         }
 
@@ -1050,7 +1239,12 @@ function settleItems(
 
       if (advanced && 'unreadable' in advanced) return advanced;
 
-      if (advanced && 'ready' in advanced) ready.push(...advanced.ready);
+      if (advanced && 'ready' in advanced) {
+        ready.push(...advanced.ready);
+
+        // A workflow item left unstarted for a runtime that runs it whole holds its slot, as it would have once started.
+        if (item.status === 'pending' && definition.workflow !== undefined) started += 1;
+      }
 
       if (advanced) continue;
       changed = true;
@@ -1099,7 +1293,9 @@ function settleScope(run: RunState, scope: Scope, now: string): Settled {
   // A workflow step whose allowance is spent starts nothing more: what is still pending under it is skipped, and what
   // runs finishes its turn.
   for (const owner of spentAllowances(run, scope)) {
-    for (const state of run.steps) if (state.status === 'pending' && isUnder(owner)(state.id)) skip(state, run.revision);
+    for (const state of run.steps) {
+      if (state.status === 'pending' && isUnder(owner)(state.id)) skip(state, run.revision, `Step "${state.id}" was skipped: step "${owner}" spent the timeout or budget it gives the steps under it.`);
+    }
   }
 
   const states = statesIn(run, scope);
@@ -1133,7 +1329,7 @@ function settleScope(run: RunState, scope: Scope, now: string): Settled {
         }
 
         if (definition.hitl.kind === 'approve' && state.answer.choice === 'no') {
-          skip(state, run.revision);
+          skip(state, run.revision, `Step "${state.id}" was skipped: its approval was answered no.`);
           changed = true;
           break;
         }
@@ -1205,7 +1401,7 @@ function settleScope(run: RunState, scope: Scope, now: string): Settled {
 
     if (states.every(settled)) {
       const result: WorkflowResult = {
-        outcome: states.some(stopped) ? 'failed' : 'succeeded',
+        outcome: states.some((state) => stopped(state) && !definitionOf(state)?.continueOnFailure) ? 'failed' : 'succeeded',
         outputs: workflowOutputs(scope, states, reads.outputs),
         settledAt: run.revision,
       };
@@ -1237,7 +1433,16 @@ export function reconcileRun(run: RunState, now: string): Settled {
   return expire(run, now) ?? settleScope(run, run.finalizing ? finallyScope(run) : topScope(run), now);
 }
 
-/** Why `inputs` do not fit what the workflow declares, naming the field, or null when they fit. Every declared input is required. */
+/**
+ * `inputs` with the default of each input they leave out, from `definition.defaults.inputs`; undefined when they are
+ * not an object, which `inputsMismatch` refuses.
+ */
+// oxlint-disable-next-line teamai/no-unknown-parameters -- fills inputs nothing has read yet: a start payload's, or what a step's `with` rendered to
+function withInputDefaults(definition: Pick<WorkflowDefinition, 'defaults'>, inputs: unknown): RunState['inputs'] {
+  return isRecord(inputs) ? { ...definition.defaults?.inputs, ...inputs } : undefined;
+}
+
+/** Why `inputs` do not fit what the workflow declares, naming the field, or null when they fit. Every declared input is required; fill defaults first. */
 // oxlint-disable-next-line teamai/no-unknown-parameters -- validates inputs nothing has read yet: a start payload's, or what a step's `with` rendered to
 function inputsMismatch(name: string, declared: Record<string, OutputSchema> | undefined, inputs: unknown): string | null {
   if (!isRecord(inputs)) return 'inputs must be a JSON object';
@@ -1266,6 +1471,62 @@ function secretMismatch(inputs: RunState['inputs'], secrets: Record<string, stri
   return null;
 }
 
+/** What a start admitted: the run's workflow, as `createRun` takes it. */
+type AdmittedStart = Pick<RunState, 'name' | 'inputs' | 'sourceHash' | 'folder' | 'folders' | 'teamRevision' | 'definition' | 'workflows'> & Required<Pick<RunState, 'origin'>>;
+
+/**
+ * Admits workflow `name` for a start with `inputs` from `base`: every check a start makes before it needs the run's
+ * driver. A caller that opens a driver's runtimes calls it first, so a start refused here starts none of them.
+ */
+export async function admitStart(
+  config: LocalConfig,
+  name: string,
+  // oxlint-disable-next-line teamai/no-unknown-parameters -- the parse boundary: start's inputs as the CLI or a driver sent them, checked here first
+  inputs: unknown,
+  { secrets, base }: { secrets: Record<string, string>; base?: RunState['base'] },
+): Promise<{ ok: true; admitted: AdmittedStart; folders: PinnedFolder[] } | { ok: false; refused: WorkflowEnvelope }> {
+  const cached = await loadCachedWorkflow(config, name);
+
+  if (!cached) {
+    const conflict = await namespaceConflictOf(config, name);
+
+    if (conflict) return { ok: false, refused: error('workflow_namespace_conflict', conflict) };
+
+    return { ok: false, refused: error('workflow_not_found', `Workflow "${name}" has no runnable version. Check workflows/${name}.yaml, or workflows/${name}/WORKFLOW.yaml for a folder, and pull again.`) };
+  }
+
+  const given = withInputDefaults(cached.definition, inputs);
+  const mismatch = inputsMismatch(cached.definition.name, cached.definition.inputs, given ?? inputs);
+
+  if (mismatch) return { ok: false, refused: error('invalid_inputs', mismatch) };
+  const tree = await loadWorkflowTree(config, cached);
+
+  // oxlint-disable-next-line teamai/workflow-failure-codes -- forwards a code from a classified workflow or scorer producer
+  if ('failed' in tree) return { ok: false, refused: error(tree.failed.code, tree.failed.message) };
+  const admission = await admitWorkflow(config, { kind: 'cached', definition: cached.definition, workflows: tree.workflows }, { secrets, base });
+
+  // oxlint-disable-next-line teamai/workflow-failure-codes -- forwards a code from a classified workflow or scorer producer
+  if ('failure' in admission) return { ok: false, refused: error(admission.failure.code, admission.failure.message) };
+
+  const folder = folderOf(cached);
+
+  // A run reads an undefined inputs or teamRevision as not given.
+  return {
+    ok: true,
+    admitted: {
+      name: cached.definition.name,
+      inputs: cached.definition.inputs ? given : undefined,
+      sourceHash: tree.sourceHash,
+      folder: folder?.sourceHash,
+      folders: Object.keys(tree.folders).length > 0 ? Object.fromEntries(Object.entries(tree.folders).map(([runs, pinned]) => [runs, pinned.sourceHash])) : undefined,
+      teamRevision: tree.teamRevision || undefined,
+      origin: DefaultWorkflows.originOf(cached),
+      ...admission.admitted,
+    },
+    folders: [...(folder ? [folder] : []), ...Object.values(tree.folders)],
+  };
+}
+
 /**
  * Creates a run. `inputs` are checked against the declared inputs before the run file exists. `secrets` are what the
  * caller resolved for the operation.
@@ -1275,65 +1536,62 @@ export async function startRun(
   name: string,
   // oxlint-disable-next-line teamai/no-unknown-parameters -- the parse boundary: start's inputs as the CLI or a driver sent them, checked here first
   inputs: unknown,
-  { secrets, ...options }: { secrets: Record<string, string>; runMode?: RunMode; driver?: DriverIdentity; base?: RunState['base']; checkout?: string; timeout?: number; alone?: DriverCan },
+  { secrets, ...options }: { secrets: Record<string, string>; runMode?: RunMode; startedBy?: StartedBy; awaits?: RunState['awaits']; driver?: DriverIdentity; base?: RunState['base']; checkout?: string; timeout?: number; alone?: SoleDriver; partOf?: PartOfStep },
 ): Promise<WorkflowEnvelope> {
-  const cached = await loadCachedWorkflow(config, name);
+  const admission = await admitStart(config, name, inputs, { secrets, base: options.base });
 
-  if (!cached) {
-    const conflict = await namespaceConflictOf(config, name);
+  if (!admission.ok) return admission.refused;
 
-    if (conflict) return error('workflow_namespace_conflict', conflict);
+  await Promise.all(admission.folders.map((pinned) => WorkflowFolder.pin(config, pinned)));
 
-    return error('workflow_not_found', `Workflow "${name}" has no runnable version. Check workflows/${name}.yaml and pull again.`);
-  }
+  return createRun(config, { ...admission.admitted, secrets, ...options });
+}
 
-  const mismatch = inputsMismatch(cached.definition.name, cached.definition.inputs, inputs);
+/**
+ * The top of the work tree `dir` is in, spelled as `dir` is: a run started in a subfolder records its repository, as
+ * every later process of the run reads its places, config and runtimes from there. `dir` itself outside a work tree.
+ */
+async function workTreeTop(dir: string): Promise<string> {
+  const prefix = (await checkoutLocation(dir))?.prefix ?? await gitPrefix(dir);
 
-  if (mismatch) return error('invalid_inputs', mismatch);
-  // inputsMismatch has checked that inputs are an object.
-  const given = isRecord(inputs) ? inputs : undefined;
-  const tree = await loadWorkflowTree(config, cached);
+  return resolve(dir, ...prefix.split('/').filter(Boolean).map(() => '..'));
+}
 
-  // oxlint-disable-next-line teamai/workflow-failure-codes -- forwards a code from a classified workflow or scorer producer
-  if ('failed' in tree) return error(tree.failed.code, tree.failed.message);
-  const admission = await admitWorkflow(config, { kind: 'cached', definition: cached.definition, workflows: tree.workflows }, { secrets, base: options.base });
+/**
+ * Where git itself places `dir` in its work tree, for a `dir` checkoutLocation cannot say, such as under GIT_DIR. None
+ * outside one, or with no git to ask: the run then records `dir`, as before git was asked.
+ */
+async function gitPrefix(dir: string): Promise<string> {
+  const shown = await execCommand('git', ['rev-parse', '--show-prefix'], { cwd: dir, timeoutMs: 10_000 }).catch(() => undefined);
 
-  // oxlint-disable-next-line teamai/workflow-failure-codes -- forwards a code from a classified workflow or scorer producer
-  if ('failure' in admission) return error(admission.failure.code, admission.failure.message);
-
-  // createRun reads an undefined inputs or teamRevision as not given.
-  return createRun(config, {
-    name: cached.definition.name,
-    inputs: cached.definition.inputs ? given : undefined,
-    sourceHash: tree.sourceHash,
-    teamRevision: tree.teamRevision || undefined,
-    origin: DefaultWorkflows.originOf(cached),
-    ...admission.admitted,
-    secrets,
-    ...options,
-  });
+  return shown?.code === 0 ? shown.stdout.trim() : '';
 }
 
 /**
  * Creates a run of a definition the caller already built and checked. The run file is written only when it would keep
- * what it was given unmasked. `secrets` are what the caller resolved for the operation. `alone`: what the run's only
- * driver, the local one, gives strict requirements; a start with a step it could never take for them is refused.
+ * what it was given unmasked. `secrets` are what the caller resolved for the operation. `alone`: the run's only
+ * driver, the local loop, with what each of its runtimes gives strict requirements; a start with a step none of them
+ * could ever take for them is refused. `driver`: the run's driver from its start, so that driver's first `next` takes it
+ * as its own.
  */
 export async function createRun(
   config: LocalConfig,
-  { secrets, driver, alone, ...input }: Pick<RunState, 'name' | 'inputs' | 'sourceHash' | 'teamRevision' | 'runMode' | 'definition' | 'workflows' | 'scorers' | 'base' | 'checkout' | 'timeout'>
-    & Required<Pick<RunState, 'origin'>> & { secrets: Record<string, string>; driver?: DriverIdentity; alone?: DriverCan },
+  { secrets, driver, alone, ...input }: Pick<RunState, 'name' | 'inputs' | 'sourceHash' | 'teamRevision' | 'runMode' | 'startedBy' | 'awaits' | 'definition' | 'workflows' | 'folder' | 'folders' | 'base' | 'checkout' | 'timeout' | 'nestedIn' | 'partOf'>
+    & Required<Pick<RunState, 'origin'>> & { secrets: Record<string, string>; driver?: DriverIdentity; alone?: SoleDriver },
 ): Promise<WorkflowEnvelope> {
   const workflows = input.workflows ?? {};
   const unmet = alone && strictlyUnmet(input.definition, workflows, alone);
 
   if (unmet) return error('requirement_unmet', unmet);
-  const scorers = input.scorers ?? {};
   const holdsSecret = secretMismatch(input.inputs, secrets);
 
   if (holdsSecret) return error('invalid_inputs', holdsSecret);
+  const unfit = itemLimitMismatch(input.definition.steps, input.inputs);
+
+  if (unfit) return error('invalid_inputs', unfit);
   const now = new Date().toISOString();
   const alias = await startingAlias(config, input.definition);
+  const team = await TeamPin.capture(config);
 
   // A field the run does not have stays undefined: the run file is JSON, which leaves it out, so the file keeps its key
   // order, and every reader of the run treats undefined as absent.
@@ -1347,20 +1605,28 @@ export async function createRun(
     inputs: input.inputs,
     sourceHash: input.sourceHash,
     teamRevision: input.teamRevision || undefined,
+    teamPin: team?.pin,
     runMode: input.runMode,
     origin: input.origin,
+    nestedIn: input.nestedIn,
+    partOf: input.partOf,
+    startedBy: input.startedBy,
+    awaits: input.awaits,
+    driver,
     definition: input.definition,
     workflows: Object.keys(workflows).length > 0 ? workflows : undefined,
-    scorers: Object.keys(scorers).length > 0 ? scorers : undefined,
+    folder: input.folder,
+    folders: input.folders,
     steps: input.definition.steps.map((step) => ({ id: step.id, status: 'pending' })),
     settledAttempts: [],
     base: input.base,
-    checkout: input.checkout || undefined,
+    checkout: input.checkout ? await workTreeTop(input.checkout) : undefined,
     timeout: input.timeout,
     createdAt: now,
     updatedAt: now,
   };
 
+  if (team?.patch !== undefined) await TeamPin.keepPatch(config, run.id, team.patch);
   const written = await updateRun(config, run.id, secrets, async () => ({ value: undefined, write: run }));
 
   switch (written.status) {
@@ -1376,6 +1642,9 @@ export async function createRun(
       return unhandled;
     }
   }
+
+  // Listed once its file holds `partOf`: the driver that stops the attempt ends what it finds listed there.
+  if (run.partOf) await recordPart(config, run.partOf, RunIdSchema.parse(run.id));
 
   // #1083: publish the start record; a failed publication is queued locally
   // and retried on the next pull — it never fails the run itself.
@@ -1406,6 +1675,20 @@ interface OfferContext {
   prepare: boolean;
   /** The env keys any step of the run requires, read once per request rather than once per offered step. */
   runEnvKeys: Set<string>;
+  toolFor?: ToolFor;
+}
+
+/** How a driver picks the tool of a prompt step that names none, as it would launch it. */
+export type ToolFor = (step: Pick<WorkflowStep, 'agent' | 'tool'>) => string | undefined;
+
+/**
+ * The tool `step` runs on, which a runtime's `can.tools` must list: the one it names, else the one `toolFor` picks for a
+ * prompt step. A confined step takes its tools from `can.confined` instead, and a command step runs none.
+ */
+export function promptTool(step: WorkflowStep, toolFor: ToolFor | undefined): string | undefined {
+  if (step.tool !== undefined || step.prompt === undefined || confinedOf(step) !== undefined) return step.tool;
+
+  return toolFor?.(step);
 }
 
 /** Terms a driver was granted, with the team role the lease carries: absent without one. */
@@ -1441,11 +1724,14 @@ function offerTerms(
   }
 
   const endTurn = turnLimits(run, scope, step);
+  const executor: Executor = step.workflow !== undefined ? 'workflow' : step.command !== undefined ? 'command' : 'prompt';
+
+  const requires = mergeRequirements(scope.requires, step.requires);
 
   const negotiation = negotiate({
     step: id,
-    executor: step.command !== undefined ? 'command' : 'prompt',
-    requires: mergeRequirements(scope.requires, step.requires),
+    executor,
+    requires,
     interactive: step.interactive === true,
     hasContract: plan?.contract !== undefined,
     envKeys: Object.keys(step.env ?? {}),
@@ -1456,20 +1742,84 @@ function offerTerms(
     maxTurns: step.maxTurns,
     endTurn,
     setup: plan?.contract && plan.contract.mode !== 'team' ? scope.setup : undefined,
-    tool: step.tool,
+    tool: promptTool(step, context.toolFor),
     unattended: step.permissions === 'unattended',
     clone: contractClone(plan?.contract) !== undefined,
     prepare: context.prepare,
+    pinned: isPinnedToHost({ step, executor, inShippedWorkflow: DefaultWorkflows.isShipped(scope.workflow), requires }),
+    answer: step.answer !== undefined,
     ...role,
   }, context.can, context.allow, context.facts);
+
+  const whole = executor === 'workflow' && negotiation.kind !== 'fail' ? wholeNegotiation(run, id, { scope, step }, plan, context) : undefined;
+
+  if (whole?.kind === 'fail') return whole;
+  const missing = [...negotiation.kind === 'hold' ? negotiation.missing : [], ...whole?.kind === 'hold' ? whole.missing.filter((key) => negotiation.kind !== 'hold' || !negotiation.missing.includes(key)) : []];
+  const [first, ...rest] = missing;
+
+  if (first !== undefined) return { kind: 'hold', missing: [first, ...rest] };
 
   return negotiation.kind === 'grant' ? { kind: 'grant', terms: { ...negotiation.terms, ...role } } : negotiation;
 }
 
 /**
- * The turn limits granted in `terms`, and the deadline of a lease first issued at `since`. The step's own timeout counts
- * from `since`, so a hand-back never extends it. A driver that cannot end the turn gets the `on_limit: fail` lease,
- * whose own timeout is its deadline. One that can gets what is left of it at `now`; with none left, the lease takes the
+ * What a driver offering `context.can` is held for, or fails, on the steps of the workflow step `id` runs, leased whole:
+ * each step as `negotiate` would judge its own lease in the step's copy, the gaps of all of them together.
+ */
+function wholeNegotiation(
+  run: RunState, id: string, { scope, step }: { scope: Scope; step: WorkflowStep }, plan: WorkspacePlan | undefined, context: OfferContext,
+): Exclude<Negotiation, { kind: 'grant' }> | undefined {
+  const state = run.steps.find((item) => item.id === id);
+  const child = state && childScope(run, scope, statesIn(run, scope), state, step);
+  const fit = child && wholeFit(step, workflowRunBy(run, step, scope.prefix), { requires: mergeRequirements(scope.requires, step.requires), around: scope.workflow });
+
+  if (!child || !fit) return { kind: 'fail', failure: { code: 'run_unreadable', message: `Run ${run.id} step "${id}" runs workflow ${JSON.stringify(step.workflow)}, which the run did not keep` } };
+
+  if ('unfit' in fit) return { kind: 'fail', failure: { code: 'runtime_protocol', message: `Run ${run.id} step "${id}" was leased whole, but does not run whole: ${fit.unfit}` } };
+  const missing = new Set<Missing>();
+
+  for (const { step: inner, executor: innerExecutor, requires } of fit.runs) {
+    const judged = negotiate({
+      step: `${child.prefix}${inner.id}`, executor: innerExecutor, requires, interactive: false,
+      hasContract: plan?.contract !== undefined, envKeys: Object.keys(inner.env ?? {}), runEnvKeys: context.runEnvKeys,
+      budgeted: inner.prompt !== undefined && child.budgeted, maxTurns: inner.maxTurns, tool: promptTool(inner, context.toolFor),
+      unattended: inner.permissions === 'unattended', clone: false, prepare: context.prepare, pinned: false, answer: false,
+    }, context.can, context.allow, context.facts);
+
+    if (judged.kind === 'fail') return judged;
+
+    if (judged.kind === 'hold') judged.missing.forEach((key) => missing.add(key));
+  }
+
+  const [first, ...rest] = missing;
+
+  return first === undefined ? undefined : { kind: 'hold', missing: [first, ...rest] };
+}
+
+/**
+ * What a runtime offering `context.can` lacks for step `state`, whose plan for it defers (`defer`). Invariant: these are
+ * exactly `negotiate`'s gaps for the offer, judged as if the runtime had the workspace it lacks, plus that workspace's
+ * own gap. So the member's policy still comes first, and the tool, role, unattended and person gaps hold alike on a
+ * runtime that defers and on one that does not. A plan deferred for a copy another driver owns adds no workspace gap.
+ */
+function deferredGaps(
+  { run, located, state, definition, defer, request }: {
+    run: RunState; located: { scope: Scope; step: WorkflowStep }; state: StepState; definition: WorkflowStep;
+    defer: NonNullable<WorkspacePlan['defer']>; request: Omit<WorkspaceRequest, 'modes'>;
+  },
+  context: OfferContext,
+): Missing[] {
+  const { needs } = defer;
+  const met = needs === undefined ? undefined : planWorkspace(run, located.scope, state, definition, { ...request, modes: [...context.can.workspace ?? [], needs] });
+  const judged = offerTerms(run, state.id, located, met?.defer || met?.fail ? undefined : met, context);
+
+  return [...needs ? [`workspace.${needs}` as const] : [], ...judged.kind === 'hold' ? judged.missing : []];
+}
+
+/**
+ * The turn limits granted in `terms`, and the deadline of a lease issued at `since`, its `leasedAt`. The step's own timeout
+ * counts from `since`, so a hand-back never extends it; only a call that lists the attempt `queued` moves it. A driver
+ * that cannot end the turn gets the `on_limit: fail` lease, whose own timeout is its deadline. One that can gets what is left of it at `now`; with none left, the lease takes the
  * deadline it passed, so `expire` times it out.
  */
 function turnTerms(
@@ -1485,6 +1835,22 @@ function turnTerms(
   return left > 0 ? { limits: { ...limits, timeoutMs: Math.min(limits.timeoutMs ?? left, left) } } : { expiresAt: own, limits };
 }
 
+/** Restarts the own timeout of each open lease of `driver` whose attempt `queued` lists, before anything reconciles the run. */
+export function restartQueued(run: RunState, driver: DriverIdentity, queued: ReadonlySet<string>, now: string): void {
+  for (const step of run.steps) {
+    if (step.status === 'leased' && sameDriver(step.lease.driver, driver) && queued.has(step.lease.attempt)) restartClock(step.lease, now);
+  }
+}
+
+/** Moves the start of `held`'s own timeout to `now`, and its deadline with it. A lease issued before teamai recorded when keeps its deadline. */
+function restartClock(held: StepLease, now: string): void {
+  if (held.leasedAt === undefined) return;
+  const waited = Math.max(0, Date.parse(now) - Date.parse(held.leasedAt));
+
+  if (held.expiresAt !== undefined) held.expiresAt = new Date(Date.parse(held.expiresAt) + waited).toISOString();
+  held.leasedAt = now;
+}
+
 /** A lease's deadline and turn limits, each left out when it has none. */
 function leaseTerms(expiresAt: string | undefined, limits: TurnLimits | undefined): Pick<StepLease, 'expiresAt' | 'limits'> {
   const terms: Pick<StepLease, 'expiresAt' | 'limits'> = {};
@@ -1497,27 +1863,302 @@ function leaseTerms(expiresAt: string | undefined, limits: TurnLimits | undefine
 }
 
 /**
- * Why the local driver, which gives strict requirements `can`, could never take a step of `definition`, as describe
- * holds it: the first step it lacks a strict `isolation` or `network` for.
+ * The run's only driver, the local loop, as `start` and `next` judge what it can never take: the name of its driver
+ * definition (`local` without one), and the complete offer of each of its runtimes, in definition order. Offers are
+ * never merged key by key: a step is beyond the driver only when no single runtime can take it.
  */
-function strictlyUnmet(definition: WorkflowDefinition, workflows: Record<string, WorkflowDefinition>, can: DriverCan): string | undefined {
+export interface SoleDriver {
+  driver: string;
+  offers: [RuntimeOffer, ...RuntimeOffer[]];
+  /** The runtime of `offers` this `next` offers for, which the runtimes before it in the definition came before. */
+  offering?: string;
+}
+
+export interface RuntimeOffer {
+  /** The runtime, as the definition's `use` names it. */
+  runtime: string;
+  /**
+   * It runs in teamai's process, where commands and answers run on the host runtime and prompts launch on `tools`: an
+   * attempt there is recorded by what it runs, `host` or `tools`, whatever the definition calls the slot.
+   */
+  inProcess?: true;
+  can: DriverCan;
+  /** The tools it cannot run now, each with the runtime's reason and next step. */
+  unavailable?: Readonly<Record<string, string>>;
+}
+
+/**
+ * Whether `sole` is the plain local driver, which the messages of a refusal name as it always did: no definition, or
+ * the local driver's own definition with one runtime in teamai's process.
+ */
+function isPlainLocal(sole: SoleDriver): boolean {
+  return (sole.driver === LOCAL_DRIVER || sole.driver === LOCAL_DEFINITION) && sole.offers.length === 1;
+}
+
+/**
+ * What a runtime offering `can` holds back of `definition`, as describe holds it. `strict`: each step it holds for a
+ * strict key, with the first key it lacks, or `never` for a step that runtime never takes: one pinned to this host off
+ * it, or a prompt or answer step on the host slot. `prompts`: each step it holds for want of a prompt, with whether it
+ * is an answer step.
+ */
+function heldOn(definition: WorkflowDefinition, workflows: Record<string, WorkflowDefinition>, can: DriverCan) {
   const none = new Set<string>();
   const { facts } = describeWorkflow({ definition, source: 'team', workflows, ceiling: 1, can, allow: {}, env: { declared: none, secrets: none, present: none } });
+  const strict = new Map<string, 'isolation' | 'network' | 'never'>();
+  const prompts = new Map<string, AiStep>();
 
   for (const { step, missing } of facts.held) {
-    if (missing.includes('isolation')) {
-      return `Step "${step}" requires strict isolation, and the local driver here is not a sandbox. Run it in CI or a container, and declare it with --sandbox or workflows.sandbox: true.`;
+    if (missing.includes('isolation')) strict.set(step, 'isolation');
+    else if (missing.includes('network')) strict.set(step, 'network');
+    else if (missing.includes('host') || missing.includes('prompt')) strict.set(step, 'never');
+
+    if (missing.includes('prompt')) prompts.set(step, facts.runs.some((run) => run.step === step && run.answer === true) ? 'answer' : 'prompt');
+  }
+
+  return { strict, prompts, scored: facts.scored.map(({ step }) => step) };
+}
+
+/** What a step asks of an AI tool: it runs a prompt, it is an answer step, or its passes are judged by a scorer. */
+type AiStep = 'prompt' | 'answer' | 'scored';
+
+/**
+ * Why step `step` runs on no runtime of the run's only driver `driver`, none of which launches an AI tool, as on the
+ * built-in `host`, whose host slot answers no answer step either, since that calls the member's tool.
+ */
+function aiStepRefused(driver: string, step: string, ai: AiStep): WorkflowFailure {
+  switch (ai) {
+    case 'prompt':
+      return { code: 'requirement_unmet', message: `Step "${step}" runs a prompt, and driver "${driver}" launches no AI tool: it runs only commands, gates and workflows whose steps need none. Run the workflow with --driver local.` };
+    case 'answer':
+      return { code: 'requirement_unmet', message: `Step "${step}" is an answer step, which asks your AI tool, and driver "${driver}" launches no AI tool: it runs only commands, gates and workflows whose steps need none. Run the workflow with --driver local.` };
+    case 'scored':
+      return { code: 'requirement_unmet', message: `Step "${step}" is scored, and its judge runs on an AI tool, which driver "${driver}" does not launch: it runs only commands, gates and workflows whose steps need none. Run the workflow with --driver local.` };
+    default: {
+      const unhandled: never = ai;
+
+      return unhandled;
+    }
+  }
+}
+
+/** What `can` gets of step `state` confined to the directory `rendered` names; undefined for a step not confined. */
+async function confinedFor(
+  config: LocalConfig, run: RunState, state: StepState, definition: WorkflowStep, rendered: RenderedLease, can: DriverCan,
+): Promise<ConfinedDecision | undefined> {
+  if (rendered.confined === undefined) return undefined;
+  // An empty model asks for the tool's default, as `leaseData` leaves it out.
+  const model = definition.model instanceof Object ? definition.model : rendered.model || undefined;
+
+  return decideConfined({
+    step: state.id, dir: rendered.confined, runDir: runScratchDir(config, run.id), offers: can.confined ?? [], model, defaultModel: rendered.defaultModel, config,
+  });
+}
+
+/**
+ * Fails each `workflow: { from }` step whose workflow, admitted from its producer's output, the run's only driver `sole`
+ * could never run, as `strictlyUnmet` refuses at `workflow start` a workflow known then, such as a scored step on the
+ * built-in `host`. It runs once the step started its workflow and before any step of it does: those are skipped.
+ * Whether it failed any.
+ */
+function refuseProducedWorkflows(run: RunState, sole: SoleDriver, now: string): boolean {
+  let refused = false;
+
+  for (const state of run.steps) {
+    if (state.status !== 'running') continue;
+    const located = locateStep(run, state.id);
+
+    if (located === undefined || stepWorkflow(located.step)?.kind !== 'from' || (located.step.forEach !== undefined && !isItem(state))) continue;
+    const under = isUnder(state.id);
+
+    // Only a step that runs a workflow, or the items of one, is `running` without having been leased.
+    if (run.steps.some((step) => under(step.id) && step.status !== 'pending' && step.status !== 'running')) continue;
+    const produced = workflowRunBy(run, located.step, located.scope.prefix);
+    const unmet = produced !== undefined && isWorkflowFile(produced) ? strictlyUnmet(produced, run.workflows ?? {}, sole) : undefined;
+
+    if (unmet === undefined) continue;
+    const failure = { code: 'requirement_unmet', message: unmet };
+    stopWhere(run, under, failure, run.revision, now);
+    finishStep(run, state, located.step, { outcome: 'failed', failure, settledAt: run.revision });
+    refused = true;
+  }
+
+  return refused;
+}
+
+/**
+ * Why the run's only driver could never take a step of `definition`: none of its runtimes takes the prompt or answer
+ * it is, or every one lacks a strict `isolation` or `network` for it. A step one runtime can take for them is judged at
+ * `next`.
+ */
+function strictlyUnmet(definition: WorkflowDefinition, workflows: Record<string, WorkflowDefinition>, sole: SoleDriver): string | undefined {
+  const judged = sole.offers.map((offer) => heldOn(definition, workflows, offer.can));
+  const [mineJudged, ...othersJudged] = judged;
+  const promptless = mineJudged && [...mineJudged.prompts].find(([step]) => othersJudged.every((other) => other.prompts.has(step)));
+
+  if (promptless) return aiStepRefused(sole.driver, ...promptless).message;
+  // A scored pass is judged by a teamai-score run on this same driver, whose judge no runtime of it could run.
+  const judgeless = sole.offers.every((offer) => offer.can.prompt === false) ? mineJudged?.scored[0] : undefined;
+
+  if (judgeless !== undefined) return aiStepRefused(sole.driver, judgeless, 'scored').message;
+  const helds = judged.map((held) => held.strict);
+  const [mine = new Map<string, 'isolation' | 'network' | 'never'>(), ...others] = helds;
+  // A step every runtime holds, at least one of them for a strict key: the others may never take it at all.
+  const id = [...mine.keys()].find((step) => others.every((held) => held.has(step)) && helds.some((held) => held.get(step) !== 'never'));
+
+  if (id === undefined) return undefined;
+  const at = sole.offers.findIndex((_, index) => helds[index]?.get(id) !== 'never');
+  const key = helds[at]?.get(id) === 'network' ? 'network' : 'isolation';
+  const first = { step: id, key };
+  const strictOn = sole.offers[at];
+
+  // Pinned to this host, it is judged on this host's slot alone.
+  if (helds.some((held) => held.get(id) === 'never') && strictOn?.inProcess === true && !isPlainLocal(sole)) {
+    const here = `runtime ${strictOn.runtime} of driver "${sole.driver}"`;
+
+    return key === 'isolation'
+      ? `Step "${id}" requires strict isolation, and it runs only on this machine, on ${here}, which is not a sandbox. Run the workflow in CI or a container with --sandbox.`
+      : `Step "${id}" strictly requires no network, and it runs only on this machine, on ${here}, which cannot deny it. Run the workflow where this machine's runtime declares can.network.`;
+  }
+
+  if (isPlainLocal(sole)) {
+    return first.key === 'isolation'
+      ? `Step "${first.step}" requires strict isolation, and the local driver here is not a sandbox. Run it in CI or a container, and declare it with --sandbox or workflows.sandbox: true.`
+      : `Step "${first.step}" strictly requires no network, which the local driver cannot deny. Run it with a driver that declares can.network.`;
+  }
+
+  const runtimes = sole.offers.map((offer) => offer.runtime).join(', ');
+  // A runtime named `sandbox` may still keep less than a sandbox, as bwrap's worktree does: each says what it keeps.
+  const isolations = sole.offers.map((offer) => `${offer.runtime}: isolation ${offer.can.isolation ?? 'none'}`).join(', ');
+
+  if (first.key === 'isolation' && sole.offers.some((offer) => offer.runtime === 'sandbox')) {
+    return `Step "${first.step}" requires strict isolation, and no runtime of driver "${sole.driver}" is a sandbox (${isolations}). Run sandbox on a provider that is a sandbox here, or run the workflow in CI or a container with --sandbox.`;
+  }
+
+  return first.key === 'isolation'
+    ? `Step "${first.step}" requires strict isolation, and no runtime of driver "${sole.driver}" is a sandbox (${isolations}). Add a runtime that is one to the definition, such as sandbox, or run the workflow in CI or a container with --sandbox.`
+    : `Step "${first.step}" strictly requires no network, which no runtime of driver "${sole.driver}" can deny (${runtimes}). Run it with a driver whose runtime declares can.network.`;
+}
+
+/**
+ * Why no runtime of the run's only driver can take step `step`, held on the offer `next` was given: each runtime's
+ * offer holds it too, and either none gives what this offer lacks (`tools`, or `unattended`), or each lacks something
+ * another gives, so the step's requirements are split over runtimes. Undefined while a runtime can take it, or while
+ * it waits for something no runtime gives and that no `alone` judgement covers, such as a strict `network`, the
+ * member's `workflows.allow`, or a place another step still holds.
+ */
+function beyondSoleDriver(
+  sole: SoleDriver,
+  { step, tool, isNamed, isAnswer, labels, missing, missingOn }: {
+    step: string; tool: string | undefined; isNamed: boolean; isAnswer: boolean; labels: readonly string[]; missing: readonly Missing[]; missingOn: (can: DriverCan) => readonly Missing[] | undefined;
+  },
+): WorkflowFailure | undefined {
+  const others = sole.offers.length === 1 ? [missing] : sole.offers.map((offer) => missingOn(offer.can));
+
+  // A runtime that takes it, or one the plan does not decide yet, leaves the step pending for its offer.
+  if (others.some((held) => held === undefined || held.length === 0)) return undefined;
+  const helds = others.filter((held): held is readonly Missing[] => held !== undefined);
+
+  if (helds.some((held) => held.some((key) => key.startsWith('policy.')))) return undefined;
+  const lackedByAll = missing.filter((key) => helds.every((held) => held.includes(key)));
+
+  // No runtime takes a prompt or an answer, as on the built-in `host`: a step of a workflow a step produced meets it here.
+  if (lackedByAll.includes('prompt')) return aiStepRefused(sole.driver, step, isAnswer ? 'answer' : 'prompt');
+
+  // A runtime that cannot run the tool now says why and what to do; every refusal of the step quotes it.
+  const reasons = tool === undefined ? [] : sole.offers.flatMap((offer) => (offer.unavailable?.[tool] === undefined ? [] : [`${offer.runtime}: ${offer.unavailable[tool]}`]));
+
+  if (lackedByAll.includes('tools') && tool !== undefined) {
+    // A runtime off this host serves an instance only when it lists it; the member's own machine may launch it.
+    const extended = toolOf(tool)?.instance?.extends;
+    const prompted = sole.offers.filter((offer) => offer.can.prompt !== false);
+
+    if (extended !== undefined && reasons.length === 0 && prompted.length > 0 && prompted.every((offer) => offer.can.remote === true)) {
+      const runtimes = prompted.map((offer) => offer.runtime);
+
+      return {
+        code: 'tool_unsupported',
+        message: `Step "${step}" runs on ${tool}, an instance of ${extended}, which ${runtimes.length === 1 ? 'runtime' : 'runtimes'} ${runtimes.join(', ')} of driver ${sole.driver} cannot launch. Run it with --driver local.`,
+      };
     }
 
-    if (missing.includes('network')) return `Step "${step}" strictly requires no network, which the local driver cannot deny. Run it with a driver that declares can.network.`;
+    return toolUnavailable(step, tool, isNamed, reasons);
+  }
+
+  if (lackedByAll.includes('unattended')) return unattendedUnavailable(step, tool);
+
+  if (lackedByAll.includes('labels')) {
+    const runtimes = sole.offers.map((offer) => `${offer.runtime} (${offer.can.labels?.join(', ') || 'none'})`).join(', ');
+
+    return {
+      code: 'requirement_unmet',
+      message: `Step "${step}" requires labels ${labels.join(', ')}, and no runtime of driver "${sole.driver}" declares each: ${runtimes}. Add them to workflows.labels on a machine that has them, or run the step with a driver whose fleet entry lists them under labels.`,
+    };
+  }
+
+  if (sole.offers.length === 1 || lackedByAll.length > 0) return undefined;
+
+  const lackedOn = (offer: RuntimeOffer, key: Missing): string => {
+    const reason = key === 'tools' && tool !== undefined ? offer.unavailable?.[tool] : undefined;
+
+    return reason === undefined ? lackedKey(key) : `${lackedKey(key)} (${offer.runtime}: ${reason})`;
+  };
+
+  const lacks = sole.offers.map((offer, index) => `runtime ${offer.runtime} lacks ${helds[index]?.map((key) => lackedOn(offer, key)).join(', ') ?? 'nothing'}`).join('; ');
+
+  return {
+    code: 'requirement_unmet',
+    message: `Step "${step}" needs what no single runtime of driver "${sole.driver}" offers: ${lacks}. Give one runtime of the definition all of it, or change what the step requires.`,
+  };
+}
+
+/**
+ * The sandbox runtime before the one `sole` offers for, outside a sandbox, that lacks nothing for the step but `tool`,
+ * which it lists as unavailable: its reason, `<runtime>: <reason>`.
+ */
+function unsignedInSandbox(
+  sole: SoleDriver,
+  { tool, can, missingOn }: { tool: string | undefined; can: DriverCan; missingOn: (can: DriverCan) => readonly Missing[] | undefined },
+): { tool: string; reason: string } | undefined {
+  if (tool === undefined || can.isolation === 'sandbox') return undefined;
+  const at = sole.offers.findIndex((offer) => offer.runtime === sole.offering);
+
+  for (const offer of sole.offers.slice(0, Math.max(at, 0))) {
+    const reason = offer.unavailable?.[tool];
+
+    if (offer.can.isolation !== 'sandbox' || reason === undefined) continue;
+    const missing = missingOn(offer.can);
+
+    if (missing?.length === 1 && missing[0] === 'tools') return { tool, reason: `${offer.runtime}: ${reason}` };
   }
 
   return undefined;
 }
 
-/** Why a step that names `tool` fails in a run whose only driver cannot launch it. */
-function toolUnavailable(step: string, tool: string): WorkflowFailure {
-  return { code: 'tool_unavailable', message: `Step "${step}" runs on ${tool}, which the driver of this run cannot launch here. Install ${tool} where the run is driven, or remove tool from the step.` };
+/** A key a runtime lacks, said so that a member can act on it: the keys the local loop sets say why it set them. */
+function lackedKey(key: Missing): string {
+  if (key === 'host') return 'host (the step stays on this machine)';
+
+  if (key === 'prompt') return 'prompt (this entry runs only commands)';
+
+  return key === 'commands' ? 'commands (another runtime of the definition runs them)' : key;
+}
+
+/**
+ * Why a step that runs on `tool`, which it names (`isNamed`) or was picked for it, fails in a run whose only driver cannot
+ * launch it. `reasons` are the runtimes' own, `<runtime>: <reason>`, which replace the install advice.
+ */
+function toolUnavailable(step: string, tool: string, isNamed: boolean, reasons: string[]): WorkflowFailure {
+  if (reasons.length > 0) {
+    const why = reasons.join(' ');
+
+    return isNamed
+      ? { code: 'tool_unavailable', message: `Step "${step}" runs on ${tool}, which the driver of this run cannot launch here: ${why} Or remove tool from the step.` }
+      : { code: 'tool_unavailable', message: `Step "${step}" names no tool and runs on ${tool}, which the driver of this run cannot launch here: ${why} Or pick a tool it launches with --tools default=<tool>.` };
+  }
+
+  return isNamed
+    ? { code: 'tool_unavailable', message: `Step "${step}" runs on ${tool}, which the driver of this run cannot launch here. Install ${tool} where the run is driven, or remove tool from the step.` }
+    : { code: 'tool_unavailable', message: `Step "${step}" names no tool and runs on ${tool}, which the driver of this run cannot launch here. Install ${tool} where the run is driven, or pick a tool it launches with --tools default=<tool>.` };
 }
 
 /** Why a step with `permissions: unattended` fails in a run whose only driver cannot run it unattended. */
@@ -1528,15 +2169,21 @@ function unattendedUnavailable(step: string, tool: string | undefined): Workflow
 }
 
 /** Why `next` has no lease to hand out yet, and the steps still delivering. */
-type WaitData = { reason: string; delivering?: string[] };
+type WaitData = { reason: string; delivering?: string[]; held?: Held[] };
 
 /** What a driver tells `next` besides who it is. */
 export interface NextOptions {
+  /** The driver lock of the run its caller holds for its whole drive, as teamai's local driver does (`isLeasedUnderLock`). */
+  drivesUnder?: RunLock;
   /**
    * The attempts of its open leases the driver is still running. An open lease it does not list is handed back to it.
-   * A judge lease ref answers `judge_lease`: those renew through `teamai score --next`.
    */
   running?: string[];
+  /**
+   * The attempts in `running` the driver holds but has not started, such as one waiting for its checkout. The step's own
+   * timeout of each counts from this call, so waiting does not use it up.
+   */
+  queued?: string[];
   /** False to reconcile without issuing a new lease: `next` answers `done`, an unlisted lease, `hitl`, or `wait`. */
   canTakeLease?: boolean;
   /** The checkout the run's workspaces start from. It fixes the run's base only when `workflow start` recorded none. */
@@ -1553,6 +2200,18 @@ export interface NextOptions {
   claim?: boolean;
   /** The run mode the driver runs its leases in, the one it exports to their processes. A lease issued or handed back keeps it. */
   runMode?: RunMode;
+  /**
+   * Process-only: how a driver without HITL hands a run that reaches a step only a person can take to one, as the local
+   * driver does when nobody answers at its terminal. Absent, such a step fails `hitl_required`.
+   */
+  handoff?: PersonHandoff;
+  /**
+   * Process-only: the driver relays gates to the agent session that started or resumed the run, which asks the person in
+   * the app, as the local driver does with no terminal on a runtime a person reaches through the app. A gate is then
+   * never decided for want of HITL: `autoApprove`, else `workflows.auto_approve`, answers the optional ones it would,
+   * and `next` answers the first that waits as `hitl`, whatever the `can` of the call.
+   */
+  relay?: boolean;
   /** Process-only: the team env the caller resolved for this operation, so `next` does not resolve it again. */
   env?: WorkflowEnv;
   /**
@@ -1561,10 +2220,29 @@ export interface NextOptions {
    */
   prepare?: boolean;
   /**
-   * Process-only: the caller is the run's only driver, as the local driver is. A step that names a tool it cannot launch
-   * fails `tool_unavailable` at once. For any other driver it stays pending.
+   * Process-only: the caller is the run's only driver, as the local loop is, with each of its runtimes' offers. A step
+   * that no runtime can take fails at once (`tool_unavailable`, or `requirement_unmet` when its requirements are split
+   * over runtimes). For any other driver it stays pending.
    */
-  alone?: boolean;
+  alone?: SoleDriver;
+  /**
+   * Process-only: the driver runs one lease at a time, except the items of a `for_each` that declares `max_parallel`,
+   * which it runs beside each other up to that limit, as the local driver does when `workflows.max_parallel` is unset.
+   * `next` then leases a step beside the open leases only where `runsBeside` allows.
+   */
+  isOneAtATime?: boolean;
+  /**
+   * Process-only: the tool the driver launches a prompt step on that names none, so a runtime whose `can.tools` leaves it
+   * out is held from the step, as for a step that names its tool. Without it, only a named tool is checked.
+   */
+  toolFor?: ToolFor;
+  /**
+   * Process-only: the tools, by the name a prompt step launches, whose usage limit holds now, each with why. A prompt
+   * step on one is held, never failed, and its hold names the tool (`limitedTool`), so the driver waits for the reset.
+   */
+  limitedTools?: Readonly<Record<string, string>>;
+  /** Process-only: the tool an answer step's call runs on, so a usage limit on it (`limitedTools`) holds the step too. */
+  answerTool?: string;
 }
 
 /**
@@ -1573,11 +2251,11 @@ export interface NextOptions {
  * leased. If so, the run lists its request in the same write, so one opened by a process that then stops is looked up,
  * whatever becomes of the step, rather than lost.
  */
-async function markCreating(config: LocalConfig, runId: string, secrets: Record<string, string>, job: DeliveryJob): Promise<'open' | 'refused' | 'busy'> {
+async function markCreating(config: LocalConfig, runId: string, secrets: Record<string, string>, job: DeliveryJob, settle: Settle): Promise<'open' | 'refused' | 'busy'> {
   const marked = await updateRun(config, runId, secrets, async (run): Promise<{ value: 'open' | 'refused' | 'busy'; write?: RunState }> => {
     if (run === 'missing' || run.status !== 'running') return { value: 'refused' };
     const now = new Date().toISOString();
-    const settledRun = reconcileRun(run, now);
+    const settledRun = settle(run, now);
     const step = 'unreadable' in settledRun || 'outcome' in settledRun ? undefined : deliveringStep(run, job.key);
 
     if (!step) return { value: 'refused' };
@@ -1597,13 +2275,16 @@ async function markCreating(config: LocalConfig, runId: string, secrets: Record<
   return marked.status === 'done' ? marked.value : 'busy';
 }
 
+/** How a call reconciles the run at `now`: `reconcileRun`, after what the call itself applies first. */
+type Settle = (run: RunState, now: string) => Settled;
+
 /**
  * Delivers the run's delivering steps one at a time, before `next` answers, whichever driver called it, then looks up
  * each request in `run.creating` once, on an ended run too. The run lock is held to pick a delivery and to apply its
  * outcome, never across git or a provider. While another process of this machine delivers, it holds the delivery lock,
- * and this call leaves the work to it.
+ * and this call leaves the work to it. Each pick and outcome reconciles the run through `settle`.
  */
-async function drainDeliveries(config: LocalConfig, runId: string, secrets: Record<string, string>): Promise<void> {
+async function drainDeliveries(config: LocalConfig, runId: string, secrets: Record<string, string>, settle: Settle): Promise<void> {
   if (!isRunId(runId)) return;
   const loaded = await readRun(config, runId);
 
@@ -1627,7 +2308,7 @@ async function drainDeliveries(config: LocalConfig, runId: string, secrets: Reco
         if (run === 'missing') return { value: undefined };
         const before = JSON.stringify(run);
         const now = new Date().toISOString();
-        const job = nextDelivery(run, (item) => reconcileRun(item, now), branchWriterLeased, waiting, team);
+        const job = nextDelivery(run, (item) => settle(item, now), branchWriterLeased, waiting, team);
         const value = job ? { job } : unresolvedCreate(run, tried, team);
 
         return { value, write: JSON.stringify(run) !== before ? { ...run, updatedAt: now } : undefined };
@@ -1646,7 +2327,7 @@ async function drainDeliveries(config: LocalConfig, runId: string, secrets: Reco
         let outcome: Awaited<ReturnType<typeof deliverPr>>;
 
         try {
-          outcome = await deliverPr(job, () => markCreating(config, runId, secrets, job));
+          outcome = await deliverPr(job, () => markCreating(config, runId, secrets, job, settle));
         } finally {
           if (syncLock !== undefined) await releaseLock(syncLock);
         }
@@ -1655,7 +2336,7 @@ async function drainDeliveries(config: LocalConfig, runId: string, secrets: Reco
         if (outcome === 'busy') return requeued;
 
         if (!outcome.ok && outcome.fault.kind === 'branch_ahead') waiting.push(job.key);
-        apply = (run, now) => completeDelivery(run, job, outcome, (item) => reconcileRun(item, now), branchWriterLeased);
+        apply = (run, now) => completeDelivery(run, job, outcome, (item) => settle(item, now), branchWriterLeased);
       } else {
         const { create, checkout } = picked.value;
         tried.push(create);
@@ -1684,16 +2365,14 @@ async function drainDeliveries(config: LocalConfig, runId: string, secrets: Reco
 }
 
 export async function leaseNext(config: LocalConfig, runId: string, driver: DriverIdentity, options: NextOptions = {}): Promise<WorkflowEnvelope> {
-  const judgeRef = options.running?.find(isLeaseRef);
-
-  if (judgeRef !== undefined) {
-    return error('judge_lease', `running lists judge lease ${judgeRef}. Renew judge leases with teamai score --next and its running list, never with teamai workflow next.`);
-  }
-
   driver = { kind: driver.kind, machine: driver.machine, workspace: driver.workspace };
+  // Set while this install offers the run: it is a person's or a runner's to take, so this call hands out no lease, and
+  // still answers a wait or the run's end.
+  let offeredHere: HandoffError | undefined;
 
   if (options.claim) {
-    const claimed = await claimRun(config, runId, { checkout: driver.workspace });
+    // A next payload cannot carry the person's yes, so a takeover of a run its owner may still drive is never confirmed here.
+    const claimed = await claimRun(config, runId, { checkout: driver.workspace, takeover: takeoverFor({ mode: options.runMode ?? resolveRunMode(process.env), confirmed: false }) });
 
     if (!claimed.ok) return { error: claimed.error };
     // As a resume does, before anything is leased: the branches of a run taken back go to the commits it recorded.
@@ -1702,15 +2381,33 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
     if (unreconciled) return { error: unreconciled };
   } else {
     // A run another install claimed moved on there, so this machine's copy of it leases nothing.
-    const elsewhere = await claimedAway(config, runId);
+    const elsewhere = await leaseRefusal(config, runId, { throttled: true });
 
-    if (elsewhere) return { error: elsewhere };
+    if (elsewhere && elsewhere.code !== 'run_offered') return { error: elsewhere };
+    offeredHere = elsewhere;
   }
 
   // Resolved once, so the env this `next` offers against and the secrets its writes, deliveries' included, mask agree.
   const env = options.env ?? await resolveWorkflowEnv(config);
-  await drainDeliveries(config, runId, env.secrets);
   const running = new Set(options.running);
+  const unstarted = new Set((options.queued ?? []).filter((attempt) => running.has(attempt)));
+
+  // Every reconcile of this call, a delivery's too, first restarts the clocks of the leases the driver lists queued.
+  const settle: Settle = (run, now) => {
+    restartQueued(run, driver, unstarted, now);
+    run.takesWhole = options.can?.workflow === true || options.alone?.offers.some((offer) => offer.can.workflow === true) === true;
+
+    let reconciled = reconcileRun(run, now);
+
+    // A workflow a step produced is known only now: refused as a start refuses one it knows, the run settles again, and a
+    // step that settling started, such as the next item of a for_each, is judged before any step of it is offered. Each
+    // pass fails a running step, so it ends.
+    while (options.alone !== undefined && refuseProducedWorkflows(run, options.alone, now)) reconciled = reconcileRun(run, now);
+
+    return reconciled;
+  };
+
+  await drainDeliveries(config, runId, env.secrets, settle);
   const can = options.can ?? {};
   const maxParallel = config.workflows?.max_parallel;
   // The end record is queued under the run lock, so the run stores whether it
@@ -1724,31 +2421,32 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
     const before = JSON.stringify(run);
 
     const context: OfferContext = {
-      can, allow: config.workflows?.allow ?? {}, facts: env.facts, prepare: options.prepare === true,
+      // The HITL of a driver nobody attends is its agent's, which works in no interactive step: only a person does.
+      can: can.hitl === true && options.handoff !== undefined ? { ...can, hitl: false } : can, allow: config.workflows?.allow ?? {}, facts: env.facts, prepare: options.prepare === true, toolFor: options.toolFor,
       // Admitted workflows too: their own steps' keys are withheld from the steps that do not require them.
       runEnvKeys: requiredEnvKeys([run.definition, ...Object.values(run.workflows ?? {}), ...Object.values(run.admitted ?? {}).map(({ definition }) => definition)]),
     };
 
     // Whatever settling changed is saved. `cancelled` is derived after settling: the attempts the driver runs that
-    // are no longer its open leases.
-    const answer = (data: EnvelopeData): RunOperation => ({
-      save: JSON.stringify(run) !== before,
-      envelope: ok({
-        ...data,
-        cancelled: [...running].filter((attempt) => !run.steps.some((step) => step.status === 'leased'
-          && step.lease.attempt === attempt && sameDriver(step.lease.driver, driver))),
-      }),
-    });
+    // are no longer its open leases. `deadlines` gives each queued attempt still open the deadline its restarted clock gives it.
+    const answer = (data: EnvelopeData): RunOperation => {
+      const open = run.steps.filter((step): step is LeasedStep => step.status === 'leased' && sameDriver(step.lease.driver, driver));
+
+      const deadlines = Object.fromEntries(open.flatMap((step) => {
+        const deadline = unstarted.has(step.lease.attempt) ? leaseDeadline(run, step) : undefined;
+
+        return deadline === undefined ? [] : [[step.lease.attempt, deadline]];
+      }));
+
+      const replied: EnvelopeData = { ...data, cancelled: [...running].filter((attempt) => !open.some((step) => step.lease.attempt === attempt)) };
+
+      if (Object.keys(deadlines).length > 0) replied.deadlines = deadlines;
+
+      return { save: JSON.stringify(run) !== before, envelope: ok(replied) };
+    };
 
     // Undefined once the run's `finally` steps start, so the loop hands them out.
     const done = async (result: WorkflowResult): Promise<{ save: boolean; envelope: WorkflowEnvelope } | undefined> => {
-      // A run that reached its end waits for the judges its steps require; a timeout, a limit or a cancel does not.
-      const judging = result.outcome === 'succeeded' && !run.finalizing ? (await verdictEntries(config, run, now)).filter(isUnsettled).length : 0;
-
-      if (judging > 0) {
-        return answer({ wait: { reason: `${judging} judge entries of run ${run.id} are not settled: judge them with teamai score --next`, judging } });
-      }
-
       const finished = await finishRun(config, run, now, result, env.secrets, driver);
 
       if (finished.kind === 'finalizing') return undefined;
@@ -1757,16 +2455,20 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
       return answer(doneData(run));
     };
 
-    const wait = (open = run.steps.find((step) => step.status === 'leased')): { save: boolean; envelope: WorkflowEnvelope } => {
+    const wait = (open = run.steps.find((step) => step.status === 'leased'), people: Held[] = []): { save: boolean; envelope: WorkflowEnvelope } => {
       // Steps still delivering here are being delivered by another process of this machine, waited for a busy run
       // lock, or wait for a report: of the commit their branch is ahead at on origin, or of a leased step that writes
       // their branch. A driver polls until they settle.
       const delivering = run.steps.filter((step) => step.status === 'delivering').map((step) => step.id);
-      const reason = open ? `${open.id} is leased` : delivering.length > 0 ? `${delivering[0]} is delivering` : 'canTakeLease is false';
+
+      const reason = open ? `${open.id} is leased` : delivering.length > 0 ? `${delivering[0]} is delivering`
+        : people.length > 0 ? people.map((item) => item.reason).join('; ') : 'canTakeLease is false';
 
       const waiting: WaitData = { reason };
 
       if (delivering.length > 0) waiting.delivering = delivering;
+
+      if (people.length > 0) waiting.held = people;
 
       return answer({ wait: waiting });
     };
@@ -1782,11 +2484,32 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
     const older = missingNeeds(run);
 
     if (older) return { save: false, envelope: error('run_unreadable', older) };
+    // Every driver leases here, so a benchmark run frozen by a teamai before an upgrade runs no step on any of them.
+    const outdated = await outdatedBenchmarkPlan(run);
+    // Made before any step it leases runs; a run a retry reopened gets it again.
+    await fs.mkdir(runScratchDir(config, run.id), { recursive: true });
+    const { handoff } = options;
+    const isAutoApproved = options.autoApprove ?? config.workflows?.auto_approve === true;
+    // What a driver nobody attends that offers the run to a person is told it waits for: the answers only a person gives.
+    // An agent's HITL answers every other gate, as auto-approve would.
+    const personHolds = (): Held[] => (handoff?.kind === 'offers' ? waitingForPerson(run, { autoApprove: can.hitl === true || isAutoApproved }) : []);
+    const byAgent = can.hitl === true && handoff !== undefined;
+    // A run part of a step ends with that step's attempt (`partOf`): a driver that stops the attempt ends it, and this
+    // ends one no driver could, as when the step's driver was killed, at the first next after. Its `finally` steps run.
+    const ofStep = run.partOf !== undefined && run.finalizing === undefined ? await judgeStepAttempt(config, run.partOf, now) : undefined;
+
+    if (ofStep?.kind === 'ended') {
+      stopWhere(run, () => true, ofStep.failure, run.revision, now);
+      // As a cancel ends it: its steps say why.
+      const ended = await done({ outcome: 'cancelled', settledAt: run.revision });
+
+      if (ended) return ended;
+    }
 
     for (;;) {
       // Ends reached through reports, and deadlines passed, apply before an open lease is handed back, so a restarted
       // driver does not run again what they already stopped, and a lease past its timeout no longer holds the run.
-      const result = reconcileRun(run, now);
+      const result = settle(run, now);
 
       if ('unreadable' in result) return { save: false, envelope: error('run_unreadable', result.unreadable) };
 
@@ -1797,24 +2520,36 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
         continue;
       }
 
+      // After settling, so the run still ends at its deadlines.
+      if (outdated) return { save: JSON.stringify(run) !== before, envelope: { error: outdated } };
+
       const other = run.steps.find((step): step is LeasedStep => step.status === 'leased' && !sameDriver(step.lease.driver, driver));
 
       if (other) return wait(other);
+      // Set with the driver it describes, so a driver told to wait never speaks for the one that holds the lease.
       run.driver = driver;
 
-      // A driver with HITL answers optional gates itself unless the person chose auto-approve for this run; it never
-      // follows workflows.auto_approve.
-      if (can.hitl && options.autoApprove === true && answerOptionalGates(run, now)) continue;
+      if (options.drivesUnder?.run === run.id) run.isLeasedUnderLock = true;
+      else delete run.isLeasedUnderLock;
 
-      if (options.canTakeLease !== false && !can.hitl && answerWithoutHitl(config, run, now, options.autoApprove)) continue;
+      // A driver with HITL answers optional gates itself unless the person chose auto-approve for this run; it never
+      // follows workflows.auto_approve. One that relays them follows it, as a driver without HITL would.
+      if ((options.relay === true ? isAutoApproved : can.hitl && options.autoApprove === true) && answerOptionalGates(run, now)) continue;
+
+      // A gate waits for another runtime of the run's only driver that can ask, as the local driver offers each in turn.
+      const asksElsewhere = options.alone?.offers.some((offer) => offer.can.hitl === true) === true;
+
+      if (options.canTakeLease !== false && !can.hitl && !asksElsewhere && options.relay !== true && answerWithoutHitl(run, now, { autoApprove: isAutoApproved, handoff })) continue;
+
+      if (options.canTakeLease !== false && byAgent && handoff?.kind === 'unoffered' && failForPerson(run, handoff.reason)) continue;
       // An open lease the driver does not list is handed back before another lease is issued, as a restarted driver expects.
       const leased = run.steps.find((step): step is LeasedStep => step.status === 'leased' && !running.has(step.lease.attempt));
 
       if (!leased) {
         if (options.canTakeLease === false || 'inProgress' in result) {
-          const hitl = can.hitl ? waitingHitl(run) : undefined;
+          const hitl = can.hitl || options.relay === true ? waitingHitl(run, { byAgent }) : undefined;
 
-          return hitl ? answer({ hitl }) : wait();
+          return hitl ? answer({ hitl }) : wait(undefined, personHolds());
         }
 
         const open = run.steps.filter((step) => step.status === 'leased').length;
@@ -1827,15 +2562,47 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
         // change what is ready, so the run settles again.
         const held: Held[] = [];
         let settledOne = false;
+        const leasedSteps = run.steps.filter((step): step is LeasedStep => step.status === 'leased');
+        let besideOpen: LeasedStep | undefined;
 
         for (const { lease: state, definition, rendered } of result.ready) {
+          const blocking = options.isOneAtATime ? leasedSteps.find((leasedStep) => !runsBeside(run, state.id, leasedStep.id)) : undefined;
+
+          // A step that may not run beside an open lease waits for it, as it would for a driver with no room.
+          if (blocking) {
+            besideOpen ??= blocking;
+            continue;
+          }
+
           const located = locateStep(run, state.id);
 
           if (!located) return { save: false, envelope: error('run_unreadable', `Run ${run.id} has no definition for step "${state.id}"`) };
+
+          // A workflow this asker cannot run whole starts now, and its first step is offered on the next pass.
+          if (definition.workflow !== undefined && can.workflow !== true) {
+            const states = statesIn(run, located.scope);
+            const child = childOrUnreadable(run, located.scope, states, state, definition);
+
+            if ('unreadable' in child) return { save: false, envelope: error('run_unreadable', child.unreadable) };
+            const failure = startWorkflowStep(run, located.scope, states, state, definition, child, now);
+
+            if (failure) failStep(state, failure, run.revision);
+            settledOne = true;
+            break;
+          }
+
           const spending = definition.prompt === undefined ? undefined : allowanceInUse(run, located.scope);
 
           if (spending !== undefined) {
             held.push({ step: state.id, reason: `step "${state.id}" waits for the prompt turn spending the allowance of step "${spending}"`, missing: [] });
+            continue;
+          }
+
+          const limitedTool = definition.answer !== undefined ? options.answerTool : definition.prompt === undefined ? undefined : promptTool(definition, context.toolFor);
+          const limit = limitedTool === undefined ? undefined : options.limitedTools?.[limitedTool];
+
+          if (limitedTool !== undefined && limit !== undefined) {
+            held.push({ step: state.id, reason: `step "${state.id}" waits: ${limit}`, missing: [], limitedTool });
             continue;
           }
 
@@ -1852,9 +2619,10 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
               break;
             }
 
-            // A driver that cannot give the step its role is told so too, as it would be held for it once it had the place.
-            const roleGap = stepRole.kind === 'role' && !can.role ? ['role' as const] : [];
-            held.push({ step: state.id, reason: plan.defer.reason, missing: [...plan.defer.needs ? [`workspace.${plan.defer.needs}` as const] : [], ...roleGap] });
+            held.push({
+              step: state.id, reason: plan.defer.reason,
+              missing: deferredGaps({ run, located, state, definition, defer: plan.defer, request: { driver, base: run.base ?? options.base } }, context),
+            });
             continue;
           }
 
@@ -1864,18 +2632,69 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
             break;
           }
 
-          const terms = offerTerms(run, state.id, located, plan, context);
+          const confined = await confinedFor(config, run, state, definition, rendered, can);
 
-          if (terms.kind === 'hold' && options.alone && definition.tool !== undefined && terms.missing.includes('tools')) {
-            failStep(state, toolUnavailable(state.id, definition.tool), run.revision);
+          if (confined?.kind === 'fail') {
+            failStep(state, confined.failure, run.revision);
             settledOne = true;
             break;
           }
 
-          if (terms.kind === 'hold' && options.alone && terms.missing.includes('unattended')) {
-            failStep(state, unattendedUnavailable(state.id, definition.tool), run.revision);
+          if (confined?.kind === 'hold') {
+            held.push(confined.held);
+            continue;
+          }
+
+          const terms = offerTerms(run, state.id, located, plan, context);
+
+          // A step whose tool the run's only driver cannot launch fails as that, before a person is asked for it.
+          const lacksTool = options.alone !== undefined && definition.tool !== undefined && terms.kind === 'hold' && terms.missing.includes('tools');
+
+          if (terms.kind === 'hold' && !lacksTool && handoff?.kind === 'unoffered' && terms.missing.includes('hitl')) {
+            failStep(state, personRequired(run.id, state.id, handoff.reason), run.revision);
             settledOne = true;
             break;
+          }
+
+          // What another runtime of the driver lacks for the step, judged as this offer is: its plan, then its terms.
+          const missingOn = (offered: DriverCan): readonly Missing[] | undefined => {
+            const planned = planWorkspace(run, located.scope, state, definition, { driver, modes: offered.workspace, base: run.base ?? options.base });
+
+            if (planned.fail) return undefined;
+
+            // A runtime that lacks the step's place lacks what it would be held for once it had it, too.
+            if (planned.defer) {
+              return planned.defer.needs
+                ? deferredGaps({ run, located, state, definition, defer: planned.defer, request: { driver, base: run.base ?? options.base } }, { ...context, can: offered })
+                : undefined;
+            }
+
+            const judged = offerTerms(run, state.id, located, planned, { ...context, can: offered });
+
+            return judged.kind === 'hold' ? judged.missing : judged.kind === 'grant' ? [] : undefined;
+          };
+
+          // A step a sandbox before this runtime would take, but for a tool it cannot sign in now, is not run with less
+          // isolation: it fails with the sandbox's reason.
+          const unsigned = terms.kind === 'grant' && options.alone ? unsignedInSandbox(options.alone, { tool: promptTool(definition, context.toolFor), can: context.can, missingOn }) : undefined;
+
+          if (unsigned) {
+            failStep(state, toolUnavailable(state.id, unsigned.tool, definition.tool !== undefined, [unsigned.reason]), run.revision);
+            settledOne = true;
+            break;
+          }
+
+          // A whole workflow another runtime of the driver cannot run whole starts on that one's ask instead.
+          if (terms.kind === 'hold' && options.alone && definition.workflow === undefined) {
+            const tool = promptTool(definition, context.toolFor);
+
+            const beyond = beyondSoleDriver(options.alone, { step: state.id, tool, isNamed: definition.tool !== undefined, isAnswer: definition.answer !== undefined, labels: mergeRequirements(located.scope.requires, definition.requires).labels ?? [], missing: terms.missing, missingOn });
+
+            if (beyond) {
+              failStep(state, beyond, run.revision);
+              settledOne = true;
+              break;
+            }
           }
 
           if (terms.kind === 'hold') {
@@ -1889,6 +2708,8 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
             break;
           }
 
+          if (offeredHere) return { save: JSON.stringify(run) !== before, envelope: { error: offeredHere } };
+
           if (plan.contract && options.base && !run.base) run.base = options.base;
           const { unenforced } = terms.terms;
 
@@ -1896,18 +2717,34 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
 
           if (options.runMode) granted.runMode = options.runMode;
 
+          // The runtime of a driver definition the step goes to, the host command slot included, is kept with its pass;
+          // in teamai's process, the runtime that runs it: `host` for a command or an answer, `tools` for a prompt.
+          if (options.alone?.offering !== undefined) {
+            const inProcess = options.alone.offers.some((offer) => offer.runtime === options.alone?.offering && offer.inProcess === true);
+            granted.runtime = !inProcess ? options.alone.offering : inProcessRuntimeOf({ isPrompt: definition.prompt !== undefined, isAnswer: definition.answer !== undefined });
+          }
+
           if (unenforced.length > 0) granted.unenforced = unenforced;
+
+          if (confined?.kind === 'grant') granted.confined = { level: confined.lease.level, tools: confined.lease.tools };
           const step = lease(state, offering({ ...granted, ...turnTerms(run, state, definition, terms.terms, now, now) }, plan.session));
+          // A driver that takes a lease drives the run, whichever driver workflows.driver started it for.
+          delete run.awaits;
           rememberCopy(run, plan, driver);
 
-          return answer(leaseData(run, step, definition, rendered, terms.terms, plan));
+          return answer(leaseData(config, run, step, definition, rendered, terms.terms, plan, confined?.lease));
         }
 
         if (settledOne) continue;
 
-        return answer({ wait: { reason: held.map((item) => item.reason).join('; '), held } });
+        if (besideOpen && held.length === 0) return wait(besideOpen);
+        const holds = [...held, ...personHolds()];
+
+        return answer({ wait: { reason: holds.map((item) => item.reason).join('; '), held: holds } });
       }
 
+      // An open lease of this machine is not handed back while the run is offered: the install that takes it releases it.
+      if (offeredHere) return { save: JSON.stringify(run) !== before, envelope: { error: offeredHere } };
       const located = locateStep(run, leased.id);
 
       if (!located) return { save: false, envelope: error('run_unreadable', `Run ${run.id} has no definition for step "${leased.id}"`) };
@@ -1919,12 +2756,20 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
         }, true);
 
         const offered = plan.fail ? undefined : plan;
+        const confined = await confinedFor(config, run, leased, located.step, rendered, can);
+
+        if (confined?.kind === 'fail') {
+          stopAttempt(run, leased, now);
+          failStep(leased, confined.failure, leased.lease.revision);
+          continue;
+        }
+
         const terms = offerTerms(run, leased.id, located, offered, context);
 
         // A driver that can no longer run its lease gives it up, so the step waits for one that can instead of looping.
         // No step has run in an unused copy, so the driver gives up the copy too, and another driver may take the step,
         // unless the driver still holds another lease in it.
-        if (terms.kind === 'hold') {
+        if (terms.kind === 'hold' || confined?.kind === 'hold') {
           stopAttempt(run, leased, now);
           release(leased);
           const branch = offered?.contract?.branch;
@@ -1943,7 +2788,7 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
         const unenforced = unionUnenforced(leased.lease.unenforced ?? [], terms.terms.unenforced);
         // The driver's `can` may have changed since, so the turn's terms are decided again, as of the first lease. A lease
         // issued before teamai recorded when keeps its deadline.
-        const { limits: _held, expiresAt: heldUntil, ...held } = leased.lease;
+        const { limits: _held, expiresAt: heldUntil, confined: _terms, ...held } = leased.lease;
         const since = held.leasedAt;
         const turn = since ? turnTerms(run, leased, located.step, terms.terms, since, now) : leaseTerms(heldUntil, terms.terms.limits);
         const renewed: StepLease = { ...held };
@@ -1951,6 +2796,9 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
         if (unenforced.length > 0) renewed.unenforced = unenforced;
 
         if (options.runMode) renewed.runMode = options.runMode;
+
+        // The report is checked against the terms decided now, as the lease answers with them.
+        if (confined?.kind === 'grant') renewed.confined = { level: confined.lease.level, tools: confined.lease.tools };
         leased.lease = offering({ ...renewed, ...turn }, offered?.session);
 
         // A turn with none of its timeout left times out as any lease past its deadline does.
@@ -1958,7 +2806,7 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
 
         if (offered) rememberCopy(run, offered, driver);
 
-        return answer(leaseData(run, leased, located.step, rendered, terms.terms, offered));
+        return answer(leaseData(config, run, leased, located.step, rendered, terms.terms, offered, confined?.lease));
       }
 
       failStep(leased, rendered, leased.lease.revision);
@@ -1973,14 +2821,31 @@ export async function leaseNext(config: LocalConfig, runId: string, driver: Driv
 
   const record = queued
     ? await publishRunRecords(config)
-    : alreadySettled && await runRecordState(config, alreadySettled);
+    : alreadySettled && await settledRecordState(config, alreadySettled);
 
   // A run another install owns had its record dropped, not published.
   if (done && record && notPublished?.code !== 'not_owner') done.record = record;
 
   if (done && notPublished) done.notPublished = notPublished;
 
+  if (done) await cleanUpSucceededRun(config, { runId, checkout: driver.workspace, secrets: env.secrets, notPublished });
+
   return envelope;
+}
+
+/**
+ * The record state of `run`, which settled before this `next`. A record still queued is published first: the run
+ * control that ended the run, such as a cancel, may be publishing it at this moment, and the queue says so once it did.
+ */
+async function settledRecordState(config: LocalConfig, run: RunState): Promise<RecordState | undefined> {
+  const state = await runRecordState(config, run);
+
+  if (state !== 'pending') return state;
+  await publishPendingRecords(config, { run: run.id }).catch((cause: unknown) => {
+    log.warn(`The run record of ${run.id} was not published (${cause instanceof Error ? cause.message : String(cause)}). Publish it again: teamai workflow publish ${run.id}`);
+  });
+
+  return runRecordState(config, run);
 }
 
 /** A payload's `driver`: a kind, machine, and workspace, none of them empty. */
@@ -2006,7 +2871,7 @@ const NextBaseSchema = z.object({ ref: NonEmptyStringSchema.optional(), commit: 
 const DRIVER_FIELDS = new Set(['kind', 'machine', 'workspace', 'can']);
 
 /** The top-level payload fields `parseNextPayload` reads. */
-const NEXT_PAYLOAD_FIELDS = new Set(['driver', 'running', 'canTakeLease', 'base', 'claim', 'autoApprove', 'runMode']);
+const NEXT_PAYLOAD_FIELDS = new Set(['driver', 'running', 'queued', 'canTakeLease', 'base', 'claim', 'autoApprove', 'runMode']);
 
 /**
  * Where `parseReport` reads each ReportInput field from: the payload field of the same name, `changes.pr_url`, or
@@ -2017,7 +2882,7 @@ const REPORT_FIELD_SOURCES = {
   attempt: 'payload', revision: 'payload', outcome: 'payload', driver: 'payload', outputs: 'payload', exitCode: 'payload', message: 'payload',
   tool: 'payload', model: 'payload', session: 'payload', resumed: 'payload', tokens: 'payload', durationMs: 'payload', cost: 'payload',
   failure: 'payload', changes: 'payload', read: 'payload', agent: 'payload', used: 'payload', unenforced: 'payload', limit: 'payload',
-  prUrl: 'changes.pr_url',
+  confined: 'payload', progress: 'payload', queued: 'payload', prUrl: 'changes.pr_url', end: 'process', launched: 'process', unmeasured: 'process',
 } as const satisfies Record<keyof ReportInput, 'payload' | 'changes.pr_url' | 'process'>;
 
 /** The top-level payload fields `parseReport` reads. */
@@ -2043,6 +2908,8 @@ function unreadFields(record: { driver?: unknown }, known: ReadonlySet<string>):
 /** The driver UI a `respond --json` payload declares the person answered in, and the payload fields it did not read. */
 export interface ParsedResponsePayload {
   driver: DriverIdentity;
+  /** As `next`'s `queued`: the driver's open leases it has not started, whose own timeout counts from this answer. */
+  queued?: string[];
   ignored: string[];
 }
 
@@ -2052,14 +2919,33 @@ export function parseResponsePayload(value: unknown): ParsedResponsePayload | st
   const driver = PayloadDriverSchema.safeParse(value.driver);
 
   if (!driver.success) return 'driver must include kind, machine, and workspace';
+  const parsed: ParsedResponsePayload = { driver: driver.data, ignored: unreadFields(value, new Set(['driver', 'queued'])) };
 
-  return { driver: driver.data, ignored: unreadFields(value, new Set(['driver'])) };
+  if (value.queued !== undefined) {
+    const queued = z.array(z.string()).safeParse(value.queued);
+
+    if (!queued.success) return 'queued must be an array of attempt ids';
+    parsed.queued = queued.data;
+  }
+
+  return parsed;
 }
 
 /** A parsed report and the payload fields the CLI did not read from it. */
 export interface ParsedReport {
   report: ReportInput;
   ignored: string[];
+}
+
+/** Why a report's confined.model or confined.effort does not parse: each is an observation, never a bare name. */
+const CONFINED_OBSERVED = {
+  model: 'confined.model must be {"reported": "<model>"}, with "requested" and "alias" when known',
+  effort: 'confined.effort must be {"reported": "<effort>"}, with "requested" when known',
+} as const;
+
+/** Why a report's `confined` does not parse, naming `field` when it is one a driver sends as a bare name by mistake. */
+function confinedRefusal(field: PropertyKey | undefined): string {
+  return field === 'model' || field === 'effort' ? CONFINED_OBSERVED[field] : 'confined must be what the confined run measured: its tool, isolation and access, and its model, effort and usage when known';
 }
 
 /** A parsed `next` payload and the fields the CLI did not read from it. */
@@ -2100,6 +2986,20 @@ export function parseReport(value: unknown): ParsedReport | string {
 
     if (!message.success) return 'message must be a string';
     report.message = message.data;
+  }
+
+  if (record.queued !== undefined) {
+    const queued = z.array(z.string()).safeParse(record.queued);
+
+    if (!queued.success) return 'queued must be an array of attempt ids';
+    report.queued = queued.data;
+  }
+
+  if (record.progress !== undefined) {
+    const progress = z.array(z.string()).safeParse(record.progress);
+
+    if (!progress.success) return 'progress must be a list of lines';
+    report.progress = progress.data.slice(-PROGRESS_LINES);
   }
 
   for (const field of ['tool', 'model', 'session'] as const) {
@@ -2143,9 +3043,9 @@ export function parseReport(value: unknown): ParsedReport | string {
   }
 
   if (record.cost !== undefined) {
-    const cost = JudgeUsageSchema.shape.cost.safeParse(record.cost);
+    const cost = CostSchema.safeParse(record.cost);
 
-    if (!cost.success || !cost.data) return 'cost must be an amount and a unit, as the tool stated it';
+    if (!cost.success) return 'cost must be an amount and a unit, as the tool stated it';
     report.cost = cost.data;
   }
 
@@ -2212,6 +3112,14 @@ export function parseReport(value: unknown): ParsedReport | string {
     report.limit = limit.data;
   }
 
+  if (record.confined !== undefined) {
+    const confined = ConfinedRunReportSchema.safeParse(record.confined);
+
+    if (!confined.success) return confinedRefusal(confined.error.issues[0]?.path[0]);
+
+    report.confined = confined.data;
+  }
+
   const ignored = unreadFields(record, REPORT_FIELDS);
 
   if (isRecord(record.changes)) {
@@ -2241,6 +3149,13 @@ export function parseNextPayload(value: unknown): ParsedNextPayload | string {
 
     if (!running.success) return 'running must be an array of attempt ids';
     request.running = running.data;
+  }
+
+  if (record.queued !== undefined) {
+    const queued = z.array(z.string()).safeParse(record.queued);
+
+    if (!queued.success) return 'queued must be an array of attempt ids';
+    request.queued = queued.data;
   }
 
   if (record.canTakeLease !== undefined) {
@@ -2385,9 +3300,26 @@ function branchWriterLeased(run: RunState, branch: string): boolean {
  * step continues a pass a loop archived, or resumes the step it names around its workflow.
  */
 export function resumableSessions(run: RunState): LeaseSession[] {
+  const sessions = new Map(continuingSteps(run).map(({ session }) => [`${session.tool}\0${session.id}`, session]));
+
+  return [...sessions.values()];
+}
+
+/**
+ * The conversations the steps that have not settled go on in where they work: each session of a step's chain, with the
+ * workspace the step shares with the steps beside it (`sharedWorkspace`). A step that gets a place of its own, such as a
+ * top-level step, goes on in none, since its runtime starts it in a new one.
+ */
+export function continuedConversations(run: RunState): Array<SessionRef & { workspace: string }> {
+  return continuingSteps(run).flatMap(({ session, workspace }) => (workspace === undefined ? []
+    : [session, ...session.earlier ?? []].map(({ tool, id }) => ({ tool, id, workspace }))));
+}
+
+/** Each step that has not settled and resumes a session (see `resumableSessions`), with the workspace it shares. */
+function continuingSteps(run: RunState): Array<{ session: LeaseSession; workspace: string | undefined }> {
   const ahead = structuredClone(run);
   reconcileRun(ahead, new Date().toISOString());
-  const sessions = new Map<string, LeaseSession>();
+  const continuing: Array<{ session: LeaseSession; workspace: string | undefined }> = [];
 
   const visit = (scope: Scope, state: StepState, step: WorkflowStep, unstarted: boolean): void => {
     // A step of a workflow that has not started reads none of that workflow's steps yet.
@@ -2395,7 +3327,7 @@ export function resumableSessions(run: RunState): LeaseSession[] {
     const own = unstarted && scope.definition.steps.some((item) => item.id === from);
     const session = own ? undefined : sessionOf(ahead, scope, state, step);
 
-    if (session && !('code' in session)) sessions.set(`${session.tool}\0${session.id}`, session);
+    if (session && !('code' in session)) continuing.push({ session, workspace: sharedWorkspace(ahead, state.id) });
 
     if (state.status !== 'pending' || step.forEach) return;
     const child = childScope(ahead, scope, statesIn(ahead, scope), state, step);
@@ -2412,7 +3344,7 @@ export function resumableSessions(run: RunState): LeaseSession[] {
     if (located) visit(located.scope, state, located.step, false);
   }
 
-  return [...sessions.values()];
+  return continuing;
 }
 
 /** Why `resumed` is not a session the lease of `step` offered: its session, or one of the earlier ones it names. */
@@ -2479,11 +3411,13 @@ function countStoppedTokens(run: RunState, report: ReportInput): boolean {
 }
 
 /**
- * The leased step `report` settles, or how the run refuses it once the deadlines passed at `now` apply: the checks
- * `reportAttempt` makes before it reads the report itself. `save` says whether what they changed in `run`, the
- * deadlines or a stopped attempt's late tokens, is saved.
+ * The leased step `report` settles, or how the run refuses it once the clocks of the attempts it lists `queued` restart
+ * and the deadlines passed at `now` apply: the checks `reportAttempt` makes before it reads the report itself. `save`
+ * says whether what they changed in `run`, the deadlines or a stopped attempt's late tokens, is saved.
  */
 function reportedStep(run: RunState, report: ReportInput, now: string): { step: LeasedStep } | { refused: { save: boolean; envelope: WorkflowEnvelope } } {
+  restartQueued(run, report.driver, new Set((report.queued ?? []).filter((attempt) => attempt !== report.attempt)), now);
+
   // Settled membership wins. An old revision of a settled attempt is still repeated_report.
   if (run.settledAttempts.includes(report.attempt)) {
     return { refused: { save: false, envelope: error('repeated_report', `Attempt ${report.attempt} was already reported`) } };
@@ -2579,8 +3513,8 @@ async function admitReported(
 
 /**
  * Freezes the output of producer `path` with `run`: the whole output, hashed and never rewritten, and the workflow its
- * `field` defines, which a `from` step runs. The workflows it runs by name and its scorers join the run's. Why not, when
- * the producer already gave the run a workflow, or a name it brings is the run's already for something else.
+ * `field` defines, which a `from` step runs. The workflows it runs by name join the run's. Why not, when the producer
+ * already gave the run a workflow, or a name it brings is the run's already for something else.
  */
 function admitInto(run: RunState, path: string, field: string, output: AdmittedWorkflow['output'], admitted: Admitted): WorkflowFailure | undefined {
   if (run.admitted?.[path]) {
@@ -2590,26 +3524,43 @@ function admitInto(run: RunState, path: string, field: string, output: AdmittedW
   const taken = <Pinned>(mine: Record<string, Pinned> | undefined, theirs: Record<string, Pinned>): string | undefined => Object.keys(theirs)
     .find((key) => mine !== undefined && Object.hasOwn(mine, key) && JSON.stringify(mine[key]) !== JSON.stringify(theirs[key]));
 
-  const name = taken(run.workflows, admitted.workflows) ?? taken(run.scorers, admitted.scorers);
+  const name = taken(run.workflows, admitted.workflows);
 
   if (name !== undefined) {
-    return { code: 'invalid_output', message: `Step "${path}" output ${field} brings "${name}", which this run already holds with other content; name each workflow and generated scorer by its content.` };
+    return { code: 'invalid_output', message: `Step "${path}" output ${field} brings "${name}", which this run already holds with other content; name each workflow by its content.` };
   }
 
   run.admitted = { ...run.admitted, [path]: { output, hash: createHash('sha256').update(JSON.stringify(output)).digest('hex'), field, definition: admitted.definition } };
 
   if (Object.keys(admitted.workflows).length > 0) run.workflows = { ...run.workflows, ...admitted.workflows };
 
-  if (Object.keys(admitted.scorers).length > 0) run.scorers = { ...run.scorers, ...admitted.scorers };
+  return undefined;
+}
+
+/**
+ * Why the confined run a report names is not one `terms`, the lease's, allow: none named by a success, a tool the lease
+ * did not name, or an isolation below its level, which is a minimum. A lease issued before teamai kept its terms is not
+ * checked, and a report that did not succeed needs no confined run.
+ */
+function confinedMismatch(step: string, terms: LeasedConfined | undefined, ran: ConfinedRunReport | undefined, outcome: ReportInput['outcome']): WorkflowFailure | undefined {
+  if (!terms) return undefined;
+
+  if (!ran) {
+    return outcome !== 'success' ? undefined : { code: 'confined_report_mismatch', message: `Step "${step}" was leased to run confined at ${terms.level} on ${terms.tools.join(', ')}, and its report names no confined run, so nothing shows it ran confined. Retry the step with a driver that reports the confined run it launched.` };
+  }
+
+  if (!terms.tools.includes(ran.tool)) {
+    return { code: 'confined_report_mismatch', message: `Step "${step}" was leased to run confined on ${terms.tools.join(', ')}, and its report says ${ran.tool} ran it, so what judged it is not what was leased. Retry the step with a driver that runs it on a tool it offers.` };
+  }
+
+  if (CONFINED_LEVELS.indexOf(ran.isolation) < CONFINED_LEVELS.indexOf(terms.level)) {
+    return { code: 'confined_report_mismatch', message: `Step "${step}" was leased to run confined at ${terms.level}, and its report says it ran at ${ran.isolation}, below that level. Retry the step with a driver that runs it at ${terms.level}.` };
+  }
 
   return undefined;
 }
 
 export async function reportAttempt(config: LocalConfig, runId: string, report: ReportInput, secrets?: Record<string, string>): Promise<WorkflowEnvelope> {
-  if (isLeaseRef(report.attempt)) {
-    return error('judge_lease', `Attempt ${report.attempt} is a judge lease, which workflow report does not settle. Submit its answer with: teamai score --lease ${report.attempt} --submit --stdin`);
-  }
-
   const install = await installOwner(config);
   const reported = report.prUrl === undefined ? undefined : sanitizePrUrl(report.prUrl);
   const unmatched = reported?.url ? await reportedPrUnmatched(config, runId, report, reported.url) : undefined;
@@ -2655,10 +3606,21 @@ export async function reportAttempt(config: LocalConfig, runId: string, report: 
 
     if (unmeasured && !uncounted) {
       outcome = 'failed';
-      message = limits?.budget !== undefined
-        ? `Step "${step.id}" ends its turn at a token budget, and its report has no tokens, so the budget cannot count what it spent. Run its tool with a driver that reports its tokens, then retry the step.`
-        : `Step "${step.id}" runs under a token budget, and its report has no tokens, so the budget cannot count what it spent. Run it with a driver that reports tokens (driver.can.tokens), then retry the step.`;
+      // "which reports tokens" holds while `negotiate` (requirements.ts) leases a budgeted, non-interactive prompt only to a driver with can.tokens.
+      message = report.unmeasured !== undefined
+        ? `Step "${step.id}" runs under a token budget, and its driver, which reports tokens, read none for it, so the budget cannot count what it spent: ${report.unmeasured.cause} ${report.unmeasured.next}`
+        : limits?.budget !== undefined
+          ? `Step "${step.id}" ends its turn at a token budget, and its report has no tokens, so the budget cannot count what it spent. Run its tool with a driver that reports its tokens, then retry the step.`
+          : `Step "${step.id}" runs under a token budget, and its report has no tokens, so the budget cannot count what it spent. Run it with a driver that reports tokens (driver.can.tokens), then retry the step.`;
       failure = { code: 'budget_unmeasured', message };
+    }
+
+    const confinedProblem = outcome === 'released' ? undefined : confinedMismatch(step.id, step.lease.confined, report.confined, outcome);
+
+    if (confinedProblem) {
+      outcome = 'failed';
+      message = confinedProblem.message;
+      failure = confinedProblem;
     }
 
     if (outcome === 'success' && defined?.output && (!defined.interactive || report.outputs !== undefined)) {
@@ -2700,6 +3662,7 @@ export async function reportAttempt(config: LocalConfig, runId: string, report: 
       tool: report.tool,
       model: report.model,
       session: report.session,
+      resumed: report.resumed,
       tokens: report.tokens,
       durationMs: report.durationMs,
       cost: report.cost,
@@ -2709,9 +3672,13 @@ export async function reportAttempt(config: LocalConfig, runId: string, report: 
       used: report.used,
       unenforced: unenforced.length > 0 ? unenforced : undefined,
       runMode: step.lease.runMode,
+      runtime: step.lease.runtime,
       outcomes: outcomes.length > 0 ? outcomes : undefined,
       limit: report.limit,
+      confined: report.confined,
+      progress: report.progress,
       installId: install.id,
+      end: defined?.workflow !== undefined ? report.end : undefined,
     };
 
     if (outcome !== 'released') continueSession(run, report);
@@ -2726,7 +3693,7 @@ export async function reportAttempt(config: LocalConfig, runId: string, report: 
     }
 
     // The step itself ran in the copy, not only its staging or setup.
-    if (contract && (report.outcome === 'success' || report.exitCode !== undefined || report.changes || report.read)) {
+    if (contract && !isPublishContract(contract) && (report.outcome === 'success' || report.exitCode !== undefined || report.changes || report.read)) {
       ((run.copies ??= {})[contract.branch] ??= { owner: report.driver }).used = true;
     }
 
@@ -2738,7 +3705,11 @@ export async function reportAttempt(config: LocalConfig, runId: string, report: 
 
     if (delivering && reported?.url && !unmatched) delivering.reported = reported.url;
 
+    // A workflow step leased whole settles as it does when its workflow runs here: outputs of a failed end kept.
+    const wholeOutputs = JsonObjectSchema.safeParse(report.outputs);
+
     const settledStep = outcome === 'released' ? release(step)
+      : defined?.workflow !== undefined ? finishStep(run, step, defined, { outcome: outcome === 'success' ? 'succeeded' : 'failed', settledAt: run.revision, end: report.end, ...(wholeOutputs.success && { outputs: wholeOutputs.data }), failure }, settlement)
       : outcome !== 'success' ? fail(step, { ...settlement, failure })
         : delivering ? startDelivery(step, successful, delivering)
           : succeed(step, successful);

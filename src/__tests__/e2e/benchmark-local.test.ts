@@ -20,11 +20,12 @@ const StepTreeSchema: z.ZodType<StepTree> = z.lazy(() => z.object({
 }));
 const RunFileSchema = z.object({
   runMode: z.string().optional(),
+  teamPin: z.object({ revision: z.string() }).passthrough().optional(),
   steps: z.array(z.object({ id: z.string(), end: z.string().optional() }).passthrough()),
   admitted: z.object({
     plan: z.object({
       output: z.object({
-        definition: z.object({ teamRevision: z.string() }).passthrough(),
+        definition: z.object({ definition: z.object({}).passthrough(), workflows: z.record(z.string(), z.unknown()).optional() }).strict(),
         plan: z.object({ baselineTeamRevision: z.string(), trials: z.array(z.unknown()) }).passthrough(),
       }),
       definition: z.object({ steps: z.array(StepTreeSchema) }).passthrough(),
@@ -37,7 +38,7 @@ const RecordSchema = z.object({ trials: z.array(z.unknown()) }).passthrough();
 const EndRecordSchema = z.object({ workflow: z.string(), status: z.string(), isolated: z.boolean().optional() }).passthrough();
 const CAPTION = 'These results hold for these tasks, this run and this machine.';
 const NO_SANDBOX = 'Step "trials" requires strict isolation, and the local driver here is not a sandbox. Run it in CI or a container, and declare it with --sandbox or workflows.sandbox: true.';
-const USER_SCOPE = 'A benchmark gives each trial the team revision it plans, but this team also reaches this checkout through user scope, where every workspace shares one copy, so a trial could read team assets that revision does not have. Remove the user-scope install, or turn off inheritUserScope in this workspace, and run the benchmark again.';
+const USER_SCOPE = 'A benchmark gives each trial the team revision it plans, but this team also reaches this checkout through user scope, where every workspace shares one copy, so a trial could read team resources that revision does not have. Remove the user-scope install, or turn off inheritUserScope in this workspace, and run the benchmark again.';
 
 const TWO_BY_TWO = `schemaVersion: v1alpha1
 name: fix
@@ -72,7 +73,7 @@ describe('benchmark on the local driver', () => {
     fixtures.push(fixture);
     const teamHead = execFileSync('git', ['--git-dir', fixture.teamOrigin, 'rev-parse', 'main'], { encoding: 'utf8' }).trim();
 
-    const started = await fixture.teamai(['workflow', 'start', 'teamai-benchmark', '--inputs', '{"suite":"fix","aliases":"team"}', '--timeout', '10m']);
+    const started = await fixture.teamai(['workflow', 'start', 'teamai-benchmark', '--inputs', '{"suite":"fix","aliases":"team","tasks":[],"arms":[],"fail_on_regression":false}', '--timeout', '10m']);
     const run = String(envelope(started).data?.run);
     const driver = { kind: 'ci', machine: 'ci', workspace: fixture.work, can: { workspace: ['read-only', 'new', 'continue', 'clone'] } };
     const next = await driveCommands(fixture, run, { driver });
@@ -82,7 +83,7 @@ describe('benchmark on the local driver', () => {
     const pulled = await fixture.teamai(['pull']);
 
     expect(started.code, said(started)).toBe(0);
-    expect(stored.admitted?.plan.output.definition.teamRevision).toBe(teamHead);
+    expect(stored.teamPin?.revision).toBe(teamHead);
     // The fixture's CLI inherits this process's CI and TEAMAI_MODE.
     expect(stored.runMode).toBe(resolveRunMode(process.env));
     expect(stored.admitted?.plan.output.plan).toMatchObject({
@@ -90,7 +91,7 @@ describe('benchmark on the local driver', () => {
       baselineTeamRevision: teamHead,
       selection: { additionalRoles: [], projects: [], excludedSkills: [] },
       repetitions: 1,
-      tasks: [{ id: 'fix', startingCommit: fixture.startingCommit, judge: { kind: 'check', run: 'node test.js', protect: ['test.js'] } }],
+      tasks: [{ id: 'fix', startingCommit: fixture.startingCommit, judge: { kind: 'check', check: { run: 'node test.js', protect: ['test.js'] } } }],
       arms: [{ name: 'claude', tool: 'claude', team: { kind: 'pulled', revision: teamHead } }],
       trials: [{ order: 1, repetition: 1, task: 'fix', arm: 'claude', step: 'r1.fix.claude.prompt' }],
     });
@@ -165,6 +166,41 @@ describe('benchmark on the local driver', () => {
     expect(fixture.status()).toBe(before);
   }, 120_000);
 
+  it('a run whose every trial ended in an error names each, and exits 1 at its results gate', async () => {
+    const fixture = await benchmarkFixture({ tool: 'fails-first', sandbox: true });
+    fixtures.push(fixture);
+
+    const ran = await fixture.teamai(['benchmark', 'run', 'fix']);
+    const done = DoneSchema.parse(envelope(ran).data?.done);
+    const finallySteps = z.array(z.object({ id: z.string(), failure: z.object({ message: z.string() }).partial().optional() }).passthrough()).optional().parse(done.finally);
+    const [trial] = z.array(z.object({ result: z.string() }).passthrough()).parse(RecordSchema.parse(fixture.benchmarkRecord(done.run)).trials);
+
+    expect(ran.code, said(ran)).toBe(1);
+    expect(done.outcome).toBe('succeeded');
+    expect(trial?.result).toBe('error');
+    expect(done.outputs.text).toContain('No trial produced a result, so the run measured nothing. These trials ended with an error:\n  Trial 1/1 fix claude: ');
+    expect(done.outputs.text).toContain('Fix the cause named, then run teamai benchmark run fix again.');
+    expect(finallySteps).toEqual([expect.objectContaining({ id: 'results', failure: expect.objectContaining({ message: expect.stringContaining('Trial 1/1 fix claude: ') }) })]);
+  }, 120_000);
+
+  it('estimates a second run from the first before it starts, and shows the estimate beside the cost at the end', async () => {
+    const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: true });
+    fixtures.push(fixture);
+
+    const first = await fixture.teamai(['benchmark', 'run', 'fix']);
+    const earlier = DoneSchema.parse(envelope(first).data?.done);
+    const second = await fixture.teamai(['benchmark', 'run', 'fix']);
+    const done = DoneSchema.parse(envelope(second).data?.done);
+
+    expect(first.code, said(first)).toBe(0);
+    expect(first.stderr).toContain('Suite fix: 1 trial (1 arm × 1 task × 1 repetition), 0 judge calls.');
+    expect(first.stderr).toContain('No earlier run of fix to estimate from.');
+    expect(second.code, said(second)).toBe(0);
+    expect(second.stderr).toContain(`Estimated 0.25–0.25 USD (agents 0.25–0.25), from run ${earlier.run}.\n  claude 0.25 USD per trial`);
+    expect(done.outputs.text).toContain('| Cost | Estimated | Cost per passed trial |');
+    expect(done.outputs.text).toContain('| 0.25 USD (1) | 0.25–0.25 USD | 0.25 USD |');
+  }, 120_000);
+
   it('--sandbox declares a sandbox for this process only', async () => {
     const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: false });
     fixtures.push(fixture);
@@ -179,18 +215,6 @@ describe('benchmark on the local driver', () => {
     expect(again.code).toBe(1);
     expect(envelope(again).error).toEqual({ code: 'requirement_unmet', message: NO_SANDBOX });
     expect(fixture.runIds()).toEqual([done.run]);
-  }, 120_000);
-
-  it('no sandbox', async () => {
-    const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: false });
-    fixtures.push(fixture);
-
-    const ran = await fixture.teamai(['benchmark', 'run', 'fix']);
-
-    expect(ran.code).toBe(1);
-    expect(envelope(ran)).toEqual({ error: { code: 'requirement_unmet', message: NO_SANDBOX } });
-    expect(fixture.runIds()).toEqual([]);
-    expect(fixture.toolLaunches()).toEqual([]);
   }, 120_000);
 
   it('a tool that hangs is stopped at the suite timeout', async () => {

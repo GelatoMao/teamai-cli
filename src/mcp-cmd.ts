@@ -1,28 +1,29 @@
 import path from 'node:path';
 import { autoDetectInit } from './config.js';
-import { mcpEntryReader, teamMcpToDef } from './resources/mcp.js';
-import { describeEntryFailure, describeOrigin, reportUndeliveredEntryNotices, resolveEntriesFor } from './namespaced-entries.js';
+import { TEAM_MCP_ENTRIES, teamMcpDef } from './resources/mcp.js';
+import { LayeredEntries } from './resources/layered-entries.js';
+import { describeEntryFailure, describeOrigin, reportUndeliveredEntryNotices } from './namespaced-entries.js';
 import {
   reconcileMcpForConfig,
   releaseCleanMcpGitExcludes,
   resolveMcpTargets,
   buildDesiredMcpContext,
   desiredMcpForTarget,
+  installedMcpEntries,
   mcpTargetExcluded,
   shadowedMcpRecords,
   readMcpManifest,
   mcpManifestKey,
   describeMcpLocation,
   type McpChange,
-  type McpTarget,
 } from './mcp-reconcile.js';
 import { placeholderValue, referencedVars } from './resources/mcp-format.js';
 import { reportMissingSecrets } from './env-advisories.js';
 import { resolvesTeamEnv, resolveTeamEnv } from './env-resolution.js';
 import { carriesResolvedValue, ensureExcludedFromGit } from './mcp-git-exclude.js';
-import { log } from './utils/logger.js';
+import { log } from '@teamai/shared/log';
 import type { GlobalOptions } from './types.js';
-import { getUserHome } from './utils/home.js';
+import { getUserHome } from '@teamai/shared/home';
 
 function displayPath(p: string): string {
   const home = getUserHome();
@@ -36,7 +37,7 @@ function displayPath(p: string): string {
 export async function mcpList(_options: GlobalOptions): Promise<void> {
   // Read-only: the load never persists a migration (#893).
   const { localConfig, teamConfig } = await autoDetectInit(undefined, { dryRun: true });
-  const resolution = await resolveEntriesFor(mcpEntryReader, localConfig);
+  const resolution = await LayeredEntries.resolve(TEAM_MCP_ENTRIES, localConfig);
 
   if (resolution.kind === 'failed') {
     reportUndeliveredEntryNotices(resolution);
@@ -63,7 +64,7 @@ export async function mcpList(_options: GlobalOptions): Promise<void> {
   }
 
   if (servers.length === 0) {
-    log.info('No team MCP servers reach this directory (mcp/mcp.yaml and active mcp/<ns>/mcp.yaml files are absent or empty)');
+    log.info('No team MCP servers reach this directory (mcp/mcp.yaml, the active mcp/<ns>/mcp.yaml files and the MCP.yaml folders define none)');
     await reportMissingSecrets(localConfig, teamEnv);
 
     return;
@@ -76,18 +77,26 @@ export async function mcpList(_options: GlobalOptions): Promise<void> {
   // Project scope reads THIS worktree's own per-worktree manifest, and the local scopes' records (#915); user the global file.
   const manifest = await readMcpManifest(localConfig);
 
+  const installations = await Promise.all(targets.map(async (target) => {
+    const records = manifest[mcpManifestKey(target)] ?? [];
+    const entries = records.length > 0 ? await installedMcpEntries(target, { underKeyOnly: true }) : null;
+    const names = records.flatMap(({ name }) => entries?.has(name) ? [name] : []);
+
+    return { tool: target.tool, names };
+  }));
+
   console.log(`Team MCP servers — mcp/ (${servers.length}):`);
   console.log('');
 
   for (const resolved of servers) {
-    const s = teamMcpToDef(resolved.entry);
+    const s = teamMcpDef(localConfig, resolved);
     const endpoint = s.transport === 'stdio' ? `${s.command} ${(s.args ?? []).join(' ')}`.trim() : s.url;
     console.log(`  ${s.name}  [${s.transport}]`);
 
     if (s.description) console.log(`    ${s.description}`);
     console.log(`    endpoint: ${endpoint}`);
     console.log(`    from:     ${resolved.source} (${describeOrigin(resolved)})`);
-    const roles = resolved.entry.roles;
+    const roles = resolved.entry.server.roles;
 
     if (roles) console.log(`    roles:    ${roles.length > 0 ? roles.join(', ') : 'nobody'} (deprecated)`);
 
@@ -99,10 +108,7 @@ export async function mcpList(_options: GlobalOptions): Promise<void> {
       console.log(`    secrets:  ${needed.join(', ')} (${state})`);
     }
 
-    const installed = (t: McpTarget): boolean =>
-      (manifest[mcpManifestKey(t)] ?? []).some((r) => r.name === s.name);
-
-    const installedIn = targets.filter(installed).map((t) => t.tool);
+    const installedIn = installations.filter(({ names }) => names.includes(s.name)).map(({ tool }) => tool);
     console.log(`    installed: ${installedIn.length > 0 ? installedIn.join(', ') : '(none)'}`);
 
     // Pull writes a resolved value only into a file git leaves out of a commit

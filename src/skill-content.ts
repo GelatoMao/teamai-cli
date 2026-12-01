@@ -1,10 +1,11 @@
 import fs from 'node:fs';
+import { readRegularFile } from '@teamai/shared/regular-file';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import chalk from 'chalk';
+import { packageRoot } from './package-info.js';
 import { listFilesRecursive, pathExists } from './utils/fs.js';
 import { readSkillDescription } from './agent-skills.js';
-import { log, setStderrOnly } from './utils/logger.js';
+import { log, setStderrOnly } from '@teamai/shared/log';
 import type { TeamaiInit } from './config.js';
 
 // ─── CLI-served skill content ────────────────────────────
@@ -20,7 +21,7 @@ import type { TeamaiInit } from './config.js';
 //
 //  Output discipline, mirrored from agent-browser: skill content
 //  goes to stdout untouched, every diagnostic goes to stderr, so a
-//  piped `teamai skill get <name> > SKILL.md` stays byte-exact.
+//  piped `teamai skill get <name> > SKILL.md` contains only rendered content.
 //  log.warn()/log.info() write to stdout outside hook mode, so this
 //  module writes its diagnostics with console.error directly.
 //
@@ -218,14 +219,6 @@ export async function contributeHintAllowed(cwd?: string): Promise<boolean> {
     : false;
 }
 
-/** What makes this skill unusable right now, or null. */
-async function blockReason(name: string, team?: TeamDetection): Promise<SkillBlock | null> {
-  if (!RECALL_DEPENDENT_SKILLS.has(name)) return null;
-
-  // `skill get` / `skill path` only read; the Stop hook asks shareGate without options (#893).
-  return (team ? await gateFor(team) : await shareGate(undefined, { dryRun: true })).block;
-}
-
 /** A skill directory that ships inside the npm package. */
 export interface PackagedSkill {
   name: string;
@@ -233,6 +226,7 @@ export interface PackagedSkill {
   dir: string;
   /** True when this copy is the unit deployed into agent skills directories. */
   deployed: boolean;
+  shareLanguage?: TeamaiInit['teamConfig']['language'];
 }
 
 /** The two packaged roots: deployable units and CLI-served content. */
@@ -243,27 +237,13 @@ export interface PackagedSkillRoots {
   dataRoot: string;
 }
 
-/**
- * Locate the packaged roots relative to this module.
- *
- * `realpathSync` first: a global `npm i -g` install exposes the CLI through a
- * symlinked bin, and without resolving it `..` can land outside the package.
- */
+/** The packaged roots, in the package root. */
 export function packagedSkillRoots(): PackagedSkillRoots {
-  const modulePath = fileURLToPath(import.meta.url);
-  let moduleDir: string;
-
-  try {
-    moduleDir = path.dirname(fs.realpathSync(modulePath));
-  } catch {
-    moduleDir = path.dirname(modulePath);
-  }
-
-  const packageRoot = path.join(moduleDir, '..');
+  const root = packageRoot();
 
   return {
-    deployRoot: path.join(packageRoot, 'skills'),
-    dataRoot: path.join(packageRoot, 'skill-data'),
+    deployRoot: path.join(root, 'skills'),
+    dataRoot: path.join(root, 'skill-data'),
   };
 }
 
@@ -350,11 +330,15 @@ export async function resolveServableSkill(
   const skill = await resolvePackagedSkill(name, roots);
 
   if (!skill) return { kind: 'not-found', name };
-  const block = await blockReason(skill.name, team);
 
-  if (block) return { kind: 'blocked', name: skill.name, ...block };
+  if (!RECALL_DEPENDENT_SKILLS.has(skill.name)) return { kind: 'found', skill };
 
-  return { kind: 'found', skill };
+  // Skill commands only read config. The Stop hook asks shareGate without options (#893).
+  const gate = team ? await gateFor(team) : await shareGate(undefined, { dryRun: true });
+
+  if (gate.block) return { kind: 'blocked', name: skill.name, ...gate.block };
+
+  return { kind: 'found', skill: { ...skill, shareLanguage: gate.config?.teamConfig.language } };
 }
 
 /** The short note `skill list` prints beside a blocked skill, per reason. */
@@ -437,7 +421,7 @@ async function collectSupplementaryFiles(skillDir: string): Promise<Array<{ rela
     for (const relativePath of relativePaths) {
       files.push({
         relativePath,
-        content: await fs.promises.readFile(path.join(skillDir, relativePath), 'utf8'),
+        content: await readRegularFile(path.join(skillDir, relativePath), 'utf8'),
       });
     }
   }
@@ -457,7 +441,11 @@ function withTrailingNewline(text: string): string {
 export async function renderSkill(skill: PackagedSkill, options: { full?: boolean } = {}): Promise<string> {
   const resolve = (text: string): string => text.split(SKILL_DIR_PLACEHOLDER).join(skill.dir);
 
-  let out = withTrailingNewline(resolve(await fs.promises.readFile(path.join(skill.dir, SKILL_MD), 'utf8')));
+  let out = withTrailingNewline(resolve(await readRegularFile(path.join(skill.dir, SKILL_MD), 'utf8')));
+
+  if (skill.name === 'share') {
+    out = out.replace('{SHARE_LANGUAGE}', skill.shareLanguage === 'en' ? 'English' : 'Simplified Chinese');
+  }
 
   if (options.full) {
     for (const file of await collectSupplementaryFiles(skill.dir)) {
@@ -633,6 +621,7 @@ interface SkillCatalogEntryFields {
   name: string;
   description: string;
   deployed: boolean;
+  shareLanguage?: TeamaiInit['teamConfig']['language'];
 }
 
 /**

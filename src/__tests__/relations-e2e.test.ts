@@ -1,5 +1,5 @@
 /**
- * E2E for the #1552 first slice: declared asset relations reach `teamai recall`
+ * E2E for the #1552 first slice: declared resource relations reach `teamai recall`
  * output as `Related:` lines, `teamai contribute` warns and still publishes,
  * and `teamai review --branch` fails relations outside the declaration table.
  *
@@ -30,7 +30,14 @@ const GIT_ENV = {
 };
 
 function git(args: string[], cwd: string): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...GIT_ENV } });
+  const env = { ...process.env, ...GIT_ENV };
+  try {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', env });
+  } catch (error) {
+    // Without the stderr, a failing git command reports only the argv.
+    const detail = (error as { stderr?: string }).stderr ?? '';
+    throw new Error(`git ${args.join(' ')} failed in ${cwd}:\n${detail}`, { cause: error });
+  }
 }
 
 function run(args: string[], cwd: string, expectStatus = 0): string {
@@ -41,6 +48,42 @@ function run(args: string[], cwd: string, expectStatus = 0): string {
   });
   expect(result.status, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`).toBe(expectStatus);
   return result.stdout;
+}
+
+/**
+ * The `teamai-learnings` worktree beside the team clone. `pull` already made
+ * one for the team it synced, so this only has to name it: the branch is
+ * checked out there and a write under `learnings/` is what `contribute` would
+ * publish.
+ */
+function ensureLearningsWorktree(worktree: string): void {
+  if (fs.existsSync(path.join(worktree, '.git'))) return;
+
+  // The pull made no learnings worktree (a team with nothing to publish).
+  // An orphan branch, as `teamai init` creates it: no parent, no team files.
+  git(['checkout', '-q', '--orphan', 'teamai-learnings'], teamRepo);
+  git(['rm', '-rq', '--cached', '.'], teamRepo);
+  fs.rmSync(path.join(teamRepo, 'rules'), { recursive: true, force: true });
+  fs.rmSync(path.join(teamRepo, 'docs'), { recursive: true, force: true });
+  fs.rmSync(path.join(teamRepo, 'skills'), { recursive: true, force: true });
+  fs.rmSync(path.join(teamRepo, 'teamwiki'), { recursive: true, force: true });
+  fs.writeFileSync(path.join(teamRepo, '.gitignore'), '');
+  git(['add', '-f', '.gitignore'], teamRepo);
+  git(['-c', 'user.name=ana', '-c', 'user.email=ana@teamai.test', 'commit', '-q', '-m', '[teamai] Initialize learnings branch'], teamRepo);
+  // The main clone has to leave the branch before a worktree can check it out.
+  git(['checkout', '-q', 'main'], teamRepo);
+  git(['worktree', 'add', '-q', worktree, 'teamai-learnings'], teamRepo);
+}
+
+/** Commit what the test wrote into the learnings worktree, as `teamai contribute` does. */
+function commitLearningsWorktree(worktree: string): void {
+  git(['add', '-A'], worktree);
+  // A retried test finds its own learning already committed; that is the state
+  // the recall below expects, so nothing left to do is not a failure.
+  const staged = git(['status', '--porcelain'], worktree).trim();
+
+  if (staged === '') return;
+  git(['-c', 'user.name=ana', '-c', 'user.email=ana@teamai.test', 'commit', '-q', '-m', 'learning: ledger timeout'], worktree);
 }
 
 function writeTeamFiles(root: string): void {
@@ -79,7 +122,7 @@ function writeTeamFiles(root: string): void {
 }
 
 beforeAll(() => {
-  // The team repo, seeded with the example assets.
+  // The team repo, seeded with the example resources.
   fs.mkdirSync(seed, { recursive: true });
   fs.writeFileSync(path.join(seed, 'teamai.yaml'), ['team: relations-e2e', `repo: ${remote}`, 'provider: git', 'reviewers: []'].join('\n'));
   writeTeamFiles(seed);
@@ -111,7 +154,7 @@ afterAll(() => {
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-describe('asset relations e2e (#1552 first slice)', () => {
+describe('resource relations e2e (#1552 first slice)', () => {
   it('recall shows declared relations on both ends without changing hits, order or scores', () => {
     const withRelations = run(['recall', 'payments ledger'], projectRoot);
 
@@ -161,7 +204,7 @@ describe('asset relations e2e (#1552 first slice)', () => {
     const out = run(['contribute', '--file', learning, '--title', 'Ledger receipt write times out at 3s'], projectRoot);
     expect(out).toContain('⚠');
     expect(out).toContain('related: a learning cannot SUPERSEDES a rule (rules/payments.md). Use CONFLICTS_WITH; this relation is ignored.');
-    expect(out).toContain('related: REFERENCES docs/payment-overview.md names no team asset; this relation is ignored.');
+    expect(out).toContain('related: REFERENCES docs/payment-overview.md names no team resource; this relation is ignored.');
     expect(out).toContain('Your session knowledge has been shared with the team.');
   });
 
@@ -194,7 +237,7 @@ describe('asset relations e2e (#1552 first slice)', () => {
     expect(result.stdout + result.stderr).toContain('[relations] rules/payments.md');
     expect(result.stdout + result.stderr).toContain('"GOVERNS" is not a relation. Use MAPS_TO, REFERENCES, SUPERSEDES or CONFLICTS_WITH.');
     expect(result.stdout + result.stderr).toContain('IMPLEMENTS relates code to code and cannot be declared on a rule.');
-    expect(result.stdout + result.stderr).toContain('REFERENCES docs/payment-overview.md names no team asset on this branch; this relation is ignored.');
+    expect(result.stdout + result.stderr).toContain('REFERENCES docs/payment-overview.md names no team resource on this branch; this relation is ignored.');
   });
 
   it('review --branch fails a related block that does not parse, like a duplicate key', () => {
@@ -230,10 +273,44 @@ expect(result.stdout + result.stderr).toContain('); all of it is ignored.');
     git(['checkout', '-q', 'main'], teamRepo);
     const before = git(['status', '--porcelain'], teamRepo);
     const out = run(['codebase', '--reconcile', '--dry-run'], projectRoot);
-    expect(out).toContain('Relation candidates (copy the ones you accept into the asset\'s related:)');
+    expect(out).toContain('Relation candidates (copy the ones you accept into the resource\'s related:)');
     expect(out).toContain('docs/payments-overview.md  MAPS_TO  teamwiki/evidence/code/pay/modules/ledger-receipts.md');
     expect(out).toContain('term "LedgerReceipts", confidence 0.9');
     // The dry run changes no file.
     expect(git(['status', '--porcelain'], teamRepo)).toBe(before);
+  });
+
+  it('a link whose source learning lives in the learnings worktree reaches the other end', () => {
+    // Learnings are published to the `teamai-learnings` branch, checked out in
+    // a worktree beside the team clone — not under `repo.localPath`. A
+    // relation declared there has to resolve against that checkout, and this
+    // was enforced in code with no test of its own (#1552 closing follow-up).
+    const worktree = path.join(path.dirname(teamRepo), 'learnings-wt');
+    const learningsDir = path.join(worktree, 'learnings');
+
+    ensureLearningsWorktree(worktree);
+    const learningFile = path.join(learningsDir, 'alpha', 'ledger-timeout.md');
+    fs.mkdirSync(path.dirname(learningFile), { recursive: true });
+    fs.writeFileSync(learningFile, [
+      '---',
+      'title: "Ledger receipt write times out at 3s"',
+      'author: ana',
+      'date: 2026-10-12',
+      'tags: [payments, ledger]',
+      'related:',
+      '  REFERENCES: rules/payments.md',
+      '---',
+      'The receipt write times out at 3s; retry once.',
+      '',
+    ].join('\n'));
+    commitLearningsWorktree(worktree);
+
+    const out = run(['recall', 'payments ledger'], projectRoot);
+
+    // The rule's hit answers ← for the learning's REFERENCES, so the relation
+    // resolves with its source in the worktree rather than under
+    // repo.localPath — the case the follow-up asked for.
+    const rulePath = path.join(teamRepo, 'rules', 'payments.md');
+    expect(out).toContain(`Related: ← REFERENCES ${rulePath}`);
   });
 });

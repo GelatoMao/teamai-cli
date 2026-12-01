@@ -30,7 +30,7 @@ vi.mock('../roles.js', () => ({
     listRoleIds: vi.fn().mockReturnValue(['hai', 'pm']),
 }));
 
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
     log: {
         info: vi.fn(),
         success: vi.fn(),
@@ -57,7 +57,7 @@ import {
     loadStateForScope,
     saveStateForScope,
 } from '../config.js';
-import { log } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
 import type { LocalConfig } from '../types.js';
 
 describe('rolesSet — state invalidation', () => {
@@ -173,9 +173,9 @@ describe('rolesSet — state invalidation', () => {
     });
 
     it('should handle setting additional roles', async () => {
-        await rolesSet('hai', { add: ['pm'] });
+        await rolesSet('hai', { add: ['pm', 'pm'] });
 
-        // Config should include additional roles
+        // Config should include additional roles once each
         expect(saveLocalConfig).toHaveBeenCalledTimes(1);
         const savedConfig = vi.mocked(saveLocalConfig).mock.calls[0][0];
         expect(savedConfig.primaryRole).toBe('hai');

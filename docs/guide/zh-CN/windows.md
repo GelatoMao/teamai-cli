@@ -20,16 +20,28 @@ teamai hooks list                   # 各工具的内置钩子集合
 
 每个事件做什么，见[基础 Harness](sharing.md#hooks)。
 
+## Hook 目录
+
+[hook 目录](sharing.md#hooks)的路径用正斜杠写出，teamai 不加引号。`C:\Users\Zoë Li` 这样的 home 带空格，所以要给变量加引号：
+
+```text
+command: bash "${TEAMAI_HOOK_DIR}/scan.sh"       # bash "C:/Users/Zoë Li/.teamai/hooks/block-secrets.e246f037/scan.sh"
+command: node "${TEAMAI_HOOK_DIR}/check.mjs"
+command: powershell -File "${TEAMAI_HOOK_DIR}/scan.ps1"
+```
+
+Git Bash、Windows PowerShell 和 Node 都能读正斜杠路径。命令在各工具所用的 shell 里运行，见上文。
+
 ## 拉取时的长路径
 
-TeamAI 在 Windows 上为共享 Git 客户端启用 `core.longpaths`，不会修改全局或仓库的 Git 配置。
-团队仓库刷新先检出文件，再按角色过滤，因此未启用的命名空间中层级很深的 skill 资源也需要长路径支持。
+TeamAI 在 Windows 上为它启动的每个 Git 进程启用 `core.longpaths`——共享客户端与每次克隆——
+不会修改全局或仓库的 Git 配置。团队仓库刷新先检出文件，再按角色过滤，因此未启用的命名空间中
+层级很深的 skill 资源也需要长路径支持；首次 `teamai init` 克隆同样需要它，才能检出团队仓库里
+已有的长路径。
+
 其他 Git 命令和工具可能仍需要单独配置长路径支持。
 
 如果 Git 配置显式设置了 `core.longpaths=false`，部分 Git 版本仍需要将该设置改为 `true`。
-
-首次 `teamai init` 克隆使用独立的 provider 路径。如果团队仓库已有长路径，请先运行
-`git config --global core.longpaths true` 启用支持。
 
 ## 钩子仍不触发
 

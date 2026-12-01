@@ -1,9 +1,13 @@
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { copyRegularFile } from '@teamai/shared/regular-file';
 import { ResourceHandler } from './base.js';
 import { loadStateForScope } from '../config.js';
 import { isSelfMode, type LocalConfig, type ResourceItem, type ResourceType, type State, type TeamaiConfig } from '../types.js';
 import { isPlaceableType, namespaceOfPlacedPath } from '../push-namespaces.js';
+import { holdsMarker } from '../folder-markers.js';
+import { SCORER_MARKER } from '../scorers/folder.js';
+import { folderPlacesOf } from './resolver.js';
 import { ensureDir, fileContentEqual, pathExists } from '../utils/fs.js';
 import { hashObject } from '../utils/git.js';
 
@@ -80,6 +84,35 @@ export async function placedCopy(
   return item;
 }
 
+/**
+ * A file the author added to a scorer folder an earlier push placed elsewhere: it goes into the placed folder, found
+ * through the record of the folder's SCORER.md. Null when `rel`, under the author's `scorers/`, is in no such folder.
+ */
+async function placedScorerFolderFile(
+  rel: string,
+  activeFile: string,
+  localConfig: LocalConfig,
+  placements: NonNullable<State['placements']>,
+): Promise<ResourceItem | null> {
+  const scorersDir = path.resolve(activeFile, ...rel.split('/').map(() => '..'));
+
+  for (const place of folderPlacesOf(rel)) {
+    if (!await holdsMarker(path.join(scorersDir, ...place.split('/')), SCORER_MARKER)) continue;
+    const record = placements[`scorers:scorers/${place}/${SCORER_MARKER}`];
+
+    if (!record || !await pathExists(path.join(localConfig.repo.localPath, ...record.path.split('/')))) return null;
+    const placedPath = `${path.posix.dirname(record.path)}/${rel.slice(place.length + 1)}`;
+
+    if (await pathExists(path.join(localConfig.repo.localPath, ...placedPath.split('/')))) {
+      throw new Error(`${placedPath} is on the team repo, and your scorers/${rel} was never pushed there, so pushing it would overwrite that file. Merge your file into ${placedPath}, then delete scorers/${rel}`);
+    }
+
+    return { name: rel, type: 'scorers', sourcePath: activeFile, relativePath: placedPath, namespace: namespaceOfPlacedPath('scorers', record.path), status: 'new', prePlacementPath: `scorers/${rel}` };
+  }
+
+  return null;
+}
+
 export async function scanRepoResourceForPush(
   type: ResourceType,
   dir: string,
@@ -103,6 +136,7 @@ export async function scanRepoResourceForPush(
 
     for (const rel of files) {
       if (fileFilter && !fileFilter(rel)) continue;
+
       const activeFile = path.join(activeRoot, ...rel.split('/'));
       const baseFile = path.join(baselineRoot, ...rel.split('/'));
       const relativePath = `${dir}/${rel}`;
@@ -111,7 +145,8 @@ export async function scanRepoResourceForPush(
       if (atBaseline && await fileContentEqual(activeFile, baseFile)) continue;
 
       if (!atBaseline) {
-        const placed = await placedCopy(type, rel, relativePath, activeFile, localConfig, placements);
+        const placed = await placedCopy(type, rel, relativePath, activeFile, localConfig, placements)
+          ?? (type === 'scorers' ? await placedScorerFolderFile(rel, activeFile, localConfig, placements) : null);
 
         if (placed === 'delivered') continue;
 
@@ -191,7 +226,7 @@ export async function pushRepoResourceItem(
     // Byte-level copy: a PNG or other binary under docs/ must survive intact.
     // readFileSafe/writeFile are UTF-8 text I/O and corrupt non-text bytes
     // (e.g. 0x89 → U+FFFD → 0xEF 0xBF 0xBD on round-trip).
-    await fs.copyFile(originalSource, dest);
+    await copyRegularFile(originalSource, dest);
     const repoRoot = path.resolve(localConfig.repo.localPath);
 
     if (originalSource.startsWith(repoRoot + path.sep)) {
@@ -205,34 +240,81 @@ export class RepoResourceHandler extends ResourceHandler {
     readonly type: ResourceType,
     readonly dir: string = type,
     readonly fileFilter?: (file: string) => boolean,
+    /**
+     * The source directories this resource may live in, when the repo can
+     * choose (the shared-instruction `claudemd/` or `agentsmd/`). Resolved
+     * per repo, so one handler serves both conventions (#1682). A repo that
+     * uses neither keeps the default `dir`.
+     */
+    readonly dirResolver?: (repoPath: string) => Promise<string[]>,
+    /**
+     * Every directory this resource may be authored in, whether or not the
+     * repo has one yet. A push must offer a NEW file in a directory main
+     * does not have, so the local scan cannot be limited to the directories
+     * the team repo already uses (#1682).
+     */
+    readonly allDirs?: readonly string[],
   ) {
     super();
+  }
+
+  /** The directories this resource is read from, in the repo's own order. */
+  async dirsIn(repoPath: string): Promise<string[]> {
+    if (!this.dirResolver) return [this.dir];
+    const resolved = await this.dirResolver(repoPath);
+
+    return resolved.length > 0 ? resolved : [this.dir];
   }
 
   async scanLocalForPush(
     teamConfig: TeamaiConfig,
     localConfig: LocalConfig,
   ): Promise<ResourceItem[]> {
-    return scanRepoResourceForPush(this.type, this.dir, teamConfig, localConfig, this.fileFilter);
+    // The local copy may sit under either source directory, including one
+    // the team repo does not have yet — a first `agentsmd/` file must be
+    // pushable, so the scan cannot be limited to the directories main
+    // already uses (#1682).
+    const dirs = this.allDirs ?? await this.dirsIn(localConfig.repo.localPath);
+    const items: ResourceItem[] = [];
+
+    for (const dir of dirs) {
+      items.push(...await scanRepoResourceForPush(this.type, dir, teamConfig, localConfig, this.fileFilter));
+    }
+
+    return items;
   }
 
   async scanTeamForPull(
     _teamConfig: TeamaiConfig,
     localConfig: LocalConfig,
   ): Promise<ResourceItem[]> {
-    const dirPath = path.join(localConfig.repo.localPath, this.dir);
+    const items: ResourceItem[] = [];
+    // One entry per name, like pull delivers: a repo keeping both source
+    // directories holds two copies of a same-named file, but pull delivers
+    // one, so the count must not be two (#1682).
+    const claimed = new Set<string>();
 
-    if (!await pathExists(dirPath)) return [];
-    const files = await listRepoFilesRecursive(dirPath);
+    for (const dir of await this.dirsIn(localConfig.repo.localPath)) {
+      const dirPath = path.join(localConfig.repo.localPath, dir);
 
-    return files
-      .filter((file) => !this.fileFilter || this.fileFilter(file))
-      .map((file) => ({
-        name: file,
-        type: this.type,
-        sourcePath: path.join(dirPath, ...file.split('/')),
-        relativePath: `${this.dir}/${file}`,
-      }));
+      if (!await pathExists(dirPath)) continue;
+      const files = await listRepoFilesRecursive(dirPath);
+
+      for (const file of files) {
+        if (this.fileFilter && !this.fileFilter(file)) continue;
+
+        if (claimed.has(file)) continue;
+        claimed.add(file);
+        items.push({
+          name: file,
+          type: this.type,
+          sourcePath: path.join(dirPath, ...file.split('/')),
+          relativePath: `${dir}/${file}`,
+        });
+      }
+    }
+
+    return items;
   }
 
   async pushItem(

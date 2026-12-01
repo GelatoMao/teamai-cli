@@ -25,7 +25,12 @@ import path from 'node:path';
 
 import chalk from 'chalk';
 import fse from 'fs-extra';
-import { parseYaml } from './utils/yaml.js';
+import { holdsMarker } from './folder-markers.js';
+import { readTeamRules } from './resources/rules.js';
+import { readTeamSkills } from './resources/skills.js';
+import { TeamSkillSource } from './resources/team-skill-source.js';
+import { RECALL_RULE_NAME, resolveRecall } from './builtin-rules.js';
+import { parseYaml } from '@teamai/shared/yaml';
 import { z } from 'zod';
 
 import { resolveConfigForDir } from './config.js';
@@ -36,32 +41,37 @@ import {
 } from './push-namespaces.js';
 import { loadFailure } from './doctor-agent-models.js';
 import { localLinkTargets } from './utils/markdown-links.js';
-import { parseRelatedBlock } from './asset-relations.js';
-import type { AssetKind } from './asset-relations.js';
+import { parseRelatedBlock } from './resource-relations.js';
+import type { RelationResourceKind } from './resource-relations.js';
 import matter from 'gray-matter';
 import { isModelAlias, loadTeamModelAliases, noModelCause, resolveAgentModel, resolveModelValue, TEAM_ALIASES_FILE, type ModelAliases } from './models/aliases.js';
 import { parseAgentYaml, type AgentSpec, type ToolName } from './resources/agent-format.js';
-import { hooksEntryReader } from './resources/hooks.js';
+import { TEAM_HOOK_ENTRIES, defaultHookRefusals, parseTeamHooks } from './resources/hooks.js';
+import { TEAM_MCP_ENTRIES } from './resources/mcp.js';
+import { readEntryFileText } from './namespaced-entries.js';
+import { LayeredEntries, type LayeredEntryType } from './resources/layered-entries.js';
 import { getHandler } from './resources/index.js';
 import { listRepoFilesRecursive } from './resources/repo-resource.js';
+import { markerFolderOf, RESOURCE_LAYOUTS, Resources } from './resources/resolver.js';
 import { isNamespaceDir, resolveResourceNamespaces } from './resource-namespaces.js';
 import { loadRoleAssignmentsIfPresent } from './role-assignments.js';
 import { listRoleIds, loadRolesManifestIfPresent, type RolesManifest } from './roles.js';
-import { AGENT_TOOLS } from './tools.js';
-import { LocalConfigSchema, type GlobalOptions, type LocalConfig, type ResourceItem, type TeamaiConfig } from './types.js';
+import { AGENT_TOOLS } from './tool-registry.js';
+import { DEFAULT_TOOL_PATHS, LocalConfigSchema, type GlobalOptions, type LocalConfig, type ResourceItem, type Scope, type TeamaiConfig } from './types.js';
 import { splitFrontmatter, type FrontmatterValue } from './utils/frontmatter.js';
-import { isIgnored, listFilesRecursive, pathExists, readFileIfExists, writeFile, ensureDir } from './utils/fs.js';
-import { getFileContentAtRev, getHeadCommit, listTreeAtRev } from './utils/git.js';
-import { isSilent, log, setSilent } from './utils/logger.js';
-import { redact } from './utils/redact.js';
+import { isIgnored, listDirs, listFilesRecursive, readFileIfExists, writeFile, ensureDir } from './utils/fs.js';
+import { getFileContentAtRev, getHeadCommit, getMergeBase, listTreeAtRev } from './utils/git.js';
+import { isSilent, log, setSilent } from '@teamai/shared/log';
+import { redact } from '@teamai/shared/redact';
 import { syncTeamDefinitions } from './benchmark/suite-cache.js';
-import { formatUnknownScorer, loadCachedWorkflow, loadWorkflowTree, type UnknownScorer } from './workflow/cache.js';
+import { loadCachedWorkflow, loadWorkflowTree } from './workflow/cache.js';
 import { formatDiagnostic, INVOKE_ALIAS_SINCE, parseWorkflow, STEP_ROLE_SINCE } from './workflow/parse.js';
 import { stepModelUnavailableText } from './workflow/step-model.js';
 import { stepWorkflow, type WorkflowDefinition, type WorkflowDiagnostic, type WorkflowStep } from './workflow/types.js';
 import { formatScorerDiagnostic } from './scorers/definition.js';
 import { scorerModelUnavailableText } from './scorers/judge-model.js';
 import { loadCachedScorer, SCORING_FILE, syncScorerDefinitions, type CachedScorer } from './scorers/cache.js';
+import { formatUnknownScorer, type UnknownScorer } from './scorers/team-sync.js';
 import { requiredIsolation, unknownIsolationText } from './scorers/isolation.js';
 import { parseScoringFile } from './scorers/settings.js';
 import { SessionPolicy } from './session-flow/session-policy.js';
@@ -102,10 +112,12 @@ interface ReviewResource {
   type: PlaceableType;
   name: string;
   namespace?: string;
-  /** Repo-relative path of the resource (a directory for skills, a file otherwise). */
+  /** Repo-relative path of the resource (a directory for skills, hook and MCP server folders, a file otherwise). */
   relativePath: string;
-  /** Absolute path in the materialized tree: the skill directory, or the file. */
+  /** Absolute path in the materialized tree: the skill, hook or MCP server folder directory, or the file. */
   absolutePath: string;
+  /** Whether the resource is a directory whose every file belongs to it: a skill, a hook folder or an MCP server folder. */
+  folder: boolean;
 }
 
 /** Strip a resource file extension from the last path segment. */
@@ -129,7 +141,11 @@ function parseRelativePath(
   index: ManifestIndex,
 ): PathIdentity {
   const rootSegs = rootSegmentsFor(type);
-  const all = relativePath.split('/');
+
+  // A workflow or scorer folder is named as a file in its place would be: workflows/a/release/ as workflows/a/release.yaml.
+  const folder = type === 'workflows' || type === 'scorers' ? markerFolderOf(RESOURCE_LAYOUTS[type], relativePath.slice(`${type}/`.length)) : undefined;
+  const all = (folder === undefined ? relativePath : `${type}/${folder}`).split('/');
+
   const rest = all.slice(rootSegs);
 
   if (rest.length <= 1) {
@@ -161,21 +177,21 @@ function parseRelativePath(
 /**
  * The `relations` check (#1552): every relation a rule or doc declares in a
  * `related:` frontmatter block must use one of the four declarable relations
- * and point at an asset that exists on this branch. Targets on the learnings
+ * and point at a resource that exists on this branch. Targets on the learnings
  * branch are shape-checked only, as learnings do not live on this tree.
  */
 async function relationsFindings(resources: ReviewResource[], readText: (p: string) => Promise<string | null>): Promise<Finding[]> {
   const findings: Finding[] = [];
-  const assetPaths = new Set<string>();
+  const resourcePaths = new Set<string>();
 
   for (const resource of resources) {
     if (resource.type === 'rules' || resource.type === 'docs' || resource.type === 'skills' || resource.type === 'wiki') {
-      assetPaths.add(resource.relativePath);
+      resourcePaths.add(resource.relativePath);
     }
   }
 
-  const targetExists = (kind: AssetKind, treePath: string): boolean =>
-    kind === 'learning' || assetPaths.has(treePath);
+  const targetExists = (kind: RelationResourceKind, treePath: string): boolean =>
+    kind === 'learning' || resourcePaths.has(treePath);
 
   for (const resource of resources) {
     if (resource.type !== 'rules' && resource.type !== 'docs') continue;
@@ -208,10 +224,66 @@ async function relationsFindings(resources: ReviewResource[], readText: (p: stri
     const sourceKind = resource.type === 'rules' ? 'rule' : 'doc';
     parseRelatedBlock(rawRelated, sourceKind, resource.relativePath, 'fail', targetExists,
       (severity, message) => findings.push({ level: severity, check: 'relations', path: resource.relativePath, message: `${resource.relativePath}: ${message}` }),
-      'names no team asset on this branch');
+      'names no team resource on this branch');
   }
 
   return findings;
+}
+
+/** What a branch is compared with: the rule folders, as `rules/api-style/`, at the commit it forks from the checkout's HEAD. */
+export interface ReviewBase {
+  readonly ruleFolders: ReadonlySet<string>;
+}
+
+/**
+ * What pull's rules reader says about the branch's rules (#1787): a rule it does not deliver fails, and a note (a
+ * language variant's frontmatter, a directory that became a rule folder) warns. A folder whose `.md` files are now its
+ * own is named only where the branch adds its RULE.md to `base`, as pull names it only when it removes a copy it
+ * delivered; with no base, every such folder is. A replacement of teamai's recall rule that pull refuses fails too.
+ */
+async function ruleFindings(repoDir: string, base: ReviewBase | null): Promise<Finding[]> {
+  const { problems, folderNotes } = await readTeamRules(repoDir);
+  const added = folderNotes.filter((note) => base === null || !base.ruleFolders.has(note.path));
+  // The team's rules/teamai-recall/ is read where the recall rule is, not with the other rules.
+  const { team: recall, strays } = await resolveRecall(undefined, repoDir);
+
+  return [
+    ...[...added, ...problems].map(({ kind, path: at, message }): Finding => ({
+      level: kind === 'invalid' ? 'fail' : 'warn',
+      check: kind === 'invalid' || at.endsWith('/') ? 'structure' : 'format',
+      path: at,
+      message,
+    })),
+    ...recall?.kind === 'refused' ? [{ level: 'fail', check: 'structure', path: recall.folder.path, message: recall.message } satisfies Finding] : [],
+    ...strays.map((message): Finding => ({ level: 'fail', check: 'structure', path: `rules/${RECALL_RULE_NAME}/`, message })),
+  ];
+}
+
+/** What pull's skills reader says about the branch's skills: a directory in a namespace without SKILL.md, or a skill pull cannot read, fails. */
+async function skillFindings(repoDir: string): Promise<Finding[]> {
+  const { notSkills, diagnostics } = await readTeamSkills(repoDir);
+
+  return [
+    ...notSkills.map((dir): Finding => ({
+      level: 'fail',
+      check: 'structure',
+      path: dir,
+      message: `${dir}/ has no SKILL.md directly inside it; a skill must be skills/<namespace>/<name>/SKILL.md.`,
+    })),
+    ...diagnostics.flatMap(({ kind, path: at, message }): Finding[] => (kind === 'invalid' ? [{ level: 'fail', check: 'structure', path: at, message }] : [])),
+  ];
+}
+
+/** Whether `resource` is a rule folder, read through its `RULE.md`: every file in its directory belongs to it. */
+function isRuleFolder(resource: Pick<ReviewResource, 'type' | 'relativePath'>): boolean {
+  return resource.type === 'rules' && path.posix.basename(resource.relativePath) === RESOURCE_LAYOUTS.rules.marker;
+}
+
+/** Whether `resource` is a workflow folder's `WORKFLOW.yaml`, whose folder's other files are its own. */
+function isWorkflowFolder(resource: Pick<ReviewResource, 'type' | 'relativePath'>): boolean {
+  const { workflows } = RESOURCE_LAYOUTS;
+
+  return resource.type === 'workflows' && markerFolderOf(workflows, resource.relativePath.slice(`${workflows.dir}/`.length)) !== undefined;
 }
 
 /** Enumerate the resources on the branch through the same scanners pull uses. */
@@ -223,21 +295,41 @@ async function scanResources(repoDir: string, index: ManifestIndex): Promise<Rev
   const handlerTypes = ['skills', 'rules', 'agents', 'mcp'] as const;
   const isHandlerType = (type: PlaceableType): boolean => handlerTypes.some((handlerType) => handlerType === type);
   const items: Array<{ type: PlaceableType; item: ResourceItem }> = [];
+  // The hook and MCP server folders: each is one resource, all of whose files are its own.
+  const folderPaths = new Set<string>();
 
   for (const type of handlerTypes) {
-    items.push(...(await getHandler(type).scanTeamForPull(teamConfig, localConfig))
-      .map((item) => ({ type, item })));
+    for (const item of await getHandler(type).scanTeamForPull(teamConfig, localConfig)) {
+      // The MCP scan names an mcp.yaml server by its file and a server folder by its directory.
+      if (type === 'mcp' && path.posix.basename(item.relativePath) !== 'mcp.yaml') folderPaths.add(item.sourcePath);
+      items.push({ type, item });
+    }
   }
 
   for (const type of PLACEABLE_TYPES) {
     if (isHandlerType(type)) continue;
     const rootRel = repoRootFor(type);
     const root = path.join(repoDir, ...rootRel.split('/'));
+    const hookFolders = type === 'hooks' ? await hookFolderItems(repoDir) : [];
 
-    for (const file of await listRepoFilesRecursive(root)) {
-      if (type === 'workflows' && !file.endsWith('.yaml')) continue;
+    for (const item of hookFolders) {
+      folderPaths.add(item.sourcePath);
+      items.push({ type, item });
+    }
 
-      if (type === 'scorers' && path.posix.basename(file) === SCORING_FILE) continue;
+    const files = await listRepoFilesRecursive(root);
+    // Every other file of a workflow or scorer folder is its support file, never a resource of its own.
+    const layout = type === 'workflows' || type === 'scorers' ? RESOURCE_LAYOUTS[type] : undefined;
+    const folders = layout ? files.flatMap((file) => markerFolderOf(layout, file) ?? []).map((folder) => `${folder}/`) : [];
+    const isSupportFile = (file: string): boolean => layout !== undefined && markerFolderOf(layout, file) === undefined && folders.some((folder) => file.startsWith(folder));
+
+    for (const file of files) {
+      if (type === 'workflows' && (!file.endsWith('.yaml') || isSupportFile(file))) continue;
+
+      if (type === 'scorers' && (path.posix.basename(file) === SCORING_FILE || isSupportFile(file))) continue;
+
+      // A file of a hook folder is part of the folder, which is one hook.
+      if (hookFolders.some((folder) => `${rootRel}/${file}`.startsWith(`${folder.relativePath}/`))) continue;
 
       if (type === 'hooks') {
         // Hooks are reviewed by entry, the same identity pull's hooks reader
@@ -254,10 +346,12 @@ async function scanResources(repoDir: string, index: ManifestIndex): Promise<Rev
         });
 
         if (path.posix.basename(file) === 'hooks.yaml') {
-          const read = await hooksEntryReader.read(absolutePath, relativePath);
+          // A file that cannot be read has no entries here; placeFindings fails it as pull's reader does.
+          const text = await readEntryFileText(absolutePath, relativePath);
+          const hooks = text.ok && text.text !== null ? parseTeamHooks(text.text) : null;
 
-          if (read !== null && read.ok && read.entries.length > 0) {
-            for (const hook of read.entries) {
+          if (hooks !== null && hooks.length > 0) {
+            for (const hook of hooks) {
               items.push(fileEntry(hook.id));
             }
 
@@ -283,7 +377,9 @@ async function scanResources(repoDir: string, index: ManifestIndex): Promise<Rev
     }
   }
 
-  return items.map(({ type, item }) => {
+  return items.map(({ type, item }): ReviewResource => {
+    const folder = (type === 'skills' && !TeamSkillSource.isFile(item.sourcePath)) || folderPaths.has(item.sourcePath);
+
     // Handler-provided names (MCP server names, skill names) are authoritative;
     // parseRelativePath would overwrite them with the filename stem (e.g. 'mcp'
     // from mcp/<ns>/mcp.yaml), collapsing distinct servers into one identity.
@@ -298,14 +394,90 @@ async function scanResources(repoDir: string, index: ManifestIndex): Promise<Rev
         namespace: item.namespace,
         relativePath: item.relativePath,
         absolutePath: item.sourcePath,
+        folder,
       };
     }
 
-    const { name, namespace } = parseRelativePath(type, item.relativePath, index);
+    // A rule folder is named as the rule file of its name would be: rules/fe/review/ is fe/review.
+    const { name, namespace } = parseRelativePath(type, item.folder ? `rules/${item.name}.md` : item.relativePath, index);
 
-    return { type, name, namespace, relativePath: item.relativePath, absolutePath: item.sourcePath };
+    return { type, name, namespace, relativePath: item.relativePath, absolutePath: item.sourcePath, folder };
   });
 }
+
+/** The hook folders on the branch, at the root and in each namespace, as pull's resolver finds them (#1787). */
+async function hookFolderItems(repoDir: string): Promise<ResourceItem[]> {
+  const places = [null, ...await listDirs(path.join(repoDir, 'hooks'))];
+  const layers = await Promise.all(places.map((namespace) => Resources.layer(RESOURCE_LAYOUTS.hooks, { root: repoDir, namespace })));
+
+  return layers.flatMap(({ items }) => items.flatMap((item): ResourceItem[] => (item.source.kind === 'folder' ? [{
+    type: 'hooks',
+    name: item.name,
+    namespace: item.layer === 'namespace' ? item.namespace : undefined,
+    sourcePath: item.source.full,
+    relativePath: item.source.path.replace(/\/$/, ''),
+  }] : [])));
+}
+
+/** What `placeFindings` says about one type's places, each as the whole sentence a reviewer reads. */
+interface PlaceMessages {
+  /** A place pull's reader refuses, from its reason without the final period. */
+  readonly unreadable: (reason: string) => string;
+  /** One name from two sources of one place. */
+  readonly duplicate: (name: string, first: string, second: string) => string;
+}
+
+/** A check's findings, and the folders pull skips (`hooks/teamai-lint/`), which nothing delivers. */
+interface PullReadFindings {
+  readonly findings: Finding[];
+  readonly skipped: readonly string[];
+}
+
+/**
+ * What stops pull applying one type of the branch's team entries, read as pull reads it at the root and in each
+ * namespace: a file or folder it cannot read, or one name from two of them in the same place (#1787). A folder pull
+ * skips is a warning.
+ */
+async function placeFindings<TEntry, E>(repoDir: string, type: LayeredEntryType<TEntry, E>, messages: PlaceMessages): Promise<PullReadFindings> {
+  const findings: Finding[] = [];
+  const skipped: string[] = [];
+
+  for (const namespace of [null, ...await listDirs(path.join(repoDir, type.layout.dir))]) {
+    const read = await LayeredEntries.readPlace(type, { root: repoDir, namespace });
+
+    if (!read.ok) {
+      findings.push({ level: 'fail', check: 'format', path: read.source, message: messages.unreadable(read.reason.trimEnd().replace(/\.$/, '')) });
+      continue;
+    }
+
+    for (const note of read.notes) {
+      if (note.kind !== 'skipped') continue;
+      findings.push({ level: 'warn', check: 'naming', path: note.path, message: note.message });
+      skipped.push(note.path);
+    }
+
+    const firstSource = new Map<string, string>();
+
+    for (const { item: { name, source: { path: source } } } of read.definitions) {
+      const first = firstSource.get(name);
+
+      if (first === undefined) firstSource.set(name, source);
+      else if (first !== source) findings.push({ level: 'fail', check: 'duplicates', path: source, message: messages.duplicate(name, first, source) });
+    }
+  }
+
+  return { findings, skipped };
+}
+
+const HOOK_PLACE_MESSAGES: PlaceMessages = {
+  unreadable: (reason) => `${reason}; pull leaves every member's team hooks as they are until it is fixed.`,
+  duplicate: (name, first, second) => `hook "${name}" is defined in both ${first} and ${second}, in the same place, so pull leaves every member's team hooks as they are. Keep one of them.`,
+};
+
+const MCP_PLACE_MESSAGES: PlaceMessages = {
+  unreadable: (reason) => `${reason}; pull leaves every member's team MCP servers as they are until it is fixed.`,
+  duplicate: (name, first, second) => `MCP server "${name}" is defined in both ${first} and ${second}, in the same place, so pull leaves every member's team MCP servers as they are. Keep one of them.`,
+};
 
 /**
  * The repo-relative directory a resource type lives under. It is the type name
@@ -410,18 +582,12 @@ function makeTextReader(): (absolutePath: string) => Promise<string | null> {
   };
 }
 
-async function structureFindings(resources: ReviewResource[], index: ManifestIndex): Promise<Finding[]> {
+/** Where each resource sits, and that a skill folder holds its SKILL.md. A folder in `skipped` reaches no member, so where it sits says nothing. */
+async function structureFindings(resources: ReviewResource[], index: ManifestIndex, skipped: readonly string[]): Promise<Finding[]> {
   const findings: Finding[] = [];
 
   for (const resource of resources) {
-    if (resource.type === 'skills' && !await pathExists(path.join(resource.absolutePath, 'SKILL.md'))) {
-      findings.push({
-        level: 'fail',
-        check: 'structure',
-        path: resource.relativePath,
-        message: `${resource.relativePath}/ has no SKILL.md directly inside it; a skill must be skills/<namespace>/<name>/SKILL.md.`,
-      });
-    }
+    if (skipped.some((folder) => `${resource.relativePath}/`.startsWith(folder))) continue;
 
     if (resource.namespace) {
       const axis = NAMESPACE_AXIS[resource.type];
@@ -499,7 +665,7 @@ const FrontmatterTextSchema = z.string().optional().catch(undefined);
 /** The `name` a resource declares in its frontmatter/YAML, or null when it declares none. */
 async function frontmatterName(resource: ReviewResource, readText: (p: string) => Promise<string | null>): Promise<string | null> {
   if (resource.type === 'skills') {
-    const content = await readText(path.join(resource.absolutePath, 'SKILL.md'));
+    const content = await readText(TeamSkillSource.skillMd(resource.absolutePath));
 
     if (content === null) return null;
     const name = FrontmatterTextSchema.parse(splitFrontmatter(content).data['name']);
@@ -535,9 +701,11 @@ async function formatFindings(resources: ReviewResource[], readText: (p: string)
 
   for (const resource of resources) {
     if (resource.type === 'skills') {
-      const content = await readText(path.join(resource.absolutePath, 'SKILL.md'));
+      const content = await readText(TeamSkillSource.skillMd(resource.absolutePath));
 
       if (content === null) continue;
+      // The file pull reads: a skill kept as one file is that file.
+      const skillMd = TeamSkillSource.isFile(resource.relativePath) ? resource.relativePath : `${resource.relativePath}/SKILL.md`;
       const { data, valid, raw } = splitFrontmatter(content);
 
       if (raw === '') {
@@ -545,7 +713,7 @@ async function formatFindings(resources: ReviewResource[], readText: (p: string)
           level: 'fail',
           check: 'format',
           path: resource.relativePath,
-          message: `${resource.relativePath}/SKILL.md has no YAML frontmatter; pull relies on it for the skill's name and description.`,
+          message: `${skillMd} has no YAML frontmatter; pull relies on it for the skill's name and description.`,
         });
         continue;
       }
@@ -555,7 +723,7 @@ async function formatFindings(resources: ReviewResource[], readText: (p: string)
           level: 'warn',
           check: 'format',
           path: resource.relativePath,
-          message: `${resource.relativePath}/SKILL.md has a frontmatter block that does not parse as a YAML mapping.`,
+          message: `${skillMd} has a frontmatter block that does not parse as a YAML mapping.`,
         });
       }
 
@@ -566,8 +734,9 @@ async function formatFindings(resources: ReviewResource[], readText: (p: string)
           level: 'warn',
           check: 'format',
           path: resource.relativePath,
-          message: `${resource.relativePath}/SKILL.md has the name "${name}"; the Agent Skills format allows 1 to 64 lowercase letters, `
-            + 'digits and hyphens, with no leading, trailing or doubled hyphen. Rename the skill directory and its name together.',
+          message: `${skillMd} has the name "${name}"; the Agent Skills format allows 1 to 64 lowercase letters, `
+            + 'digits and hyphens, with no leading, trailing or doubled hyphen. '
+            + (TeamSkillSource.isFile(resource.relativePath) ? 'Rename the skill file and its name together.' : 'Rename the skill directory and its name together.'),
         });
       }
 
@@ -579,7 +748,7 @@ async function formatFindings(resources: ReviewResource[], readText: (p: string)
           level: 'warn',
           check: 'format',
           path: resource.relativePath,
-          message: `${resource.relativePath}/SKILL.md has a "description" of ${descriptionLength} characters; `
+          message: `${skillMd} has a "description" of ${descriptionLength} characters; `
             + `the Agent Skills format allows ${AGENT_SKILLS_DESCRIPTION_MAX}.`,
         });
       }
@@ -589,14 +758,14 @@ async function formatFindings(resources: ReviewResource[], readText: (p: string)
           level: 'warn',
           check: 'format',
           path: resource.relativePath,
-          message: `${resource.relativePath}/SKILL.md has no frontmatter "description"; say when the skill should be used.`,
+          message: `${skillMd} has no frontmatter "description"; say when the skill should be used.`,
         });
       } else if (description.trim().length < 15) {
         findings.push({
           level: 'warn',
           check: 'format',
           path: resource.relativePath,
-          message: `${resource.relativePath}/SKILL.md has a "description" too short to explain when to use the skill.`,
+          message: `${skillMd} has a "description" too short to explain when to use the skill.`,
         });
       }
     }
@@ -688,12 +857,23 @@ async function filesUnder(relativeDir: string, absoluteDir: string): Promise<Arr
   }));
 }
 
+/** Each replacement of a default hook that pull refuses, with what pull prints about it. */
+async function defaultHookFindings(repoDir: string): Promise<Finding[]> {
+  return (await defaultHookRefusals(repoDir)).flatMap(({ path: folderPath, messages }) => messages.map((message): Finding => ({ level: 'fail', check: 'structure', path: folderPath, message })));
+}
+
 async function leakFindings(repoDir: string, resources: ReviewResource[], readText: (p: string) => Promise<string | null>): Promise<Finding[]> {
   const files = [
-    ...(await Promise.all(resources.map((resource) => resource.type === 'skills'
-      ? filesUnder(resource.relativePath, resource.absolutePath)
-      : [{ relativePath: resource.relativePath, absolutePath: resource.absolutePath }]))).flat(),
+    ...(await Promise.all(resources.map((resource) => {
+      if (resource.folder) return filesUnder(resource.relativePath, resource.absolutePath);
+
+      return isRuleFolder(resource) || isWorkflowFolder(resource)
+        ? filesUnder(path.posix.dirname(resource.relativePath), path.dirname(resource.absolutePath))
+        : [{ relativePath: resource.relativePath, absolutePath: resource.absolutePath }];
+    }))).flat(),
     ...await filesUnder('scorers', path.join(repoDir, 'scorers')),
+    // The team's replacement of the recall rule is not one of the rules read above, and pull delivers its text to every member.
+    ...await filesUnder(`rules/${RECALL_RULE_NAME}`, path.join(repoDir, 'rules', RECALL_RULE_NAME)),
   ];
 
   const findings: Finding[] = [];
@@ -753,8 +933,9 @@ async function scannableSkillFiles(resources: ReviewResource[], readText: (p: st
   for (const skill of resources) {
     if (skill.type !== 'skills') continue;
 
-    const listed = (await filesUnder(skill.relativePath, skill.absolutePath))
-      .sort((a, b) => (a.relativePath < b.relativePath ? -1 : 1));
+    const listed = skill.folder
+      ? (await filesUnder(skill.relativePath, skill.absolutePath)).sort((a, b) => (a.relativePath < b.relativePath ? -1 : 1))
+      : [{ relativePath: skill.relativePath, absolutePath: skill.absolutePath }];
 
     for (const file of listed) {
       const content = await readText(file.absolutePath);
@@ -791,6 +972,13 @@ async function linkTargetState(root: string, segments: string[], mustBeDirectory
   return 'copied';
 }
 
+/** `linkTargetState` in the skill directory pull delivers `skill` as: a skill kept as one file delivers only its SKILL.md. */
+async function skillEntryState(skill: ReviewResource, segments: string[], mustBeDirectory: boolean): Promise<'copied' | 'missing' | 'skipped'> {
+  if (skill.folder) return linkTargetState(skill.absolutePath, segments, mustBeDirectory);
+
+  return segments.length === 0 || (segments.length === 1 && segments[0] === 'SKILL.md' && !mustBeDirectory) ? 'copied' : 'missing';
+}
+
 /**
  * Links between the files of a skill, read where pull delivers it: each skill on
  * its own as `<skills>/<name>/`, namespaces flattened. A link that leaves the
@@ -818,7 +1006,7 @@ async function skillLinkFindings(files: SkillFile[], resources: ReviewResource[]
       const segments = resolved === '.' ? [] : resolved.split('/');
 
       if (segments[0] !== '..') {
-        reportLinkTarget(await linkTargetState(file.skill.absolutePath, segments, mustBeDirectory), ', which is not in the skill.', finding);
+        reportLinkTarget(await skillEntryState(file.skill, segments, mustBeDirectory), ', which is not in the skill.', finding);
         continue;
       }
 
@@ -831,7 +1019,7 @@ async function skillLinkFindings(files: SkillFile[], resources: ReviewResource[]
         continue;
       }
 
-      const states = await Promise.all(siblings.map((sibling) => linkTargetState(sibling.absolutePath, inSkill, mustBeDirectory)));
+      const states = await Promise.all(siblings.map((sibling) => skillEntryState(sibling, inSkill, mustBeDirectory)));
       const state = states.includes('copied') ? 'copied' : states.includes('skipped') ? 'skipped' : 'missing';
 
       if (state === 'copied' && skillName !== file.skill.name) {
@@ -1159,7 +1347,7 @@ function reviewTreeConfig(repoDir: string, dataHome: string): LocalConfig {
  * cache. A workflow file any selection's pull rejects is one finding per message, however many selections receive it.
  * A scorer is missing when no selection receives a valid scorer of that name: one selection's scorer may be another's gap.
  */
-async function workflowFindings(repoDir: string, received: readonly Received[]): Promise<Finding[]> {
+async function workflowFindings(repoDir: string, received: readonly Received[]): Promise<PullReadFindings> {
   const dataHome = await fse.mkdtemp(path.join(os.tmpdir(), 'teamai-review-workflows-'));
   const wasSilent = isSilent();
   setSilent(true);
@@ -1192,7 +1380,7 @@ async function workflowFindings(repoDir: string, received: readonly Received[]):
       if (!unknownScorers.has(key)) unknownScorers.set(key, { level: 'fail', check: 'workflows', path: unknown.file, message });
     }
 
-    return [
+    const findings: Finding[] = [
       ...result.scorers.invalid.map((diagnostic): Finding => ({
         level: 'fail',
         check: 'scorers',
@@ -1201,6 +1389,9 @@ async function workflowFindings(repoDir: string, received: readonly Received[]):
       })),
       ...invalid.values(),
       ...unknownScorers.values(),
+      // Every namespace is read here, and a skip depends only on the folder's name, so no selection adds one.
+      ...result.skipped.map(({ path: skippedPath, message }): Finding => ({ level: 'warn', check: 'naming', path: skippedPath, message })),
+      ...result.strays.map(({ path: strayPath, message }): Finding => ({ level: 'fail', check: 'structure', path: strayPath, message })),
       // Each still starts by name; the alias starts nothing, or another workflow.
       ...result.aliasConflicts.map((diagnostic): Finding => ({
         level: 'fail',
@@ -1210,6 +1401,8 @@ async function workflowFindings(repoDir: string, received: readonly Received[]):
       })),
       ...await newerWorkflowKeyFindings(repoDir),
     ];
+
+    return { findings, skipped: result.skipped.map(({ path: skippedPath }) => skippedPath) };
   } finally {
     setSilent(wasSilent);
     await fse.remove(dataHome);
@@ -1222,7 +1415,9 @@ async function workflowFindings(repoDir: string, received: readonly Received[]):
  */
 async function newerWorkflowKeyFindings(repoDir: string): Promise<Finding[]> {
   const findings: Finding[] = [];
-  const files = (await listRepoFilesRecursive(path.join(repoDir, 'workflows'))).filter((file) => file.endsWith('.yaml')).sort();
+
+  const files = (await listRepoFilesRecursive(path.join(repoDir, 'workflows')))
+    .filter((file) => file.endsWith('.yaml')).sort();
 
   for (const file of files) {
     const relativePath = `workflows/${file}`;
@@ -1279,8 +1474,12 @@ function stepsWithRole(steps: readonly WorkflowStep[], prefix: string): string[]
 
 /** Every `scorers/scoring.yaml` and `scorers/<dir>/scoring.yaml` of the branch, active for anyone or not: what it cannot parse, a key or value it ignores, and an isolation teamai does not know. */
 async function scoringSettingsFindings(repoDir: string, readText: (p: string) => Promise<string | null>): Promise<Finding[]> {
-  const dirs = (await fse.readdir(path.join(repoDir, 'scorers'), { withFileTypes: true }).catch(() => []))
-    .filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+  const entries = (await fse.readdir(path.join(repoDir, 'scorers'), { withFileTypes: true }).catch(() => [])).filter((entry) => entry.isDirectory());
+  const dirs: string[] = [];
+
+  // A scorer folder holds no settings: a scoring.yaml in it is one of its files.
+  for (const { name } of entries) if (!await holdsMarker(path.join(repoDir, 'scorers', name), RESOURCE_LAYOUTS.scorers.marker)) dirs.push(name);
+  dirs.sort();
 
   const findings: Finding[] = [];
 
@@ -1460,9 +1659,10 @@ function valueCause(aliases: ModelAliases, model: string, tools?: readonly ToolN
 }
 
 /** Why `spec` gives none of its target tools a model, as pull resolves it: a tool's extras model first. */
-function agentCause(aliases: ModelAliases, spec: AgentSpec): string | undefined {
+function agentCause(aliases: ModelAliases, spec: AgentSpec, scope: Scope): string | undefined {
   const tools = spec.targets ?? AGENT_TOOLS;
-  const resolutions = tools.map((tool) => resolveAgentModel(aliases, spec, tool));
+  // The review reads no team or member config, so the shipped paths and no tool roots stand in for theirs.
+  const resolutions = tools.map((tool) => resolveAgentModel(aliases, spec, tool, { scope, toolPaths: DEFAULT_TOOL_PATHS, toolRoots: {} }));
 
   if (resolutions.some((resolution) => resolution.ok && resolution.model !== undefined)) return undefined;
 
@@ -1522,7 +1722,7 @@ async function modelFindings(resources: ReviewResource[], readText: (p: string) 
 
   for (const { resource, spec } of agents) {
     if (spec.model === undefined) continue;
-    const cause = unmapped(readable.filter((context) => receives(context, resource.namespace)), (context) => agentCause(context.aliases, spec));
+    const cause = unmapped(readable.filter((context) => receives(context, resource.namespace)), (context) => agentCause(context.aliases, spec, context.config.scope));
 
     if (cause) fail(resource.relativePath, `Agent "${spec.name}" asks for model alias "${spec.model}", which ${cause}. Add one, or remove model from the agent.`);
   }
@@ -1581,8 +1781,8 @@ async function modelFindings(resources: ReviewResource[], readText: (p: string) 
 
 // ─── Engine ──────────────────────────────────────────────────────────────────
 
-/** Every check, in the order the reporter listed them. */
-export async function reviewBranchDir(branch: string, repoDir: string): Promise<BranchReview> {
+/** Every check, in the order the reporter listed them; `base` is what the branch is compared with, when known. */
+export async function reviewBranchDir(branch: string, repoDir: string, base: ReviewBase | null = null): Promise<BranchReview> {
   const [roles, projects] = await Promise.all([
     loadRolesManifestIfPresent(repoDir),
     loadProjectsManifest(repoDir),
@@ -1597,16 +1797,25 @@ export async function reviewBranchDir(branch: string, repoDir: string): Promise<
 
   for (const context of await modelContexts(repoDir, roles, projects)) received.set(context, await receivedDefinitions(context.config));
 
+  const hooks = await placeFindings(repoDir, TEAM_HOOK_ENTRIES, HOOK_PLACE_MESSAGES);
+  const mcp = await placeFindings(repoDir, TEAM_MCP_ENTRIES, MCP_PLACE_MESSAGES);
+  const workflows = await workflowFindings(repoDir, [...received.values()]);
+
   const findings: Finding[] = [
-    ...await structureFindings(resources, index),
+    ...await ruleFindings(repoDir, base),
+    ...await skillFindings(repoDir),
+    ...await structureFindings(resources, index, [...hooks.skipped, ...mcp.skipped, ...workflows.skipped]),
     ...await namingFindings(resources, readText),
     ...await duplicateFindings(resources, index),
     ...await skillLinkFindings(skillFiles, resources),
     ...await formatFindings(resources, readText),
+    ...hooks.findings,
+    ...await defaultHookFindings(repoDir),
+    ...mcp.findings,
     ...await relationsFindings(resources, readText),
     ...pipedInstallFindings(skillFiles),
     ...await leakFindings(repoDir, resources, readText),
-    ...await workflowFindings(repoDir, [...received.values()]),
+    ...workflows.findings,
     ...await scoringSettingsFindings(repoDir, readText),
     ...await sessionsFindings(repoDir, readText),
     ...await modelFindings(resources, readText, received),
@@ -1642,16 +1851,30 @@ export async function resolveBranchRef(repoPath: string, branch: string): Promis
   return null;
 }
 
+/** The rule folders at the commit `ref` forks from the checkout's HEAD, or null when the two share no commit. */
+async function reviewBase(repoPath: string, ref: string): Promise<ReviewBase | null> {
+  const fork = await getMergeBase(repoPath, 'HEAD', ref);
+
+  if (fork === null) return null;
+  const files = await listTreeAtRev(repoPath, fork, RESOURCE_LAYOUTS.rules.dir);
+
+  return { ruleFolders: new Set(files.flatMap(({ path: file }) => (path.posix.basename(file) === RESOURCE_LAYOUTS.rules.marker ? [`${path.posix.dirname(file)}/`] : []))) };
+}
+
 /**
  * Copy the branch's resource roots out of git's object store into `destDir`.
  * Nothing is checked out into the team repo, so this leaves it untouched.
  */
 export async function materializeRef(repoPath: string, ref: string, destDir: string): Promise<number> {
   let written = 0;
+  const linked: string[] = [];
 
-  for (const root of READ_ROOTS) {
+  // A link names a path of the team repo, which pull reads whole: copy what a link names outside these roots too.
+  const copy = async (root: string): Promise<void> => {
     for (const entry of await listTreeAtRev(repoPath, ref, root)) {
-      const content = await getFileContentAtRev(repoPath, ref, entry.path);
+      // `./`: ls-tree lists paths relative to the directory git runs in, which
+      // in self mode is `.teamai/` inside the business repo, not its root.
+      const content = await getFileContentAtRev(repoPath, ref, `./${entry.path}`);
 
       if (content === null) continue;
       const dest = path.join(destDir, ...entry.path.split('/'));
@@ -1660,12 +1883,25 @@ export async function materializeRef(repoPath: string, ref: string, destDir: str
       if (entry.mode === '120000') {
         const target = content.toString('utf8');
         await fse.symlink(target, dest);
+        linked.push(path.posix.join(path.posix.dirname(entry.path), target));
       } else {
         await writeFile(dest, content);
       }
 
       written++;
     }
+  };
+
+  const copied = [...READ_ROOTS];
+  const holds = (root: string, target: string): boolean => target === root || target.startsWith(`${root}/`);
+
+  for (const root of READ_ROOTS) await copy(root);
+
+  for (const target of linked) {
+    // Only a path inside the repo, and only once: a link out of it, or to its root, names nothing pull has more of.
+    if (path.posix.isAbsolute(target) || target === '.' || target === '..' || target.startsWith('../') || copied.some((root) => holds(root, target))) continue;
+    copied.push(target);
+    await copy(target);
   }
 
   return written;
@@ -1732,7 +1968,7 @@ export async function reviewBranchCmd(options: ReviewBranchOptions): Promise<voi
 
   try {
     await materializeRef(repoPath, ref, destDir);
-    review = await reviewBranchDir(options.branch, destDir);
+    review = await reviewBranchDir(options.branch, destDir, await reviewBase(repoPath, ref));
   } finally {
     await fse.remove(destDir).catch(() => undefined);
   }

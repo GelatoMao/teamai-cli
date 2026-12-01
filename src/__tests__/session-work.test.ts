@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { z } from 'zod';
 
 const mocks = vi.hoisted(() => ({ home: '' }));
 vi.mock('node:os', async (importOriginal) => {
@@ -12,19 +11,16 @@ vi.mock('node:os', async (importOriginal) => {
 
 import type { RunMode } from '../launch-context.js';
 import type { LocalConfig } from '../types.js';
-import { AttemptStore } from '../scorers/attempts.js';
-import { acquireLock, releaseLock } from '../update.js';
-import { parseLeaseRef } from '../scorers/entry.js';
-import { parseScoreLabels } from '../scorers/label.js';
 import { syncScorerDefinitions } from '../scorers/cache.js';
-import { encodeCwdClaude } from '../session-flow/fs.js';
-import type { Session } from '../session-flow/ir.js';
-import { judgeSession } from '../session-flow/session-work.js';
-import { redact } from '../utils/redact.js';
-import { scoreSession } from '../session-flow/scoring.js';
+import { encodeCwdClaude } from '@teamai/tool-core/sessions/fs';
+import { FinishedSessions } from '../session-flow/finished-sessions.js';
+import type { Session } from '@teamai/tool-core/sessions/ir';
+import { judgeSession, writeSessionEvidence } from '../session-flow/session-work.js';
+import type { ArchivedEvidence } from '../session-flow/session-evidence.js';
+import { parseScorer } from '../scorers/definition.js';
+import type { Rubrics } from '../scorers/evidence.js';
+import { redact } from '@teamai/shared/redact';
 import { AGENT_SESSION_ENV } from '../utils/session-id.js';
-import { nextJudgeLease, runJudgeLease, submitJudgeLease, type JudgeRequest } from '../workflow/scoring.js';
-import type { WorkflowEnvelope } from '../workflow/types.js';
 
 const scorer = (frontmatter: string) => `---
 labels:
@@ -40,10 +36,6 @@ const SESSION = '7c1e0000-0000-4000-8000-000000000002';
 // Local noon, so a few hours either side stay on the same local day in every time zone.
 const NOW = new Date(2026, 9, 25, 12).toISOString();
 const HOUR = 60 * 60 * 1000;
-const at = (ms: number) => new Date(Date.parse(NOW) + ms).toISOString();
-
-const driver = { kind: 't3', machine: 'm1', workspace: '/w' };
-const request = (overrides: Partial<JudgeRequest> = {}): JudgeRequest => ({ driver, judge: { isolation: 'verified', tools: ['claude'] }, running: [], ...overrides });
 
 let root = '';
 beforeEach(() => {
@@ -59,19 +51,6 @@ afterEach(() => {
   vi.restoreAllMocks();
   fs.rmSync(root, { recursive: true, force: true });
 });
-
-function data(envelope: WorkflowEnvelope): Record<string, unknown> {
-  if ('error' in envelope) throw new Error(`${envelope.error.code}: ${envelope.error.message}`);
-  return envelope.data;
-}
-
-function errorOf(envelope: WorkflowEnvelope): { code: string; message: string } {
-  if (!('error' in envelope)) throw new Error(`expected an error, got ${JSON.stringify(envelope.data)}`);
-  return envelope.error;
-}
-
-const LeaseSchema = z.object({ ref: z.string() }).passthrough();
-const leaseOf = (envelope: WorkflowEnvelope) => LeaseSchema.parse(data(envelope).lease);
 
 const line = (record: unknown): string => `${JSON.stringify(record)}\n`;
 
@@ -95,282 +74,54 @@ function plantSession(sessionId: string, idleFor = 7 * HOUR, runMode?: RunMode):
     capturedAt: '2026-10-20T10:00:00.000Z', ...(runMode ? { runMode } : {}), agent: { v: 1, tool: { name: 'claude' }, teamai: '1.0.0', driver: 'session' }, sessionFile: file }));
 }
 
-/** A user scope with `scoring` in its `config.yaml`, `scorerText` cached, and session `SESSION` captured in `runMode` `idleFor` ago. */
-async function fixture({ scorerText = SESSION_SCORER, scoring = { sessions: true }, idleFor = 7 * HOUR, runMode }: {
-  scorerText?: string;
-  scoring?: LocalConfig['scoring'];
-  idleFor?: number;
-  runMode?: RunMode;
-} = {}): Promise<LocalConfig> {
-  const knowledge = path.join(root, 'knowledge');
-  fs.mkdirSync(path.join(knowledge, 'scorers'), { recursive: true });
-  fs.writeFileSync(path.join(knowledge, 'scorers', 'quality.md'), scorerText);
-  const config: LocalConfig = {
-    repo: { localPath: knowledge, remote: 'local', kind: 'self' },
-    username: 'tester', scope: 'user', additionalRoles: [], dataHome: path.join(root, 'data'), scoring,
-  };
-  await syncScorerDefinitions(config);
-  plantSession(SESSION, idleFor, runMode);
-  return config;
+/** The scorers `teamai session list --finished` would judge session `SESSION` of `config` with. */
+async function scorersOf(config: LocalConfig): Promise<string[]> {
+  const listed = await FinishedSessions.list({}, { env: process.env, current: config, now: NOW });
+  if (!listed.ok) throw new Error(`${listed.code}: ${listed.message}`);
+  return listed.list.flatMap((item) => (item.session === SESSION ? item.scorers : []));
 }
 
-/** A Claude judge on PATH that answers `{ label: answer }`, or with `answer: undefined` exits 1 without one. */
-function fakeClaude(answer: string | undefined): void {
-  const bin = path.join(root, 'bin');
-  fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
-if (process.argv.includes('--version')) { console.log('2.1.308 (Claude Code)'); process.exit(); }
-${answer === undefined ? 'process.exit(1);' : ''}
-process.stdin.resume(); process.stdin.on('end', () => {
-console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'm1' }));
-console.log(JSON.stringify({ type: 'result', structured_output: { label: ${JSON.stringify(answer)}, reasoning: 'the reasoning' } }));
-});\n`, { mode: 0o755 });
-  vi.stubEnv('PATH', `${bin}${path.delimiter}${process.env.PATH ?? ''}`);
-}
+describe('a finished session of a namespace scorer', () => {
+  const ROLES = 'version: 1\nroles:\n  - id: dev\n    resources: { knowledge: [], skills: [] }\n  - id: ops\n    resources: { knowledge: [], skills: [], scorers: [ops] }\n';
 
-async function attemptOf(config: LocalConfig, ref: string) {
-  const key = parseLeaseRef(ref);
-  return key && AttemptStore.get(config, key.entry, key.attempt);
-}
+  /** A member of role ops whose team keeps the session scorer in the ops namespace, with `SESSION` captured once per selection. */
+  async function namespaced(...selections: Array<Record<string, unknown> | undefined>): Promise<LocalConfig> {
+    const knowledge = path.join(root, 'knowledge');
+    fs.mkdirSync(path.join(knowledge, 'scorers', 'ops'), { recursive: true });
+    fs.mkdirSync(path.join(knowledge, 'manifest'), { recursive: true });
+    fs.writeFileSync(path.join(knowledge, 'manifest', 'roles.yaml'), ROLES);
+    fs.writeFileSync(path.join(knowledge, 'scorers', 'ops', 'quality.md'), SESSION_SCORER);
+    const config: LocalConfig = {
+      repo: { localPath: knowledge, remote: 'local', kind: 'self' },
+      username: 'tester', scope: 'user', primaryRole: 'ops', additionalRoles: [], dataHome: path.join(root, 'data'), scoring: { sessions: true },
+    };
+    await syncScorerDefinitions(config);
+    plantSession(SESSION);
+    const dir = path.join(root, 'data', 'sessions', 'captures', 'claude-code', SESSION);
+    const sessionFile = path.join(mocks.home, '.claude', 'projects', encodeCwdClaude(path.join(root, 'app')), `${SESSION}.jsonl`);
+    fs.rmSync(dir, { recursive: true });
+    fs.mkdirSync(dir);
+    for (const [index, selection] of selections.entries()) {
+      const captureId = `0b6f2a52-5d7e-4c7e-9a43-6a3c1d0e2f1${index}`;
+      const team = selection && { revision: 'a'.repeat(40), localChanges: false, selection: { scope: 'user', additionalRoles: [], ...selection } };
+      fs.writeFileSync(path.join(dir, `${captureId}.json`), JSON.stringify({ captureId, platform: 'claude-code', sessionId: SESSION, capturedAt: `2026-10-20T10:00:1${index}.000Z`,
+        agent: { v: 1, tool: { name: 'claude' }, ...(team ? { team } : {}), teamai: '1.0.0', driver: 'session' }, sessionFile }));
+    }
+    return config;
+  }
 
-const IDLE = { idle: { open: 0, leased: 0 } };
-
-describe('a finished session as judge work', () => {
-  it('is leased to be submitted from the data home, and the submit keeps a session label with its agent, skills and first prompt', async () => {
-    const config = await fixture();
-
-    const lease = leaseOf(await nextJudgeLease(config, request(), NOW));
-    expect(lease).toMatchObject({ source: 'session', scorer: 'quality', subject: { platform: 'claude-code', sessionId: SESSION }, cwd: path.join(root, 'data') });
-    expect(fs.readFileSync(String(lease.prompt), 'utf8')).toContain('Add retries to the client');
-
-    const labelled = data(await submitJudgeLease(config, lease.ref, { driver, outcome: 'success', answer: { label: 'good', reasoning: 'r' } }, NOW));
-    expect(labelled).toMatchObject({ label: { scorer: 'quality', subject: { platform: 'claude-code', sessionId: SESSION }, label: 'good', passed: true } });
-    const [label] = parseScoreLabels(fs.readFileSync(path.join(root, 'data', 'scores', 'labels.jsonl'), 'utf8'));
-    expect(label).toMatchObject({ source: 'session', subject: { platform: 'claude-code', sessionId: SESSION }, used: { skills: [] }, agent: { tool: { name: 'claude' } } });
-    expect(fs.readFileSync(String(z.object({ label: z.object({ reasoning: z.string() }) }).parse(labelled).label.reasoning), 'utf8')).toContain('Add retries to the client');
-    expect(data(await nextJudgeLease(config, request(), NOW))).toEqual(IDLE);
+  it('judges a session whose captures all had the namespace active', async () => {
+    const config = await namespaced({ primaryRole: 'ops' }, { primaryRole: 'ops' });
+    expect(await scorersOf(config)).toEqual(['quality']);
   });
 
   it.each([
-    ['config.yaml does not set scoring.sessions', { scoring: {} }],
-    ['no scorer sets sessions: true', { scorerText: scorer('samplingRate: 100\n') }],
-    ['the scorer samples no session', { scorerText: scorer('samplingRate: 0\nsessions: true\n') }],
-    ['something happened in the session within six hours', { idleFor: 5 * HOUR }],
-  ])('is not handed out when %s', async (_, options) => {
-    const config = await fixture(options);
-    expect(data(await nextJudgeLease(config, request(), NOW))).toEqual(IDLE);
-  });
-
-  it('is not handed out when it ran unattended and no drain reached it, however long it has been idle', async () => {
-    const config = await fixture({ scoring: {}, runMode: 'unattended', idleFor: 30 * HOUR });
-    expect(data(await nextJudgeLease(config, request(), NOW))).toEqual(IDLE);
-  });
-
-  it('is not opened again once its lease is released', async () => {
-    const config = await fixture();
-    const lease = leaseOf(await nextJudgeLease(config, request(), NOW));
-    data(await submitJudgeLease(config, lease.ref, { driver, outcome: 'released' }, NOW));
-
-    expect(data(await nextJudgeLease(config, request(), at(HOUR)))).toEqual(IDLE);
-  });
-
-  it('is left leased when the driver leaves it out of running, and not handed back', async () => {
-    const config = await fixture();
-    const lease = leaseOf(await nextJudgeLease(config, request(), NOW));
-
-    expect(data(await nextJudgeLease(config, request(), at(60_000)))).toEqual({ idle: { open: 0, leased: 1 } });
-    expect(await attemptOf(config, lease.ref)).toMatchObject({ status: 'leased' });
-  });
-
-  it('accepts a late submit while no judge has labelled the session since', async () => {
-    const config = await fixture();
-    const lease = leaseOf(await nextJudgeLease(config, request(), NOW));
-
-    expect(data(await submitJudgeLease(config, lease.ref, { driver, outcome: 'success', answer: { label: 'bad', reasoning: 'r' } }, at(HOUR))))
-      .toMatchObject({ label: { label: 'bad' } });
-  });
-
-  it('refuses a late submit once teamai score --session has labelled the session with the same rubric', async () => {
-    const config = await fixture();
-    const lease = leaseOf(await nextJudgeLease(config, request(), NOW));
-    fakeClaude('good');
-    data(await scoreSession(config, { session: SESSION, source: 'claude-code', scorers: ['quality'] }, at(HOUR)));
-
-    expect(errorOf(await submitJudgeLease(config, lease.ref, { driver, outcome: 'success', answer: { label: 'bad', reasoning: 'r' } }, at(2 * HOUR))))
-      .toMatchObject({ code: 'lease_expired' });
-  });
-
-  it('closes when the local judge fails, so it is not judged again', async () => {
-    const config = await fixture();
-    fakeClaude(undefined);
-    const lease = leaseOf(await nextJudgeLease(config, request(), NOW));
-
-    expect(errorOf(await runJudgeLease(config, lease.ref, { driver }, { clock: () => NOW }))).toMatchObject({ code: 'judge_failed', message: expect.stringContaining('not judged again') });
-    expect(await attemptOf(config, lease.ref)).toMatchObject({ status: 'failed', code: 'judge_failed' });
-    expect(data(await nextJudgeLease(config, request(), at(HOUR)))).toEqual(IDLE);
-  });
-
-  it('starts one local judge however often score --lease runs on the lease', async () => {
-    const config = await fixture();
-    fakeClaude('good');
-    const claude = path.join(root, 'bin', 'claude');
-    fs.writeFileSync(claude, fs.readFileSync(claude, 'utf8').replace('process.stdin.resume();', `require('fs').appendFileSync(${JSON.stringify(path.join(root, 'calls'))}, 'x'); process.stdin.resume();`));
-    const lease = leaseOf(await nextJudgeLease(config, request(), NOW));
-
-    const results = await Promise.all([runJudgeLease(config, lease.ref, { driver }, { clock: () => NOW }), runJudgeLease(config, lease.ref, { driver }, { clock: () => NOW })]);
-
-    expect(fs.readFileSync(path.join(root, 'calls'), 'utf8')).toBe('x');
-    expect(results.filter((result) => 'error' in result).map(errorOf)).toMatchObject([{ code: 'lease_judging' }]);
-    expect(errorOf(await runJudgeLease(config, lease.ref, { driver }, { clock: () => NOW }))).toMatchObject({ code: 'lease_settled' });
-  });
-
-  it('keeps the local judge\'s answer while another process holds the attempts lock for a while', async () => {
-    const config = await fixture();
-    fakeClaude('good');
-    const lease = leaseOf(await nextJudgeLease(config, request(), NOW));
-    const lock = path.join(root, 'data', 'scores', 'attempts.lock');
-    expect(await acquireLock(lock)).toBe(true);
-    const held = new Promise((resolve) => setTimeout(resolve, 1500)).then(() => releaseLock(lock));
-
-    const judged = await runJudgeLease(config, lease.ref, { driver }, { clock: () => NOW });
-    await held;
-
-    expect(data(judged)).toMatchObject({ label: { label: 'good' } });
-  });
-
-  it('closes as evidence_empty when its session file can no longer be read', async () => {
-    const config = await fixture();
-    fs.writeFileSync(path.join(mocks.home, '.claude', 'projects', encodeCwdClaude(path.join(root, 'app')), `${SESSION}.jsonl`), '');
-    const idleSince = new Date(Date.parse(NOW) - 7 * HOUR);
-    fs.utimesSync(path.join(mocks.home, '.claude', 'projects', encodeCwdClaude(path.join(root, 'app')), `${SESSION}.jsonl`), idleSince, idleSince);
-
-    expect(data(await nextJudgeLease(config, request(), NOW))).toMatchObject({ ...IDLE, closed: [{ code: 'evidence_empty' }] });
-    expect(data(await nextJudgeLease(config, request(), at(HOUR)))).toEqual(IDLE);
-  });
-
-  it('stops leasing for the local day once the daily limit is reached, counting a session that could not be read', async () => {
-    const config = await fixture({ scoring: { sessions: true, daily_limit: 1 } });
-    const OTHER = '7c1e0000-0000-4000-8000-000000000003';
-    plantSession(OTHER, 8 * HOUR);
-    fs.writeFileSync(path.join(mocks.home, '.claude', 'projects', encodeCwdClaude(path.join(root, 'app')), `${OTHER}.jsonl`), '');
-    const idleSince = new Date(Date.parse(NOW) - 8 * HOUR);
-    fs.utimesSync(path.join(mocks.home, '.claude', 'projects', encodeCwdClaude(path.join(root, 'app')), `${OTHER}.jsonl`), idleSince, idleSince);
-
-    expect(data(await nextJudgeLease(config, request(), NOW))).toEqual({ ...IDLE, closed: [{ ref: expect.any(String), code: 'evidence_empty' }] });
-    expect(data(await nextJudgeLease(config, request(), at(HOUR)))).toEqual(IDLE);
-    expect(leaseOf(await nextJudgeLease(config, request(), at(24 * HOUR)))).toMatchObject({ subject: { sessionId: SESSION } });
-  });
-
-  it('stays closed after a lease its driver never settled lapses, and that launch still counts for the day', async () => {
-    const config = await fixture({ scoring: { sessions: true, daily_limit: 1 } });
-    const OTHER = '7c1e0000-0000-4000-8000-000000000003';
-    plantSession(OTHER, 8 * HOUR);
-    expect(leaseOf(await nextJudgeLease(config, request(), NOW))).toMatchObject({ subject: { sessionId: OTHER } });
-
-    expect(data(await nextJudgeLease(config, request(), at(HOUR)))).toEqual(IDLE);
-    expect(leaseOf(await nextJudgeLease(config, request(), at(24 * HOUR)))).toMatchObject({ subject: { sessionId: SESSION } });
-  });
-
-  it('counts a launch whose local judge failed towards the daily limit', async () => {
-    const config = await fixture({ scoring: { sessions: true, daily_limit: 1 } });
-    plantSession('7c1e0000-0000-4000-8000-000000000003', 8 * HOUR);
-    fakeClaude(undefined);
-    const lease = leaseOf(await nextJudgeLease(config, request(), NOW));
-    errorOf(await runJudgeLease(config, lease.ref, { driver }, { clock: () => NOW }));
-
-    expect(data(await nextJudgeLease(config, request(), at(HOUR)))).toEqual(IDLE);
-  });
-
-  describe('attempts of a session whose captures are gone', () => {
-    async function released(): Promise<{ config: LocalConfig; ref: string }> {
-      const config = await fixture();
-      const lease = leaseOf(await nextJudgeLease(config, request(), NOW));
-      data(await submitJudgeLease(config, lease.ref, { driver, outcome: 'released' }, NOW));
-      return { config, ref: lease.ref };
-    }
-    const dropCaptures = () => fs.rmSync(path.join(root, 'data', 'sessions', 'captures', 'claude-code', SESSION), { recursive: true });
-
-    it('are removed on a later day', async () => {
-      const { config, ref } = await released();
-      dropCaptures();
-      data(await nextJudgeLease(config, request(), at(24 * HOUR)));
-      expect(await attemptOf(config, ref)).toBeUndefined();
-    });
-
-    it('are removed with the evidence of a lease that lapsed', async () => {
-      const config = await fixture();
-      const lease = leaseOf(await nextJudgeLease(config, request(), NOW));
-      dropCaptures();
-      data(await nextJudgeLease(config, request(), at(24 * HOUR)));
-      expect(await attemptOf(config, lease.ref)).toBeUndefined();
-      expect(fs.existsSync(String(lease.evidence))).toBe(false);
-    });
-
-    it('are removed after the team removed its last session scorer', async () => {
-      const { config, ref } = await released();
-      dropCaptures();
-      fs.rmSync(path.join(root, 'knowledge', 'scorers', 'quality.md'));
-      await syncScorerDefinitions(config);
-      data(await nextJudgeLease(config, request(), at(24 * HOUR)));
-      expect(await attemptOf(config, ref)).toBeUndefined();
-    });
-
-    it('are kept on the day they were leased, which they count towards', async () => {
-      const { config, ref } = await released();
-      dropCaptures();
-      data(await nextJudgeLease(config, request(), at(HOUR)));
-      expect(await attemptOf(config, ref)).toMatchObject({ status: 'released' });
-    });
-
-    it('are kept while the session is still captured', async () => {
-      const { config, ref } = await released();
-      data(await nextJudgeLease(config, request(), at(24 * HOUR)));
-      expect(await attemptOf(config, ref)).toMatchObject({ status: 'released' });
-    });
-  });
-
-  describe('of a namespace scorer', () => {
-    const ROLES = 'version: 1\nroles:\n  - id: dev\n    resources: { knowledge: [], skills: [] }\n  - id: ops\n    resources: { knowledge: [], skills: [], scorers: [ops] }\n';
-
-    /** A member of role ops whose team keeps the session scorer in the ops namespace, with `SESSION` captured once per selection. */
-    async function namespaced(...selections: Array<Record<string, unknown> | undefined>): Promise<LocalConfig> {
-      const knowledge = path.join(root, 'knowledge');
-      fs.mkdirSync(path.join(knowledge, 'scorers', 'ops'), { recursive: true });
-      fs.mkdirSync(path.join(knowledge, 'manifest'), { recursive: true });
-      fs.writeFileSync(path.join(knowledge, 'manifest', 'roles.yaml'), ROLES);
-      fs.writeFileSync(path.join(knowledge, 'scorers', 'ops', 'quality.md'), SESSION_SCORER);
-      const config: LocalConfig = {
-        repo: { localPath: knowledge, remote: 'local', kind: 'self' },
-        username: 'tester', scope: 'user', primaryRole: 'ops', additionalRoles: [], dataHome: path.join(root, 'data'), scoring: { sessions: true },
-      };
-      await syncScorerDefinitions(config);
-      plantSession(SESSION);
-      const dir = path.join(root, 'data', 'sessions', 'captures', 'claude-code', SESSION);
-      const sessionFile = path.join(mocks.home, '.claude', 'projects', encodeCwdClaude(path.join(root, 'app')), `${SESSION}.jsonl`);
-      fs.rmSync(dir, { recursive: true });
-      fs.mkdirSync(dir);
-      for (const [index, selection] of selections.entries()) {
-        const captureId = `0b6f2a52-5d7e-4c7e-9a43-6a3c1d0e2f1${index}`;
-        const team = selection && { revision: 'a'.repeat(40), localChanges: false, selection: { scope: 'user', additionalRoles: [], ...selection } };
-        fs.writeFileSync(path.join(dir, `${captureId}.json`), JSON.stringify({ captureId, platform: 'claude-code', sessionId: SESSION, capturedAt: `2026-10-20T10:00:1${index}.000Z`,
-          agent: { v: 1, tool: { name: 'claude' }, ...(team ? { team } : {}), teamai: '1.0.0', driver: 'session' }, sessionFile }));
-      }
-      return config;
-    }
-
-    it('judges a session whose captures all had the namespace active', async () => {
-      const config = await namespaced({ primaryRole: 'ops' }, { primaryRole: 'ops' });
-      expect(leaseOf(await nextJudgeLease(config, request(), NOW))).toMatchObject({ scorer: 'quality', subject: { sessionId: SESSION } });
-    });
-
-    it.each([
-      ['a capture had another role', [{ primaryRole: 'ops' }, { primaryRole: 'dev' }]],
-      ['a capture records no selection', [{ primaryRole: 'ops' }, undefined]],
-      ['a capture saw other workspace children', [{ primaryRole: 'ops', children: 'f'.repeat(64) }]],
-    ])('leaves the session alone when %s', async (_, selections) => {
-      const config = await namespaced(...selections);
-      expect(data(await nextJudgeLease(config, request(), NOW))).toEqual(IDLE);
-    });
+    ['a capture had another role', [{ primaryRole: 'ops' }, { primaryRole: 'dev' }]],
+    ['a capture records no selection', [{ primaryRole: 'ops' }, undefined]],
+    ['a capture saw other workspace children', [{ primaryRole: 'ops', children: 'f'.repeat(64) }]],
+  ])('leaves the session alone when %s', async (_, selections) => {
+    const config = await namespaced(...selections);
+    expect(await scorersOf(config)).toEqual([]);
   });
 });
 
@@ -378,6 +129,28 @@ describe('the transcript a judge reads', () => {
   const withCommand = (command: string): Session => ({
     sessionId: SESSION, title: 'log in', cwd: '/tmp/proj', platform: 'claude-code', createdAt: NOW, updatedAt: NOW,
     messages: [{ role: 'assistant', content: [{ type: 'tool_call', toolName: 'bash', callId: 'toolu_1', arguments: { command } }], timestamp: NOW }],
+  });
+
+  it('leaves out a subagent that worked a step confined to a directory of a workflow run, and keeps every other', () => {
+    const said = (text: string): Session => ({
+      sessionId: SESSION, title: 'agent', cwd: '/tmp/proj', platform: 'claude-code', createdAt: NOW, updatedAt: NOW,
+      messages: [{ role: 'user', content: [{ type: 'text', text }], timestamp: NOW }],
+    });
+    const run = '~/.teamai/workflows/runs/r0123456789abcdef';
+    const judged = judgeSession({
+      platform: 'claude-code', captures: [], mask: (text) => text,
+      found: {
+        session: said('Add retries to sync.ts.'),
+        subagents: { status: 'read', agents: [
+          { session: said(`Read \`${run}/attempts/a1b2c3d4/brief.md\` and do what it says. Work only in \`${run}/scratch/a1b2c3d4/\`.`), depth: 1, start: 'unknown' },
+          { session: said('Find where sync.ts retries.'), depth: 1 },
+        ] },
+      },
+    });
+
+    expect(judged.body).not.toContain('brief.md');
+    expect(judged.body).toContain('Find where sync.ts retries.');
+    expect(judged.manifest.gaps).not.toContain('subagent_boundary_unknown');
   });
 
   it('masks a key=value secret written as JSON inside a tool argument string', () => {
@@ -412,5 +185,101 @@ describe('the transcript a judge reads', () => {
 
     expect(judged.body).not.toContain('w0rd');
     expect(judged.body).toContain('<REDACTED:DB_PASSWORD>');
+  });
+});
+
+describe('the evidence a step left beside a pushed session', () => {
+  const parsed = parseScorer('quality.md', SESSION_SCORER);
+  if (!parsed.ok) throw new Error('the scorer does not parse');
+  const rubrics: Rubrics = [parsed.definition];
+
+  it('is written for the judge as masked text files, with every file listed in evidence.json and the text fenced in the prompt', async () => {
+    const session: Session = {
+      sessionId: SESSION, title: 'check', cwd: '/tmp/proj', platform: 'claude-code', createdAt: NOW, updatedAt: NOW,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Check the page.' }], timestamp: NOW }],
+    };
+    const evidence: ArchivedEvidence = { version: 1, files: [
+      { kind: 'text', path: 'logs/check.log', type: 'text/plain', size: 30, text: 'checked with s3cr3t-value', cut: false },
+      { kind: 'listed', path: 'screen.png', type: 'image/png', size: 4, sha256: 'b'.repeat(64) },
+    ] };
+    const judged = judgeSession({ platform: 'claude-code', found: { session }, captures: [], mask: (text) => text.split('s3cr3t-value').join('<REDACTED:KEY>'), evidence });
+    const dir = path.join(root, 'evidence-dir');
+
+    await writeSessionEvidence(dir, judged, rubrics);
+
+    expect(fs.readFileSync(path.join(dir, 'evidence', 'logs', 'check.log'), 'utf8')).toBe('checked with <REDACTED:KEY>');
+    expect(fs.existsSync(path.join(dir, 'evidence', 'screen.png'))).toBe(false);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'evidence.json'), 'utf8')).evidence).toEqual([
+      { kind: 'text', path: 'evidence/logs/check.log', type: 'text/plain', size: 30, cut: false },
+      { kind: 'listed', path: 'screen.png', type: 'image/png', size: 4, sha256: 'b'.repeat(64) },
+    ]);
+    const prompt = fs.readFileSync(path.join(dir, 'prompt.md'), 'utf8');
+    expect(prompt).toContain('## evidence/logs/check.log\n\nchecked with <REDACTED:KEY>');
+    expect(prompt).not.toContain('s3cr3t-value');
+  });
+  it('tells the judge how many files of the step the archive left out', () => {
+    const session: Session = {
+      sessionId: SESSION, title: 'check', cwd: '/tmp/proj', platform: 'claude-code', createdAt: NOW, updatedAt: NOW,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Check the page.' }], timestamp: NOW }],
+    };
+    const evidence: ArchivedEvidence = { version: 1, files: [{ kind: 'listed', path: 'shot-000.png', type: 'image/png', size: 1, sha256: 'c'.repeat(64) }], leftOut: 3 };
+
+    expect(judgeSession({ platform: 'claude-code', found: { session }, captures: [], mask: (text) => text, evidence }).manifest.evidenceLeftOut).toBe(3);
+  });
+
+  it('keeps the end of a long transcript in the prompt beside a long log, which it cuts to its share, and writes the log whole', async () => {
+    const long = (word: string): string => `${word} `.repeat(60_000);
+    const session: Session = {
+      sessionId: SESSION, title: 'check', cwd: '/tmp/proj', platform: 'claude-code', createdAt: NOW, updatedAt: NOW,
+      messages: [{ role: 'user', content: [{ type: 'text', text: `${long('work')}TRANSCRIPT-END` }], timestamp: NOW }],
+    };
+    const log = `${long('line')}LOG-END`;
+    const evidence: ArchivedEvidence = { version: 1, files: [{ kind: 'text', path: 'run.log', type: 'text/plain', size: log.length, text: log, cut: false }] };
+    const dir = path.join(root, 'long-evidence');
+
+    await writeSessionEvidence(dir, judgeSession({ platform: 'claude-code', found: { session }, captures: [], mask: (text) => text, evidence }), rubrics);
+
+    const prompt = fs.readFileSync(path.join(dir, 'prompt.md'), 'utf8');
+    expect(prompt).toContain('TRANSCRIPT-END');
+    expect(prompt).toContain('LOG-END');
+    expect(fs.readFileSync(path.join(dir, 'evidence', 'run.log'), 'utf8')).toBe(log);
+  });
+
+  // Windows opens a device for a reserved name, with any extension, and strips a trailing dot or space from a name
+  // ("Naming Files, Paths, and Namespaces", Microsoft Learn), so a teammate's out/nul.txt would be written nowhere there.
+  it('gives a reserved Windows device name, and a name Windows would strip, a name of its own under evidence/', () => {
+    const session: Session = {
+      sessionId: SESSION, title: 'check', cwd: '/tmp/proj', platform: 'claude-code', createdAt: NOW, updatedAt: NOW,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'check it' }], timestamp: NOW }],
+    };
+    const paths = ['out/nul.txt', 'CON', 'aux.tar.gz', 'COM1.log', 'lpt9', 'prn/report.md', 'notes.', 'notes', 'draft ', 'console.log', 'com10.txt'];
+    const evidence: ArchivedEvidence = { version: 1, files: paths.map((at) => ({ kind: 'text' as const, path: at, type: 'text/plain', size: 1, text: at, cut: false })) };
+
+    expect(judgeSession({ platform: 'claude-code', found: { session }, captures: [], mask: (text) => text, evidence }).stepEvidence.map((file) => file.path)).toEqual([
+      'evidence/out/_nul.txt', 'evidence/_CON', 'evidence/_aux.tar.gz', 'evidence/_COM1.log', 'evidence/_lpt9', 'evidence/_prn/report.md',
+      'evidence/notes_', 'evidence/notes', 'evidence/draft_', 'evidence/console.log', 'evidence/com10.txt',
+    ]);
+  });
+
+  it('writes each evidence file under a name every platform can hold, also two whose masked names are the same', async () => {
+    const session: Session = {
+      sessionId: SESSION, title: 'check', cwd: '/tmp/proj', platform: 'claude-code', createdAt: NOW, updatedAt: NOW,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'check it' }], timestamp: NOW }],
+    };
+    const masked = 'tok-<REDACTED:GITHUB_TOKEN>.log';
+    const evidence: ArchivedEvidence = { version: 1, files: [
+      { kind: 'text', path: masked, type: 'text/plain', size: 5, text: 'first', cut: false },
+      { kind: 'text', path: masked, type: 'text/plain', size: 6, text: 'second', cut: false },
+    ] };
+    const dir = path.join(root, 'masked-names');
+
+    await writeSessionEvidence(dir, judgeSession({ platform: 'claude-code', found: { session }, captures: [], mask: (text) => text, evidence }), rubrics);
+
+    const written = fs.readdirSync(path.join(dir, 'evidence'));
+    expect(written).toHaveLength(2);
+    expect(written.filter((name) => /[<>:"|?*]/.test(name))).toEqual([]);
+    expect(written.map((name) => fs.readFileSync(path.join(dir, 'evidence', name), 'utf8')).sort()).toEqual(['first', 'second']);
+    const prompt = fs.readFileSync(path.join(dir, 'prompt.md'), 'utf8');
+    for (const name of written) expect(prompt).toContain(`evidence/${name}`);
   });
 });

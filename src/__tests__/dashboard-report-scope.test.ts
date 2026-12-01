@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
 import type { LocalConfig } from '../types.js';
+import { trySymlink } from './helpers/symlink.js';
 
 vi.mock('node:child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:child_process')>()),
@@ -217,7 +218,9 @@ describe('each scope reports only the dashboard sessions recorded in it (#785)',
   it('a session started under a symlinked path of the project is reported by the project', async () => {
     const { root, user, project } = await setup();
     const link = path.join(tmp, 'link-p');
-    fs.symlinkSync(root, link, 'dir');
+
+    // Without a symlink there is nothing to assert (Windows needs a privilege for one).
+    if (!trySymlink(root, link)) return;
     await session('claude', { session_id: 'sid-link', cwd: link });
 
     expect(await reportedSessions(user)).toBe(0);
@@ -227,7 +230,9 @@ describe('each scope reports only the dashboard sessions recorded in it (#785)',
   it('events recorded before sessions carried a data home go to the scope their cwd resolves to now', async () => {
     const { root, user, project } = await setup();
     const link = path.join(tmp, 'link-p');
-    fs.symlinkSync(root, link, 'dir');
+
+    // Without a symlink there is nothing to assert (Windows needs a privilege for one).
+    if (!trySymlink(root, link)) return;
     fs.mkdirSync(path.join(root, 'src'));
     fs.mkdirSync(path.join(tmp, 'elsewhere'));
     // A nested clone under P resolves to no project, so it is the user scope's, not P's too.
@@ -1471,5 +1476,29 @@ describe('the usage report counts the member\'s own sessions, split by run mode 
       prompts: 1, tokens: { input: 10, output: 5 },
       attended: { prompts: 1, tokens: { input: 10, output: 5 } },
     });
+  });
+});
+
+describe('the tokens of a tool instance', () => {
+  it('reads a Stop of an instance in the token format of the tool it extends', async () => {
+    const { root, project } = await setup();
+    fs.writeFileSync(path.join(project.repo.localPath, 'teamai.yaml'), 'team: acme\nrepo: acme/team\n');
+    fs.mkdirSync(path.join(project.repo.localPath, 'tools'));
+    fs.writeFileSync(path.join(project.repo.localPath, 'tools', 'acme-codex.yaml'), 'schemaVersion: v1alpha1\nname: acme-codex\nextends: codex\nhome: { dir: .acme-codex }\n');
+    // A Codex rollout, trimmed to the lines teamai reads (Codex 0.165).
+    const thread = '01a1910c-010f-7c02-9147-8e051657efb6';
+    const usage = { input_tokens: 26_858, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 132, reasoning_output_tokens: 0, total_tokens: 26_990 };
+    const rollout = path.join(tmp, 'rollout.jsonl');
+    fs.writeFileSync(rollout, [
+      { timestamp: '2026-10-31T08:20:45.000Z', type: 'session_meta', payload: { id: thread, model_provider: 'openai' } },
+      { timestamp: '2026-10-31T08:20:45.800Z', type: 'turn_context', payload: { turn_id: 't1', model: 'gpt-6.1-sol', effort: 'high' } },
+      { timestamp: '2026-10-31T08:20:50.762Z', type: 'token_usage_record', payload: { thread_id: thread, session_id: thread, response_id: 'resp_1', usage, thread_token_usage: usage } },
+    ].map((line) => JSON.stringify(line)).join('\n') + '\n');
+
+    await hook('stop', 'acme-codex', { hook_event_name: 'Stop', session_id: thread, cwd: root, transcript_path: rollout });
+
+    const stops = fs.readFileSync(path.join(teamaiHome(), 'dashboard', 'events.jsonl'), 'utf-8')
+      .split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>).filter((e) => e.type === 'stop');
+    expect(stops.map((e) => ({ tool: e.tool, tokens: e.tokens }))).toEqual([{ tool: 'acme-codex', tokens: { input: 26_858, output: 132, cacheRead: 0, cacheCreation: 0 } }]);
   });
 });

@@ -1,6 +1,7 @@
 import { toolHome } from '../tool-home.js';
 import { getTeamaiHomeDir } from '../types.js';
 import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished, type Mock } from 'vitest';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -16,7 +17,9 @@ vi.mock('../config.js', async (importOriginal) => ({
     loadStateForScope: vi.fn().mockResolvedValue({}),
 }));
 
-vi.mock('../utils/fs.js', () => ({
+vi.mock('../utils/fs.js', async (importOriginal) => ({
+    // Pure: reads the code off an error the real fs throws.
+    errnoCode: (await importOriginal<typeof import('../utils/fs.js')>()).errnoCode,
     pathExists: vi.fn(),
     readFileSafe: vi.fn(),
     // Manifest loaders read through these; no manifest exists on this machine.
@@ -31,11 +34,10 @@ vi.mock('../utils/fs.js', () => ({
     listDirs: vi.fn().mockResolvedValue([]),
     listFiles: vi.fn().mockResolvedValue([]),
     listFilesRecursive: vi.fn().mockResolvedValue([]),
-    expandHome: vi.fn((p: string) => p),
     symlinkTarget: vi.fn(async (p: string) => p),
 }));
 
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
     log: {
         info: vi.fn(),
         success: vi.fn(),
@@ -85,9 +87,10 @@ vi.mock('../hooks.js', async (importOriginal) => ({
 import { detectProjectConfig, loadLocalConfig, loadMemberSettings, loadTeamConfig } from '../config.js';
 import { pathExists, readFileSafe } from '../utils/fs.js';
 import { TEAMAI_HOOK_SUBCOMMANDS, readCodexHookTrustForScope } from '../hooks.js';
-import { log, setStderrOnly } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { isGfInstalled, gfIsAuthenticated } from '../providers/tgit/index.js';
 import { buildChecks, doctor, resolveDoctorContext } from '../doctor.js';
+import { teamaiWrapperSource } from '../builtin-hooks.js';
 import type { DoctorReport } from '../doctor.js';
 
 const mockedLoadLocalConfig = loadLocalConfig as Mock;
@@ -115,6 +118,7 @@ const mockTeamConfig = {
     toolPaths: {
         claude: { settings: '.claude/settings.json', skills: '.claude/skills' },
     },
+    sharing: { skills: {} },
 };
 
 // Build a settings content that contains all subcommands
@@ -169,7 +173,7 @@ describe('doctor — hook checks', () => {
     it('should pass when all subcommands are present in settings', async () => {
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
         });
         const allPassed = await doctor({});
 
@@ -250,7 +254,7 @@ describe('doctor — hook checks', () => {
         expect(hookCheckLine()).toContain('✔');
     });
 
-    it('self single-repo mode resolves the hook check to <projectRoot>, not HOME', async () => {
+    it('self mode resolves the hook check to <projectRoot>, not HOME', async () => {
         const projectRoot = '/tmp/teamai-doctor-self';
         mockedLoadLocalConfig.mockResolvedValue({
             ...mockLocalConfig,
@@ -282,7 +286,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 copilot: {
                     hooks: '.github/hooks/teamai.json',
@@ -321,7 +325,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 copilot: { hooks: '.github/hooks/teamai.json', userScope: { hooks: 'hooks/teamai.json' } },
             },
@@ -350,7 +354,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 copilot: {
                     hooks: '.github/hooks/teamai.json',
@@ -386,7 +390,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 copilot: { hooks: '.github/hooks/teamai.json' },
             },
@@ -419,7 +423,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 codex: { skills: '.codex/skills' },
             },
@@ -452,7 +456,7 @@ describe('doctor — hook checks', () => {
     it('should pass env check when injectShellProfile is false', async () => {
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
         });
         mockedPathExists.mockImplementation(async (filePath: string) => {
             if (filePath.includes('env.sh')) return false;
@@ -531,12 +535,15 @@ describe('doctor — hook checks', () => {
             expect(mockedLog.info.mock.calls.some(([message]) => String(message).includes('hooks/list: boom'))).toBe(true);
         });
 
-        it('keeps the trust note when Codex cannot be asked', async () => {
-            mockedReadCodexHookTrust.mockResolvedValueOnce({ kind: 'unavailable', reason: 'codex not found on PATH' });
+        it.each([
+            'codex not found on PATH',
+            'acme-codex: its command is not accepted on this machine yet, so no Codex build of it runs; run teamai pull in a terminal to review and accept it',
+        ])('keeps the trust note, with why, when Codex cannot be asked: %s', async (reason) => {
+            mockedReadCodexHookTrust.mockResolvedValueOnce({ kind: 'unavailable', reason });
             await doctor({});
             expect(trustCheck()).toEqual([]);
             const infoLines = mockedLog.info.mock.calls.map((c) => String(c[0]));
-            expect(infoLines.some((msg) => msg.includes('review/trust') && msg.includes('Codex'))).toBe(true);
+            expect(infoLines.some((msg) => msg.includes('review/trust') && msg.includes('Codex') && msg.includes(reason))).toBe(true);
         });
 
         it('says nothing about Codex trust when teamai wrote no Codex hook', async () => {
@@ -635,7 +642,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 claude: { settings: '.claude/settings.json', skills: '.claude/skills' },
                 codex: { settings: '.codex/hooks.json', skills: '.codex/skills' },
@@ -664,13 +671,10 @@ describe('doctor — JSON report', () => {
     it('emits a single JSON object carrying every check', async () => {
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
         });
 
         const allPassed = await doctor({ json: true });
-
-        // stdout must stay a pure data channel: one console.log, logs on stderr.
-        expect(setStderrOnly).toHaveBeenCalledWith(true);
 
         const report = emittedReport();
         expect(allPassed).toBe(true);
@@ -950,7 +954,7 @@ describe('doctor — JSON report', () => {
         await doctor({ json: true });
 
         expect(emittedReport().notes?.filter((note) => note.includes('reads no sessions from'))).toEqual([
-            'Sessions are published and scored in unattended mode, but teamai reads no sessions from muse, lyre: they are neither published nor judged.',
+            'Sessions are published and scored in unattended mode, but teamai reads no sessions from lyre: they are neither published nor judged.',
         ]);
     });
 
@@ -1158,6 +1162,77 @@ describe('buildChecks — the Codex team rules hook (#938)', () => {
     });
 });
 
+describe('buildChecks — the wrapper a login-deferred hook starts', () => {
+    const NAME = 'The teamai wrapper that login-deferred hooks start is current';
+    const DEFERRED = 'if [ -x \\"$HOME/.teamai/bin/teamai\\" ]; then TEAMAI_HOOK_LOGIN=deferred \\"$HOME/.teamai/bin/teamai\\" hook-dispatch post-tool-use --tool claude 2>/dev/null; fi || true';
+    let entry: string;
+
+    beforeEach(() => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-doctor-wrapper-'));
+        entry = path.join(dir, 'index.js');
+        fs.writeFileSync(entry, '// teamai entry');
+        onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
+    });
+
+    async function checks(settings: string, wrapper: string | null) {
+        mockedReadFileSafe.mockImplementation(async (filePath: string) => (
+            filePath.endsWith(path.join('.teamai', 'bin', 'teamai'))
+                ? wrapper
+                : filePath.endsWith(path.join('.claude', 'settings.json')) ? settings : null
+        ));
+        const ctx = await resolveDoctorContext();
+        if (!ctx) throw new Error('expected a resolved doctor context');
+        return buildChecks(ctx);
+    }
+
+    const withDeferredEntry = () => buildFullHooksContent().replace(/ \} \}$/, `, "command": "${DEFERRED}" } }`);
+
+    it('passes for the wrapper a pull wrote, whose Node and teamai exist', async () => {
+        const check = (await checks(withDeferredEntry(), teamaiWrapperSource({ node: process.execPath, entry }))).find((c) => c.name === NAME);
+
+        expect(await check!.check()).toBe(true);
+    });
+
+    it.each([
+        ['records a Node that is gone', () => teamaiWrapperSource({ node: path.join(path.dirname(entry), 'gone', 'node'), entry })],
+        ['records a teamai that is gone', () => teamaiWrapperSource({ node: process.execPath, entry: path.join(path.dirname(entry), 'gone.js') })],
+        ['is missing', () => null],
+    ])('fails when the wrapper %s, naming it and `teamai pull`', async (_label, wrapper) => {
+        const check = (await checks(withDeferredEntry(), wrapper())).find((c) => c.name === NAME);
+
+        expect(await check!.check()).toBe(false);
+        expect(check!.fix).toContain(path.join('.teamai', 'bin', 'teamai'));
+        expect(check!.fix).toContain('Run `teamai pull`');
+    });
+
+    it('names the Codex hook file when it holds a login-deferred entry', async () => {
+        mockedLoadLocalConfig.mockResolvedValue({ ...mockLocalConfig, enabledAgents: ['claude', 'codex'] });
+        mockedLoadTeamConfig.mockResolvedValue({
+            ...mockTeamConfig,
+            toolPaths: { claude: { settings: '.claude/settings.json' }, codex: { settings: '.codex/hooks.json' } },
+        });
+        mockedReadFileSafe.mockImplementation(async (filePath: string) => (
+            filePath.endsWith(path.join('.codex', 'hooks.json'))
+                ? withDeferredEntry().replace('--tool claude', '--tool codex')
+                : filePath.endsWith(path.join('.claude', 'settings.json')) ? buildFullHooksContent() : null
+        ));
+        const ctx = await resolveDoctorContext();
+        if (!ctx) throw new Error('expected a resolved doctor context');
+
+        const check = (await buildChecks(ctx)).find((c) => c.name === NAME);
+
+        expect(check!.fix).toContain(path.join('.codex', 'hooks.json'));
+        expect(check!.fix).not.toContain(path.join('.claude', 'settings.json'));
+    });
+
+    it('adds no check when no hook file holds a login-deferred entry', async () => {
+        const names = (await checks(buildFullHooksContent(), null)).map((c) => c.name);
+
+        expect(names).toContain('teamai hooks in claude settings');
+        expect(names).not.toContain(NAME);
+    });
+});
+
 // A tool listed in enabledAgents is a claim by the user that they use it. Until
 // #598 the registry answered that claim with silence: buildHookChecks skipped
 // any tool whose settings directory was missing — the same silent skip #574
@@ -1244,7 +1319,7 @@ describe('buildChecks — a tool enabled but not installed', () => {
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
             toolPaths: twoToolPaths,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
         });
         onlyCodexMissing();
 

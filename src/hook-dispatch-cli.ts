@@ -16,84 +16,28 @@
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { readRegularFileSync } from '@teamai/shared/regular-file';
 import os from 'node:os';
 import path from 'node:path';
-import type { Readable } from 'node:stream';
 
 import { resolveCliEntry } from './builtin-hooks.js';
-import { captureTail } from './utils/exec.js';
+import { captureTail } from '@teamai/shared/exec';
 import { createDispatcher, HookStdinSchema, stdinString, type Dispatcher, type HookStdin } from './hook-dispatch.js';
 import { buildHandlerRegistry, filterHandlersForConfig } from './hook-handlers.js';
 import { resolveHookCwd } from './utils/hook-cwd.js';
 import { windowsPowerShell } from './utils/powershell.js';
-import { log, setSilent, setStderrOnly } from './utils/logger.js';
+import { log, setSilent, setStderrOnly } from '@teamai/shared/log';
 import { clearGitHookRepositoryEnv, GIT_HOOK_TOOL } from './git-hook.js';
 import { deriveDispatchSessionId } from './utils/session-id.js';
 import { claudeHookRunsInAnotherHost } from './claude-hook-host.js';
 import { claimCopilotHookEvent } from './copilot-hook-claim.js';
-import { launchedBy, SESSION_RUN_PAYLOAD_KEY, sessionRun } from './launch-context.js';
+import { launchedBy, LAUNCH_PAYLOAD_KEY, launchEnv, readLaunch, SESSION_RUN_PAYLOAD_KEY, sessionRun } from './launch-context.js';
+import { isHttpEnrolled, recordLoginEnrolment } from './hook-fast-path.js';
+import { channelsOf, toolOf } from './tool-registry.js';
+import { readStdin, takeHandedOffHookStdin } from './utils/hook-stdin.js';
 import { isSelfMode } from './types.js';
 
 export { claudeHookRunsInAnotherHost };
-
-/**
- * Max time to wait for STDIN EOF before proceeding with whatever was received.
- *
- * `for await (process.stdin)` only ends when the host closes the pipe (EOF). If
- * the host (e.g. CodeBuddy) writes the hook payload but never closes STDIN — or
- * opens the pipe without sending EOF — the read would hang until the host aborts
- * the hook with "Hook timed out after 10000ms" (error 3003), all *before* any
- * handler timeout can engage. Racing a short deadline lets us continue with the
- * payload we already buffered (a healthy host EOFs within milliseconds, so this
- * never triggers in normal use).
- */
-const STDIN_READ_TIMEOUT_MS = 1_000;
-
-/**
- * Read STDIN fully, but never block longer than STDIN_READ_TIMEOUT_MS waiting
- * for EOF. Returns empty string if STDIN is a TTY. On timeout, returns whatever
- * chunks were already received (typically the full payload minus a missing EOF).
- */
-export async function readStdin(
-  stream: Readable & { readonly isTTY?: boolean } = process.stdin,
-  timeoutMs = STDIN_READ_TIMEOUT_MS,
-): Promise<string> {
-  if (stream.isTTY) return '';
-  const chunks: Buffer[] = [];
-
-  const readAll = (async () => {
-    for await (const chunk of stream) {
-      chunks.push(chunk);
-    }
-  })();
-
-  // The timeout path destroys the stream below. Attach a handler now so a late
-  // iterator rejection cannot become an unhandled rejection after the race.
-  void readAll.catch(() => {});
-  let timer: NodeJS.Timeout | undefined;
-  let timedOut = false;
-
-  const deadline = new Promise<void>((resolve) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      resolve();
-    }, timeoutMs);
-    // Don't let this timer itself keep the event loop alive.
-    timer.unref();
-  });
-
-  try {
-    await Promise.race([readAll, deadline]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-
-  // A pending async iterator keeps the pipe handle alive even after the hook
-  // has continued. Closing it releases the process when the host never sends EOF.
-  if (timedOut && !stream.destroyed) stream.destroy();
-
-  return Buffer.concat(chunks).toString('utf-8');
-}
 
 /**
  * Start the detached child that re-runs this same dispatch for background-only
@@ -118,7 +62,7 @@ async function spawnBackground(
   await spawnPlainDetached(process.execPath, args, raw, cwd);
 }
 
-/** Plain `detached: true` child, awaiting the STDIN flush before the caller may exit. */
+/** Hidden child (a separate process group on POSIX), awaiting the STDIN flush before exit. */
 async function spawnPlainDetached(
   command: string,
   args: string[],
@@ -127,7 +71,8 @@ async function spawnPlainDetached(
 ): Promise<void> {
   try {
     const child = spawn(command, args, {
-      detached: true,
+      // DETACHED_PROCESS overrides CREATE_NO_WINDOW on Windows.
+      detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: ['pipe', 'ignore', 'ignore'],
       // A cwd that no longer exists (a deleted worktree) fails the spawn, so the
@@ -211,6 +156,12 @@ export function salvageStdinFields(raw: string): Partial<Record<SalvageableStdin
   return salvaged;
 }
 
+/** Name a hook payload handed over as a temp file, so a sweep can tell it apart. */
+const PAYLOAD_FILE_PREFIX = 'teamai-hook-';
+
+/** Past this age a payload file has no live reader; well beyond any hook run. */
+const STALE_PAYLOAD_AGE_MS = 10 * 60 * 1000;
+
 /**
  * Create a detached child through the WMI service instead of CreateProcess.
  *
@@ -231,7 +182,8 @@ export function salvageStdinFields(raw: string): Partial<Record<SalvageableStdin
  *     even it flashes.
  *
  * WMI has no STDIN pipe, so `stdin` travels as a temp file named on the command
- * line (`--stdin-file`); the child reads and removes it (readStdinFile).
+ * line (`--stdin-file`); the child removes it as soon as it reads it, and on any
+ * other exit.
  *
  * @returns true when the child was created; false when WMI refused or failed —
  *   the caller then falls back to the plain detached spawn.
@@ -251,7 +203,7 @@ export async function trySpawnDetachedViaWmi(
   let payloadFile: string | undefined;
 
   if (stdin !== undefined) {
-    payloadFile = path.join(os.tmpdir(), `teamai-hook-${process.pid}-${Date.now()}.json`);
+    payloadFile = path.join(os.tmpdir(), `${PAYLOAD_FILE_PREFIX}${process.pid}-${Date.now()}.json`);
 
     try {
       fs.writeFileSync(payloadFile, stdin, 'utf8');
@@ -262,7 +214,10 @@ export async function trySpawnDetachedViaWmi(
     args = [...args, '--stdin-file', payloadFile];
   }
 
-  const commandLine = [command, ...args].map(quoteWindowsArg).join(' ');
+  // ShowWindow alone still hands the console to Windows Terminal. Give the
+  // escaped child a headless console that its descendants can share instead.
+  const conhost = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'conhost.exe');
+  const commandLine = [conhost, '--headless', command, ...args].map(quoteWindowsArg).join(' ');
   // The provider rejects an empty CurrentDirectory with ReturnValue 21, and a
   // hook payload need not carry one (a session-start event often has no cwd).
   // Falls back to the temp dir, which always exists — the child re-resolves its
@@ -354,18 +309,61 @@ function quoteWindowsArg(arg: string): string {
 /**
  * Read the STDIN payload a parent could not pipe, and remove it. The Windows/WMI
  * spawn path has no STDIN pipe, so the parent hands the payload over as a temp
- * file.
+ * file; a dispatch that never reaches this read removes it on its own exit.
  */
 function readStdinFile(file: string): string {
   try {
-    return fs.readFileSync(file, 'utf8');
+    return readRegularFileSync(file, 'utf8');
   } catch (e) {
     log.debug(`hook-dispatch: could not read STDIN file ${file}: ${e instanceof Error ? e.message : String(e)}`);
 
     return '';
   } finally {
-    fs.rmSync(file, { force: true });
+    removeStdinFile(file);
   }
+}
+
+/** Remove one payload file. A hook never fails over this, and a second removal is a no-op. */
+function removeStdinFile(file: string): void {
+  try {
+    fs.rmSync(file, { force: true });
+  } catch (e) {
+    log.debug(`hook-dispatch: could not remove STDIN file ${file}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+/**
+ * Remove payload files a killed hook left in the temp directory (#1812). A
+ * parent that dies before its child starts cannot remove its own file, and the
+ * child that would have is the only other process that knows the path, so the
+ * next background pass sweeps what is clearly stale. Windows-only: the plain
+ * spawn paths pipe the payload and create no file.
+ */
+export function sweepStalePayloads(dir = os.tmpdir(), now = Date.now(), platform = process.platform): number {
+  if (platform !== 'win32') return 0;
+
+  let removed = 0;
+
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(PAYLOAD_FILE_PREFIX) || !name.endsWith('.json')) continue;
+
+      const file = path.join(dir, name);
+
+      try {
+        if (now - fs.statSync(file).mtimeMs < STALE_PAYLOAD_AGE_MS) continue;
+
+        fs.rmSync(file, { force: true });
+        removed += 1;
+      } catch {
+        // Another hook cleaned it up, or it is not ours to read any more.
+      }
+    }
+  } catch (e) {
+    log.debug(`hook-dispatch: could not sweep stale payloads in ${dir}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+
+  return removed;
 }
 
 /** Parse STDIN JSON and normalize the event name for downstream handlers. */
@@ -422,6 +420,13 @@ export function parseStdin(raw: string, event: string): HookStdin {
   return stdin;
 }
 
+/** The workflow launch this process's environment carries, as the payload forwards it, or null for none. */
+function launchPayload(): ReturnType<typeof launchEnv> | null {
+  const launch = readLaunch(process.env);
+
+  return launch ? launchEnv(launch) : null;
+}
+
 /** Run one dispatch pass and log any handler errors (never to STDOUT). */
 async function runDispatch(
   dispatcher: Dispatcher,
@@ -442,6 +447,9 @@ async function runDispatch(
 
 export { deriveDispatchSessionId };
 
+/** The internal switches a detached child or its parent passes to a dispatch. */
+type HookDispatchOptions = { bgOnly?: boolean; copilotGlobal?: string; stdinFile?: string; hookArgs?: string[] };
+
 /**
  * Main CLI handler for hook-dispatch.
  *
@@ -454,7 +462,23 @@ export async function hookDispatchCli(
   event: string,
   tool: string,
   matcher: string,
-  options: { bgOnly?: boolean; copilotGlobal?: string; stdinFile?: string; hookArgs?: string[] } = {},
+  options: HookDispatchOptions = {},
+): Promise<void> {
+  try {
+    await runHookDispatch(event, tool, matcher, options);
+  } finally {
+    // The read path removed it already; this covers every exit that never got
+    // that far (#1812) — the file is this child's only, and it is the only
+    // process that knows its path.
+    if (options.stdinFile) removeStdinFile(options.stdinFile);
+  }
+}
+
+async function runHookDispatch(
+  event: string,
+  tool: string,
+  matcher: string,
+  options: HookDispatchOptions,
 ): Promise<void> {
   // A session teamai launched for itself, a judge or an AI call, is not the member's: only a workflow step's runs hooks.
   const launcher = launchedBy(process.env);
@@ -462,6 +486,10 @@ export async function hookDispatchCli(
   if (launcher && launcher !== 'workflow') return;
   const { bgOnly = false, stdinFile } = options;
   setStderrOnly(true);
+
+  // A parent killed before its child starts leaves its payload behind, and no
+  // process is left to remove it: this pass is that removal (#1812).
+  if (bgOnly) sweepStalePayloads();
 
   if (claudeHookRunsInAnotherHost(tool, process.env, false)) {
     log.debug('hook-dispatch: skipping claude hooks because Cursor or Copilot CLI has its own teamai hooks');
@@ -483,7 +511,7 @@ export async function hookDispatchCli(
     // payload. The detached child gets them back through the STDIN file.
     const raw = stdinFile ? readStdinFile(stdinFile)
       : fromGit ? JSON.stringify({ cwd: process.cwd(), git_args: options.hookArgs ?? [] })
-        : await readStdin();
+        : takeHandedOffHookStdin() ?? await readStdin();
 
     const parsed = parseStdin(raw, event);
     // Antigravity CLI speaks its own hook payload; the detached child gets it already translated.
@@ -497,8 +525,10 @@ export async function hookDispatchCli(
     // Dynamic imports and handlers may resolve paths through process.cwd().
     // A removed worktree has no usable process cwd. Preserve a supplied payload
     // cwd; recover an omitted one from session history before using a live directory.
+    let inheritedCwd: string | undefined;
+
     try {
-      process.cwd();
+      inheritedCwd = process.cwd();
     } catch {
       process.chdir(os.tmpdir());
 
@@ -524,12 +554,21 @@ export async function hookDispatchCli(
     const { resolveHookScopeFor } = await import('./dashboard-collector.js');
     const { config: localConfig, dir: scopeDir } = await resolveHookScopeFor(stdin, tool);
 
-    // The workspace the session recorded is the directory the handlers work in,
-    // so the payload's own is replaced when it named no scope.
-    if (scopeDir && scopeDir !== resolveHookCwd(stdin)) stdin.cwd = scopeDir;
-    const cwd = scopeDir ?? resolveHookCwd(stdin);
+    // A tool instance is known by its name only once its scope's team config is read, and its paths are that config's.
+    const known = toolOf(tool);
+    const teamConfig = localConfig && !fromGit && (known === undefined || known.instance !== undefined) ? await (await import('./config.js')).loadTeamConfig(localConfig.repo.localPath, localConfig) : null;
+
+    // This pass runs inside the login environment: it tells a later prompt whose command deferred that environment
+    // whether the machine syncs over HTTP (hook-fast-path.ts runLoginDeferredHook).
+    if (process.platform !== 'win32' && channelsOf(tool).hooks.loginDeferrable) recordLoginEnrolment(raw, process.env);
+
+    // The detached pull needs the same directory as the capture, even when SessionStart omitted cwd.
+    const sessionStartCwd = event === 'session-start' && localConfig ? inheritedCwd : undefined;
+    const cwd = scopeDir ?? resolveHookCwd(stdin) ?? sessionStartCwd;
 
     if (cwd) {
+      stdin.cwd = cwd;
+
       try {
         process.chdir(cwd);
       } catch (e) {
@@ -564,7 +603,10 @@ export async function hookDispatchCli(
       .then(({ canonicalProjectRoot }) => canonicalProjectRoot(copilotProject) === canonicalProjectRoot(selfRoot)));
 
     // Where the global copy steps aside, it is no replacement for the local Claude copy.
-    if (claudeHookRunsInAnotherHost(tool, process.env, !selfCopilotCopyLoaded)) return;
+    // A shipped tool needs no tool paths here, so the shipped ones stand in where no team config was read.
+    const place = localConfig === null ? undefined : { scope: localConfig.scope, toolPaths: teamConfig?.toolPaths ?? {}, toolRoots: localConfig.toolRoots ?? {} };
+
+    if (claudeHookRunsInAnotherHost(tool, process.env, !selfCopilotCopyLoaded, place)) return;
 
     if (!bgOnly && tool === 'copilot') {
       if (options.copilotGlobal && selfCopilotCopyLoaded) return;
@@ -577,12 +619,33 @@ export async function hookDispatchCli(
       if (!claimCopilotHookEvent(event, matcher, raw)) return;
     }
 
+    // Outside any scope, a tool call's or a prompt's background pass has no
+    // handler left but the HTTP local agent's (#1788).
+    if (bgOnly && !localConfig && (event === 'post-tool-use' || event === 'prompt-submit') && !isHttpEnrolled(process.env)) {
+      log.debug(`[hook-dispatch] ${event}/${tool} no scope`);
+
+      return;
+    }
+
     const handlers = filterHandlersForConfig(buildHandlerRegistry(), localConfig);
     const dispatcher = createDispatcher({ handlers, localConfig });
 
     // Detached child: run the fire-and-forget handlers, then exit. No output is
     // wired back to the host (the parent already returned).
     if (bgOnly) {
+      // The fast path forwards the payload as the host sent it (#1788), and
+      // a POSIX child inherits the session's environment, so the child reads
+      // the run and the launch from there. The full dispatch always sets both.
+      if (!(SESSION_RUN_PAYLOAD_KEY in stdin)) stdin[SESSION_RUN_PAYLOAD_KEY] = sessionRun(process.env);
+
+      if (!(LAUNCH_PAYLOAD_KEY in stdin)) stdin[LAUNCH_PAYLOAD_KEY] = launchPayload();
+
+      // One git status for both readers of the checkout at a Stop: the session's end record and the dashboard's event.
+      if (event === 'stop' && localConfig && cwd) {
+        const { GIT_AT_STOP_PAYLOAD_KEY, readGitStateAtStop } = await import('./dashboard-collector.js');
+        stdin[GIT_AT_STOP_PAYLOAD_KEY] = await readGitStateAtStop(cwd);
+      }
+
       await runDispatch(dispatcher, event, matcher, stdin, tool, 'background');
 
       return;
@@ -619,12 +682,8 @@ export async function hookDispatchCli(
       }
 
       // The background pass reads a workflow launch from the payload, never from its own environment, which a child
-      // started through WMI does not inherit. Only this process's environment can set it (#1176).
-      const { LAUNCH_PAYLOAD_KEY, launchEnv, readLaunch } = await import('./launch-context.js');
-      const launch = readLaunch(process.env);
-
-      if (launch) stdin[LAUNCH_PAYLOAD_KEY] = launchEnv(launch);
-      else delete stdin[LAUNCH_PAYLOAD_KEY];
+      // started through WMI does not inherit. Only this process's environment can set it (#1176); null says it has none.
+      stdin[LAUNCH_PAYLOAD_KEY] = launchPayload();
       settling = spawnBackground(event, tool, matcher, JSON.stringify(stdin), cwd);
     }
 
@@ -648,6 +707,9 @@ export async function hookDispatchCli(
     // launch — its exit is what takes the host's job object down.
     await settling;
   } catch (e) {
-    log.warn(`hook-dispatch: unexpected error: ${e instanceof Error ? e.message : String(e)}`);
+    const message = `hook-dispatch: unexpected error: ${e instanceof Error ? e.message : String(e)}`;
+    log.warn(message);
+    // A git hook is silent and a detached child discards its stderr: debug.log is their only trace.
+    log.persist(message);
   }
 }

@@ -16,6 +16,7 @@ vi.mock('../utils/reports-branch.js', async (importOriginal) => {
 import { labelId, newestLabels, parseScoreLabels, type ScoreLabel } from '../scorers/label.js';
 import { LabelStore } from '../scorers/label-store.js';
 import type { LocalConfig } from '../types.js';
+import { whileLabelsLocked } from './helpers/label-lock.js';
 
 let tmp = '';
 let home = '';
@@ -63,7 +64,7 @@ function clone(remote: string, name: string, overrides: Partial<LocalConfig> = {
 
 const runSubject = { runId: 'r0123456789abcdef', step: 'review', pass: 1 };
 
-function modelLabel(scoredAt: string, label = 'good'): ScoreLabel {
+function modelLabel(scoredAt: string, label = 'good'): Extract<ScoreLabel, { source: 'workflow' }> {
   return {
     scorer: 'quality', rubric: { sourceHash: 'h1' }, label, score: label === 'good' ? 1 : 0, passed: label === 'good',
     source: 'workflow', subject: runSubject,
@@ -110,18 +111,77 @@ describe('ScoreLabel', () => {
   });
 });
 
+describe('a label a stage decided', () => {
+  const stage = (scoredAt: string, decidedBy: string | undefined, fields: Record<string, unknown> = {}) => JSON.stringify({ ...modelLabel(scoredAt, 'bad'), judge: { kind: 'stage' }, ...decidedBy ? { decidedBy } : {}, ...fields });
+  /** A label a stage decided as v0.29.0 wrote it: the judge the lease would have run. */
+  const before: ScoreLabel = { ...modelLabel('2026-10-22T10:00:00.000Z', 'bad'), decidedBy: 'ci' };
+
+  it('reads judge kind stage only with the check, CI or protected stage that decided it', () => {
+    expect(parseScoreLabels(stage('2026-10-22T11:00:00.000Z', 'ci')).map((label) => label.judge)).toEqual([{ kind: 'stage' }]);
+    expect(parseScoreLabels([stage('2026-10-22T11:00:00.000Z', 'judge'), stage('2026-10-22T11:00:00.000Z', undefined)].join('\n'))).toEqual([]);
+    expect(parseScoreLabels(stage('2026-10-22T11:00:00.000Z', undefined, { source: 'session', subject: { platform: 'claude-code', sessionId: '7c1e' } }))).toEqual([]);
+    expect(parseScoreLabels(JSON.stringify(before))).toEqual([before]);
+  });
+
+  it('keys a stage decision as a stage whichever shape wrote it, so the newer replaces the older', () => {
+    const [after] = parseScoreLabels(stage('2026-10-22T11:00:00.000Z', 'ci'));
+
+    expect(after && labelId(after)).toBe(labelId(before));
+    expect(newestLabels([before, ...after ? [after] : []])).toEqual([after]);
+    expect(labelId(modelLabel('2026-10-22T09:00:00.000Z'))).not.toBe(labelId(before));
+  });
+});
+
 describe('LabelStore', () => {
+  it('writes no label of a batch while another teamai process holds the label store lock, and the whole batch once it is free', async () => {
+    const config = clone(origin(), 'writers');
+    const batch = [{ label: modelLabel('2026-10-22T11:00:00.000Z'), reasoning: 'first' }, { label: { ...modelLabel('2026-10-22T11:00:00.000Z', 'bad'), scorer: 'tests' }, reasoning: 'second' }];
+
+    expect(await whileLabelsLocked(config, () => LabelStore.append(config, batch))).toEqual({ status: 'busy' });
+    expect(await LabelStore.local(config)).toEqual([]);
+
+    expect(await LabelStore.append(config, batch)).toMatchObject({ status: 'done', kept: [{ id: labelId(batch[0].label) }, { id: labelId(batch[1].label) }] });
+    expect(await LabelStore.local(config)).toEqual(batch.map(({ label }) => label));
+  });
+
+  it('keeps both batches of two writers at once, each label one whole line, while the second waits for the first', async () => {
+    const config = clone(origin(), 'together');
+    const of = (scorer: string, at: string) => [{ label: { ...modelLabel(at), scorer }, reasoning: scorer }, { label: { ...modelLabel(at, 'bad'), scorer: `${scorer}-strict` }, reasoning: scorer }];
+
+    const written = await Promise.all([LabelStore.append(config, of('quality', '2026-10-22T11:00:00.000Z')), LabelStore.append(config, of('tests', '2026-10-22T11:00:01.000Z'))]);
+
+    expect(written.map(({ status }) => status)).toEqual(['done', 'done']);
+    const lines = fs.readFileSync(path.join(config.dataHome ?? '', 'scores', 'labels.jsonl'), 'utf8').trimEnd().split('\n');
+    expect(parseScoreLabels(lines.join('\n')).map(({ scorer }) => scorer).sort()).toEqual(['quality', 'quality-strict', 'tests', 'tests-strict']);
+    expect(lines).toHaveLength(4);
+    expect(fs.readdirSync(path.join(config.dataHome ?? '', 'scores', 'pending'))).toHaveLength(4);
+  });
+
+  it('stages nothing while the team\'s teamai.yaml cannot be read, naming it, and stages as before when there is none', async () => {
+    const config = clone(origin(), 'broken-team');
+    await LabelStore.append(config, [{ label: modelLabel('2026-10-22T11:00:00.000Z'), reasoning: 'first look' }]);
+    const reports = path.join(tmp, 'broken-team-reports');
+    fs.mkdirSync(reports);
+    fs.writeFileSync(path.join(config.repo.localPath, 'teamai.yaml'), 'team: [acme\n');
+
+    await expect(LabelStore.stage(config, reports)).rejects.toThrow(`The team config at ${path.join(config.repo.localPath, 'teamai.yaml')} could not be read`);
+    expect(fs.readdirSync(reports)).toEqual([]);
+
+    fs.rmSync(path.join(config.repo.localPath, 'teamai.yaml'));
+    expect(await LabelStore.stage(config, reports)).toMatchObject({ labels: 1, files: ['scores/alice/2026-10.jsonl'] });
+  });
+
   it('publishes labels from two clones and keeps the newest per key on origin', async () => {
     const remote = origin();
     const first = clone(remote, 'first');
     const second = clone(remote, 'second');
 
-    await LabelStore.append(first, modelLabel('2026-10-22T11:00:00.000Z', 'bad'), 'first look');
+    await LabelStore.append(first, [{ label: modelLabel('2026-10-22T11:00:00.000Z', 'bad'), reasoning: 'first look' }]);
     expect(await LabelStore.publish(first)).toEqual({ state: 'published' });
-    await LabelStore.append(second, modelLabel('2026-10-22T12:00:00.000Z', 'good'), 'second look');
+    await LabelStore.append(second, [{ label: modelLabel('2026-10-22T12:00:00.000Z', 'good'), reasoning: 'second look' }]);
     expect(await LabelStore.publish(second)).toEqual({ state: 'published' });
     // An older rescore from the first clone does not replace the newer label.
-    await LabelStore.append(first, modelLabel('2026-10-22T11:30:00.000Z', 'bad'), 'stale');
+    await LabelStore.append(first, [{ label: modelLabel('2026-10-22T11:30:00.000Z', 'bad'), reasoning: 'stale' }]);
     expect(await LabelStore.publish(first)).toEqual({ state: 'published' });
 
     const published = parseScoreLabels(git(remote, 'show', 'teamai-reports:scores/alice/2026-10.jsonl'));
@@ -133,7 +193,9 @@ describe('LabelStore', () => {
   it('publishes and clears a label an older teamai left in the outbox under the file name of its older key', async () => {
     const remote = origin();
     const config = clone(remote, 'upgraded');
-    const { id } = await LabelStore.append(config, modelLabel('2026-10-22T11:00:00.000Z', 'bad'), 'scored before the upgrade');
+    const upgraded = modelLabel('2026-10-22T11:00:00.000Z', 'bad');
+    await LabelStore.append(config, [{ label: upgraded, reasoning: 'scored before the upgrade' }]);
+    const id = labelId(upgraded);
     const pending = path.join(config.dataHome ?? '', 'scores', 'pending');
     fs.renameSync(path.join(pending, `${id}.json`), path.join(pending, `${'0'.repeat(64)}.json`));
 
@@ -145,7 +207,7 @@ describe('LabelStore', () => {
 
   it('keeps labels pending while usage reporting is off', async () => {
     const config = clone(origin(), 'off', { usageReportEnabled: false });
-    await LabelStore.append(config, modelLabel('2026-10-22T11:00:00.000Z'), 'kept');
+    await LabelStore.append(config, [{ label: modelLabel('2026-10-22T11:00:00.000Z'), reasoning: 'kept' }]);
     expect(await LabelStore.publish(config)).toEqual({ state: 'pending', reason: 'Usage reporting is off, so labels stay on this machine.' });
     expect(fs.readdirSync(path.join(config.dataHome ?? '', 'scores', 'pending'))).toHaveLength(1);
   });
@@ -153,7 +215,7 @@ describe('LabelStore', () => {
   it('keeps labels here and says why when the team repo is http, which has no teamai-reports branch', async () => {
     const config = clone(origin(), 'http');
     const http: LocalConfig = { ...config, repo: { ...config.repo, kind: 'http' } };
-    await LabelStore.append(http, modelLabel('2026-10-22T11:00:00.000Z'), 'kept');
+    await LabelStore.append(http, [{ label: modelLabel('2026-10-22T11:00:00.000Z'), reasoning: 'kept' }]);
 
     expect(await LabelStore.publish(http)).toEqual({
       state: 'unsupported',
@@ -164,7 +226,7 @@ describe('LabelStore', () => {
 
   it('counts the labels a push would publish: pending ones, and none while usage reporting is off', async () => {
     const config = clone(origin(), 'count');
-    await LabelStore.append(config, modelLabel('2026-10-22T11:00:00.000Z'), 'kept');
+    await LabelStore.append(config, [{ label: modelLabel('2026-10-22T11:00:00.000Z'), reasoning: 'kept' }]);
 
     expect(await LabelStore.unpublished(config)).toBe(1);
     expect(await LabelStore.unpublished({ ...config, usageReportEnabled: false })).toBe(0);
@@ -176,8 +238,8 @@ describe('LabelStore', () => {
     const remote = origin();
     const config = clone(remote, 'rescored');
     const rescore = modelLabel('2026-10-22T12:00:00.000Z', 'bad');
-    await LabelStore.append(config, modelLabel('2026-10-22T11:00:00.000Z'), 'first');
-    during.push = async () => { await LabelStore.append(config, rescore, 'second'); };
+    await LabelStore.append(config, [{ label: modelLabel('2026-10-22T11:00:00.000Z'), reasoning: 'first' }]);
+    during.push = async () => { await LabelStore.append(config, [{ label: rescore, reasoning: 'second' }]); };
 
     expect(await LabelStore.publish(config)).toEqual({ state: 'pending', reason: 'a label was scored again while the others were published' });
     expect(fs.readdirSync(path.join(config.dataHome ?? '', 'scores', 'pending'))).toEqual([`${labelId(rescore)}.json`]);
@@ -186,18 +248,29 @@ describe('LabelStore', () => {
     expect(parseScoreLabels(git(remote, 'show', 'teamai-reports:scores/alice/2026-10.jsonl'))).toEqual([rescore]);
   });
 
+  it('clears the outbox only under the label store lock, and leaves it for the next push while a label is being written', async () => {
+    const config = clone(origin(), 'locked');
+    const pending = path.join(config.dataHome ?? '', 'scores', 'pending');
+    await LabelStore.append(config, [{ label: modelLabel('2026-10-22T11:00:00.000Z'), reasoning: 'first' }]);
+
+    expect(await whileLabelsLocked(config, () => LabelStore.publish(config))).toEqual({ state: 'pending', reason: 'another teamai process is writing a score label' });
+    expect(fs.readdirSync(pending)).toHaveLength(1);
+    expect(await LabelStore.publish(config)).toEqual({ state: 'published' });
+    expect(fs.readdirSync(pending)).toEqual([]);
+  });
+
   it('keeps a label only once its outbox entry is written, so a failed write never strands it unpublished', async () => {
     const config = clone(origin(), 'crash');
     const scores = path.join(config.dataHome ?? '', 'scores');
     const label = modelLabel('2026-10-22T11:00:00.000Z');
     fs.mkdirSync(scores, { recursive: true });
     fs.writeFileSync(path.join(scores, 'pending'), 'in the way');
-    await expect(LabelStore.append(config, label, 'lost')).rejects.toThrow();
+    await expect(LabelStore.append(config, [{ label, reasoning: 'lost' }])).rejects.toThrow();
     fs.rmSync(path.join(scores, 'pending'));
     expect(await LabelStore.local(config)).toEqual([]);
 
     fs.mkdirSync(path.join(scores, 'labels.jsonl'));
-    await expect(LabelStore.append(config, label, 'kept')).rejects.toThrow();
+    await expect(LabelStore.append(config, [{ label, reasoning: 'kept' }])).rejects.toThrow();
     fs.rmdirSync(path.join(scores, 'labels.jsonl'));
     expect(await LabelStore.local(config)).toEqual([label]);
     expect(fs.readdirSync(path.join(scores, 'pending'))).toEqual([`${labelId(label)}.json`]);
@@ -207,19 +280,30 @@ describe('LabelStore', () => {
 
   it('shows one label per pass and scorer, a hand label over a model label', async () => {
     const config = clone(origin(), 'shown');
-    await LabelStore.append(config, modelLabel('2026-10-22T11:00:00.000Z', 'bad'), 'model');
+    await LabelStore.append(config, [{ label: modelLabel('2026-10-22T11:00:00.000Z', 'bad'), reasoning: 'model' }]);
     expect((await LabelStore.ofRuns(config, [runSubject.runId], { published: false })).get(runSubject.runId)?.get('review#1'))
-      .toEqual([{ scorer: 'quality', label: 'bad', passed: false }]);
-    await LabelStore.append(config, { ...modelLabel('2026-10-22T10:00:00.000Z', 'good'), judge: { kind: 'human' } }, 'person');
+      .toEqual([{ scorer: 'quality', label: 'bad', score: 0, passed: false }]);
+    await LabelStore.append(config, [{ label: { ...modelLabel('2026-10-22T10:00:00.000Z', 'good'), judge: { kind: 'human' } }, reasoning: 'person' }]);
     expect((await LabelStore.ofRuns(config, [runSubject.runId], { published: false })).get(runSubject.runId)?.get('review#1'))
-      .toEqual([{ scorer: 'quality', label: 'good', passed: true }]);
+      .toEqual([{ scorer: 'quality', label: 'good', score: 1, passed: true, decidedBy: 'hand' }]);
+  });
+
+  it('shows the newer of a label a stage decided and a model label of a scorer', async () => {
+    const config = clone(origin(), 'staged');
+    const shown = async () => (await LabelStore.ofRuns(config, [runSubject.runId], { published: false })).get(runSubject.runId)?.get('review#1');
+    await LabelStore.append(config, [{ label: { ...modelLabel('2026-10-22T10:00:00.000Z', 'bad'), judge: { kind: 'stage' }, decidedBy: 'ci' }, reasoning: 'ci failed' }]);
+    await LabelStore.append(config, [{ label: modelLabel('2026-10-22T11:00:00.000Z', 'good'), reasoning: 'judged' }]);
+
+    expect(await shown()).toEqual([{ scorer: 'quality', label: 'good', score: 1, passed: true }]);
+    await LabelStore.append(config, [{ label: { ...modelLabel('2026-10-22T12:00:00.000Z', 'bad'), judge: { kind: 'stage' }, decidedBy: 'check' }, reasoning: 'check failed' }]);
+    expect(await shown()).toEqual([{ scorer: 'quality', label: 'bad', score: 0, passed: false, decidedBy: 'check' }]);
   });
 
   it('shows the newest model label of a scorer across its rubric versions', async () => {
     const config = clone(origin(), 'rescored');
-    await LabelStore.append(config, modelLabel('2026-10-22T10:00:00.000Z', 'good'), 'old rubric');
-    await LabelStore.append(config, { ...modelLabel('2026-10-22T11:00:00.000Z', 'bad'), rubric: { sourceHash: 'h2' } }, 'new rubric');
+    await LabelStore.append(config, [{ label: modelLabel('2026-10-22T10:00:00.000Z', 'good'), reasoning: 'old rubric' }]);
+    await LabelStore.append(config, [{ label: { ...modelLabel('2026-10-22T11:00:00.000Z', 'bad'), rubric: { sourceHash: 'h2' } }, reasoning: 'new rubric' }]);
     expect((await LabelStore.ofRuns(config, [runSubject.runId], { published: false })).get(runSubject.runId)?.get('review#1'))
-      .toEqual([{ scorer: 'quality', label: 'bad', passed: false }]);
+      .toEqual([{ scorer: 'quality', label: 'bad', score: 0, passed: false }]);
   });
 });

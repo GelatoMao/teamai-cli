@@ -1,15 +1,17 @@
 import path from 'node:path';
-import { readFile, realpath } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
+import { readRegularFile } from '@teamai/shared/regular-file';
 import { z } from 'zod';
 import YAML from 'yaml';
-import { parseYaml } from '../utils/yaml.js';
+import { parseYaml } from '@teamai/shared/yaml';
 import { ResourceHandler } from './base.js';
 import { placedCopy } from './repo-resource.js';
 import { loadStateForScope } from '../config.js';
-import type { JsonValue, ResourceItem, ResourceItemStatus, TeamaiConfig, LocalConfig } from '../types.js';
-import { TEAMAI_ENV_START, TEAMAI_ENV_END, getDataHome, isJsonObject, getEnvBackupPath, getTeamaiHome, isSelfMode } from '../types.js';
+import type { ResourceItem, ResourceItemStatus, TeamaiConfig, LocalConfig } from '../types.js';
+import { type JsonValue, isJsonObject } from '@teamai/shared/json';
+import { TEAMAI_ENV_START, TEAMAI_ENV_END, getDataHome, getEnvBackupPath, getTeamaiHome, isSelfMode } from '../types.js';
 import { pathExists, readFileIfExists, readFileSafe, writeFile, ensureDir, fileContentEqual, remove, symlinkTarget } from '../utils/fs.js';
-import { log } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { envShExportsPath, envShMarker, isEnvShMarker, recordEnvShExports } from '../env-sh-exports.js';
 import { ENV_KEY_RE, envNamePattern, envNamePatternKey, envTable, sameEnvName } from './env-key.js';
 import { SECRETS_LAYOUT } from './secrets.js';
@@ -29,7 +31,7 @@ import {
   sameFile,
   type EnvBlock,
 } from '../utils/shell-profile.js';
-import { expandHome, getUserHome } from '../utils/home.js';
+import { expandHome, getUserHome } from '@teamai/shared/home';
 import { isReservedTeamEnvKey, reservedTeamEnvWarning } from '../env-reserved.js';
 
 // ─── Schema for env.yaml ────────────────────────────────
@@ -216,6 +218,7 @@ function isExportedEnvKey(key: string): boolean {
  * write refused at the start (a read-only file) changed nothing.
  */
 async function putBack(file: string, before: string | null): Promise<void> {
+  // oxlint-disable-next-line teamai/remove-delivered -- a team env file a failed write created, which pull never records
   if (before === null) await remove(file);
   else if (await readFileIfExists(file) !== before) await writeFile(file, before);
 }
@@ -252,7 +255,7 @@ export async function readEnvBackup(localConfig: LocalConfig): Promise<Record<st
   let content: string;
 
   try {
-    content = await readFile(backupPath, 'utf-8');
+    content = await readRegularFile(backupPath, 'utf-8');
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return table;
     const reason = error instanceof Error ? error.message : String(error);
@@ -375,7 +378,7 @@ export class EnvHandler extends ResourceHandler {
     const listEnvFiles = async (root: string): Promise<EntryFile[]> =>
       [...await listEntryFiles(root, 'env'), ...await listEntryFiles(root, SECRETS_LAYOUT)];
 
-    // Single-repo mode: users edit team env directly at <repo>/.teamai/env/
+    // Self mode: users edit team env directly at <repo>/.teamai/env/
     // (it lives in their own repo). push runs in the knowledge worktree, so
     // localConfig.repo.localPath here is the origin/<default> checkout — diff the
     // ACTIVE tree's copies against it and surface genuine additions/edits. (Active
@@ -494,6 +497,7 @@ export class EnvHandler extends ResourceHandler {
         // because the placed env/<ns>/env.yaml already exists. In self mode the
         // source is the ACTIVE tree's .teamai/env file, outside the clone, and
         // must stay: that is the copy the author keeps editing.
+        // oxlint-disable-next-line teamai/remove-delivered -- the clone's own env file push placed elsewhere, which pull never records
         if (original.startsWith(repoRoot + path.sep)) await remove(original);
       }
     }

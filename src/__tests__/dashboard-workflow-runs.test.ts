@@ -3,16 +3,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { syncScorersThenWorkflows } from '../scorers/team-sync.js';
 import { answerFromDashboard, listLocalRuns, listReportedRuns, workflowRunDetail } from '../dashboard/workflow-runs.js';
 import { HttpError } from '../dashboard/http.js';
 import { getReportsDir, type LocalConfig } from '../types.js';
-import { syncWorkflowDefinitions } from '../workflow/cache.js';
 import { leaseNext, startRun } from '../workflow/engine.js';
-import { readRun, runsDir } from '../workflow/store.js';
+import { attemptRun } from '../workflow/runtimes/attempt.js';
+import { writeHeldSteps } from '../workflow/runtimes/held.js';
+import { loginWaitFile } from '../workflow/runtimes/login.js';
+import { stdioStepRuntime } from '../workflow/runtimes/stdio.js';
+import { attemptDir, AttemptIdSchema, readRun, RunIdSchema, runsDir } from '../workflow/store.js';
 import type { RunState } from '../workflow/types.js';
 import { knownSecrets } from '../env-resolution.js';
 import type { BenchmarkRunRecord } from '../benchmark/result.js';
 import { fixRecord } from './helpers/benchmark-fixture.js';
+import { TOY_RUNTIME } from './helpers/toy-runtime.js';
+import { homeEnvOf } from '../workflow/runtimes/sources.js';
+import { soleEntry } from './helpers/runtime-entry.js';
 
 const roots: string[] = [];
 const driver = { kind: 'ide', machine: 'host-7f3a', workspace: '/private/work/checkout' };
@@ -34,7 +41,7 @@ async function waitingRun(hitl = 'approve: { message: "Ship {{ inputs.ticket }}?
     '  - id: build', '    command: echo build-secret-command',
     '  - id: ship', '    needs: [build]', `    ${hitl}`, '    prompt: Deliver {{ inputs.ticket }} as prompt-secret-text',
   ].join('\n'));
-  expect((await syncWorkflowDefinitions(config)).invalid).toEqual([]);
+  expect((await syncScorersThenWorkflows(config)).invalid).toEqual([]);
   const started = await startRun(config, 'ship', { ticket: 'TICKET-SECRET-42' }, { secrets: await knownSecrets(config) });
   if ('error' in started) throw new Error(started.error.message);
   const id = String(started.data.run);
@@ -57,7 +64,7 @@ function reportLocally(config: LocalConfig, record: BenchmarkRunRecord): void {
 }
 
 const RESULTS_HEADER = ['Arm', 'Tool', 'Model (source)', 'Planned', 'Passed', 'Failed', 'Error', 'Unscored', 'Not run', 'Stopped by a limit', 'Deviations', 'Not verified', 'Pass rate'];
-const USAGE_HEADER = ['Arm', 'Median tokens (input + output)', 'Median duration', 'Cost'];
+const USAGE_HEADER = ['Arm', 'Median tokens (input + output)', 'Median duration', 'Cost', 'Cost per passed trial'];
 const CAPTION = 'These results hold for these tasks, this run and this machine.';
 
 async function refusal(promise: Promise<unknown>): Promise<{ status: number; message: string }> {
@@ -78,12 +85,48 @@ describe('dashboard workflow runs', () => {
     const detail = await workflowRunDetail(run.config, 'local', run.id);
     expect(detail?.steps).toEqual([
       { step: 'build', pass: 1, status: 'succeeded', tokens: { input: 120, output: 30 } },
-      { step: 'ship', pass: 1, status: 'waiting', gate: { kind: 'approve', options: ['yes', 'no'], required: true } },
+      { step: 'ship', pass: 1, status: 'waiting', gate: { kind: 'approve', options: ['yes', 'no'], required: true, respond: `teamai workflow respond ${run.id} ship <option> --pass 1` } },
     ]);
     const served = JSON.stringify([row, detail]);
     for (const secret of ['TICKET-SECRET-42', 'build-secret-command', 'prompt-secret-text', 'build-output-secret', 'Ship ', 'host-7f3a', '/private/work', run.config.dataHome ?? 'data']) {
       expect(served).not.toContain(secret);
     }
+  });
+
+  it('says which branches a failed run keeps, and from when doctor --fix may remove them but its pull request branch', async () => {
+    const run = await waitingRun();
+    const file = path.join(runsDir(run.config), `${run.id}.json`);
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8')) as RunState;
+    const branch = (name: string) => `teamai/${run.id}/${name}/p1`;
+    fs.writeFileSync(file, JSON.stringify({
+      ...stored, status: 'failed', updatedAt: '2026-10-20T08:00:00.000Z',
+      copies: { [branch('change')]: { commit: 'a'.repeat(40) }, [branch('docs')]: { commit: 'b'.repeat(40) } },
+      deliveries: [{ url: 'https://github.com/acme/app/pull/7', branch: branch('change'), base: 'main', step: 'change', pass: 1 }],
+    }));
+
+    expect((await workflowRunDetail(run.config, 'local', run.id))?.branches).toEqual({
+      state: 'kept', retention: { kind: 'after', ms: 14 * 86_400_000, text: '14d' }, eligibleAt: '2026-11-03T08:00:00.000Z',
+      branches: [{ branch: branch('change'), isPullRequest: true }, { branch: branch('docs'), isPullRequest: false }],
+    });
+  });
+
+  it('shows what a succeeded run kept of its branches, and deleted, as it settled', async () => {
+    const run = await waitingRun();
+    const file = path.join(runsDir(run.config), `${run.id}.json`);
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8')) as RunState;
+    const leftovers = {
+      by: 'success', at: '2026-10-20T08:00:01.000Z', revision: stored.revision, kept: [{ branch: `teamai/${run.id}/change/p1`, why: 'pr' }],
+      deleted: [`teamai/${run.id}/build-0/p1`], failed: [{ branch: `teamai/${run.id}/build-1/p1`, reason: 'on origin: deleting is not allowed' }],
+    };
+    fs.writeFileSync(file, JSON.stringify({ ...stored, status: 'succeeded', leftovers }));
+
+    const { by, at, kept, deleted, failed } = leftovers;
+    expect((await workflowRunDetail(run.config, 'local', run.id))?.branches).toEqual({ state: 'cleaned', by, at, kept, deleted, failed });
+  });
+
+  it('says nothing of the branches of a run still running', async () => {
+    const run = await waitingRun();
+    expect(await workflowRunDetail(run.config, 'local', run.id)).not.toHaveProperty('branches');
   });
 
   it('answers a required HITL request through the non-agent dashboard channel', async () => {
@@ -111,13 +154,30 @@ describe('dashboard workflow runs', () => {
     expect((await run.state()).steps.find((step) => step.id === 'ship')).toMatchObject({ status: 'waiting' });
   });
 
+  it('leaves out a run of a private workflow, and still lists the other local runs', async () => {
+    const config = scope('self');
+    fs.mkdirSync(path.join(config.repo.localPath, 'workflows'), { recursive: true });
+    fs.writeFileSync(path.join(config.repo.localPath, 'workflows/judge.yaml'), [
+      'schemaVersion: v1alpha1', 'name: judge', 'description: Judge on this machine only.', 'private: true', 'steps:', '  - id: label', '    command: echo label',
+    ].join('\n'));
+    fs.writeFileSync(path.join(config.repo.localPath, 'workflows/build.yaml'), [
+      'schemaVersion: v1alpha1', 'name: build', 'description: Build.', 'steps:', '  - id: compile', '    command: echo compile',
+    ].join('\n'));
+    expect((await syncScorersThenWorkflows(config)).invalid).toEqual([]);
+    for (const name of ['judge', 'build']) {
+      const started = await startRun(config, name, {}, { secrets: {} });
+      if ('error' in started) throw new Error(started.error.message);
+    }
+    expect((await listLocalRuns(config)).map((row) => row.workflow)).toEqual(['build']);
+  });
+
   it('says whether a run ran the team\'s definition or teamai\'s default, and which teamai shipped the default', async () => {
     const team = await waitingRun();
     expect((await listLocalRuns(team.config))[0]?.origin).toEqual({ source: 'team' });
 
     const config = scope('self');
     fs.mkdirSync(config.repo.localPath, { recursive: true });
-    const started = await startRun(config, 'teamai-share-session', { session: '7c1e-session', source: 'claude-code', publish: false, scorers: [], judge: 'here' }, { secrets: {} });
+    const started = await startRun(config, 'teamai-share-session', { session: '7c1e-session', source: 'claude-code', publish: false, scorers: [], demand: 'named' }, { secrets: {} });
     if ('error' in started) throw new Error(started.error.message);
     const [row] = await listLocalRuns(config);
     expect(row).toMatchObject({ workflow: 'teamai-share-session', origin: { source: 'default', teamaiVersion: PACKAGE_VERSION } });
@@ -130,7 +190,7 @@ describe('dashboard workflow runs', () => {
     fs.writeFileSync(path.join(config.repo.localPath, 'workflows/review-and-fix.yaml'), [
       'schemaVersion: v1alpha1', 'name: review-and-fix', 'alias: fix', 'description: Review the change, then fix it.', 'steps:', '  - id: review', '    command: echo review',
     ].join('\n'));
-    expect((await syncWorkflowDefinitions(config)).invalid).toEqual([]);
+    expect((await syncScorersThenWorkflows(config)).invalid).toEqual([]);
     const started = await startRun(config, 'fix', {}, { secrets: {} });
     if ('error' in started) throw new Error(started.error.message);
 
@@ -150,7 +210,7 @@ describe('dashboard workflow runs', () => {
     ].join('\n'));
     write('review-and-fix', 'fix');
     write('fix');
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
     const started = await startRun(config, 'review-and-fix', {}, { secrets: {} });
     if ('error' in started) throw new Error(started.error.message);
 
@@ -175,6 +235,73 @@ describe('dashboard workflow runs', () => {
       .toEqual({ status: 400, message: expect.stringContaining('yes, no') });
   });
 
+  it('shows the runtime a running pass is on, what the runtime shows of its place, the login it waits for, and what each runtime holds back', async () => {
+    const config = scope('self');
+    fs.mkdirSync(path.join(config.repo.localPath, 'workflows'), { recursive: true });
+    fs.writeFileSync(path.join(config.repo.localPath, 'workflows/pair.yaml'), [
+      'schemaVersion: v1alpha1', 'name: pair', 'description: Two steps.', 'steps:',
+      '  - id: build', '    command: echo build', '  - id: fetch', '    needs: []', '    command: echo fetch',
+    ].join('\n'));
+    expect((await syncScorersThenWorkflows(config)).invalid).toEqual([]);
+    const started = await startRun(config, 'pair', {}, { secrets: await knownSecrets(config) });
+    if ('error' in started) throw new Error(started.error.message);
+    const id = RunIdSchema.parse(started.data.run);
+    const lease = await leaseNext(config, id, driver, {});
+    if ('error' in lease) throw new Error(lease.error.message);
+    const attempt = AttemptIdSchema.parse((lease.data.lease as { attempt: string }).attempt);
+    const display = { label: 'teamai-r7-a1 (sbx)', url: 't3://thread/7', fields: { sandbox: 'teamai-r7-a1' } };
+    const root = config.projectRoot ?? '';
+    const runtime = stdioStepRuntime({ name: 'toy', command: process.execPath, args: [TOY_RUNTIME] });
+    try {
+      expect(await runtime.init({ homeEnv: homeEnvOf([]), options: { state: path.join(root, 'toy-state'), display }, mode: 'unattended' })).toMatchObject({ ok: true });
+      const view = { worktree: root, readonly: [], result: path.join(root, 'out'), runDir: path.join(root, 'scratch'), toolHome: {} };
+      expect(await attemptRun({ config, run: id, attempt, runtime, entry: soleEntry(runtime), driver: 'toyd' }).open(view)).toMatchObject({ ok: true });
+    } finally {
+      await runtime.dispose();
+    }
+    fs.writeFileSync(loginWaitFile(attemptDir(config, id, attempt)), JSON.stringify({ tool: 'codex', holder: { run: 'r00000001', attempt: 'a00000001' } }));
+    const reason = 'step "fetch" needs network, which workflows.allow in local config does not allow on this machine';
+    await writeHeldSteps(config, id, { driver: 'toyd', runtimes: [{ runtime: 'toy', held: [{ step: 'fetch', reason }] }] });
+
+    const detail = await workflowRunDetail(config, 'local', id);
+
+    expect(detail?.steps.find((row) => row.step === 'build')).toMatchObject({
+      runtime: { name: 'toy', driver: 'toyd', handle: `toy-${id}-${attempt}`, phase: 'ready', display },
+      loginWait: { tool: 'codex', holder: { run: 'r00000001', attempt: 'a00000001' } },
+    });
+    expect(detail?.held).toEqual({ driver: 'toyd', runtimes: [{ runtime: 'toy', held: [{ step: 'fetch', reason }] }] });
+    expect(JSON.stringify(detail)).not.toContain(config.dataHome ?? 'data');
+  });
+
+  it('shows why the runtime could not close a pass\'s place', async () => {
+    const config = scope('self');
+    fs.mkdirSync(path.join(config.repo.localPath, 'workflows'), { recursive: true });
+    fs.writeFileSync(path.join(config.repo.localPath, 'workflows/one.yaml'), ['schemaVersion: v1alpha1', 'name: one', 'description: One step.', 'steps:', '  - id: build', '    command: echo build'].join('\n'));
+    expect((await syncScorersThenWorkflows(config)).invalid).toEqual([]);
+    const started = await startRun(config, 'one', {}, { secrets: await knownSecrets(config) });
+    if ('error' in started) throw new Error(started.error.message);
+    const id = RunIdSchema.parse(started.data.run);
+    const lease = await leaseNext(config, id, driver, {});
+    if ('error' in lease) throw new Error(lease.error.message);
+    const attempt = AttemptIdSchema.parse((lease.data.lease as { attempt: string }).attempt);
+    const root = config.projectRoot ?? '';
+    const runtime = stdioStepRuntime({ name: 'toy', command: process.execPath, args: [TOY_RUNTIME] });
+    try {
+      expect(await runtime.init({ homeEnv: homeEnvOf([]), options: { state: path.join(root, 'toy-state'), close_fails: true }, mode: 'unattended' })).toMatchObject({ ok: true });
+      const placed = attemptRun({ config, run: id, attempt, runtime, entry: soleEntry(runtime), driver: 'toyd' });
+      expect(await placed.open({ worktree: root, readonly: [], result: path.join(root, 'out'), runDir: path.join(root, 'scratch'), toolHome: {} })).toMatchObject({ ok: true });
+      expect(await placed.close()).toMatchObject({ code: 'runtime_failed' });
+    } finally {
+      await runtime.dispose();
+    }
+
+    const detail = await workflowRunDetail(config, 'local', id);
+
+    expect(detail?.steps.find((row) => row.step === 'build')).toMatchObject({
+      runtime: { name: 'toy', phase: 'ready', closeFailed: { code: 'close_failed', message: `The toy keeps place toy-${id}-${attempt}: close_fails is set.` } },
+    });
+  });
+
   it("shows a run's benchmark results, usage and task by arm matrix once its report wrote the record, and no table before", async () => {
     const run = await waitingRun();
     expect(await workflowRunDetail(run.config, 'local', run.id)).not.toHaveProperty('benchmark');
@@ -183,7 +310,7 @@ describe('dashboard workflow runs', () => {
 
     expect((await workflowRunDetail(run.config, 'local', run.id))?.benchmark).toEqual({
       results: { header: RESULTS_HEADER, rows: [['claude', 'claude', 'tool default (team)', '1', '0', '0', '0', '0', '1', '0', '0', '0', '0% (0/1)']] },
-      usage: { header: USAGE_HEADER, rows: [['claude', 'unknown (0)', 'unknown (0)', 'unknown (0)']] },
+      usage: { header: USAGE_HEADER, rows: [['claude', 'unknown (0)', 'unknown (0)', 'unknown (0)', '—']] },
       matrix: { header: ['Task', 'claude'], rows: [['fix', '0% (0/1)']] },
       caption: CAPTION,
     });
@@ -215,6 +342,23 @@ describe('dashboard workflow runs', () => {
       expect(row).not.toHaveProperty('teamRevision');
       expect((await workflowRunDetail(config, 'reported', 'r0000000000000001'))?.steps.map((step) => [step.step, step.status]))
         .toEqual([['build', 'succeeded'], ['skip-me', 'skipped']]);
+    });
+
+    it('leaves out the tokens of a run none of whose passes reported any, rather than showing 0', async () => {
+      const config = scope('http');
+      publish(config, record('r0000000000000001', { steps: [{ step: 'tell', pass: 1, outcome: 'success' }, { step: 'ask', pass: 1, outcome: 'success' }] }));
+      const [row] = await listReportedRuns(config);
+      expect(row).toMatchObject({ source: 'reported', run: 'r0000000000000001' });
+      expect(row).not.toHaveProperty('tokens');
+    });
+
+    it('names a record\'s driver by the driver definition it ran on, and by its kind when it ran on none', async () => {
+      const config = scope('http');
+      publish(config, record('r0000000000000001', { driver: { kind: 'local', definition: 'boxed' } }));
+      publish(config, record('r0000000000000002', { startedAt: '2026-10-01T09:00:00.000Z' }));
+
+      expect((await listReportedRuns(config)).map((row) => [row.run, row.driver])).toEqual([['r0000000000000001', 'boxed'], ['r0000000000000002', 'local']]);
+      expect((await workflowRunDetail(config, 'reported', 'r0000000000000001'))?.run.driver).toBe('boxed');
     });
 
     it('reads where a record\'s definition came from, and drops an origin it cannot read', async () => {
@@ -346,7 +490,7 @@ describe('dashboard workflow runs', () => {
       expect(rows.map((row) => row.run).sort()).toEqual(['r0000000000000003', 'r0000000000000004']);
       expect((await workflowRunDetail(config, 'reported', 'r0000000000000003'))?.benchmark).toEqual({
         results: { header: RESULTS_HEADER, rows: [['claude', 'claude', 'tool default (team)', '1', '1', '0', '0', '0', '0', '0', '1', '0', '100% (1/1)']] },
-        usage: { header: USAGE_HEADER, rows: [['claude', 'unknown (0)', 'unknown (0)', 'unknown (0)']] },
+        usage: { header: USAGE_HEADER, rows: [['claude', 'unknown (0)', 'unknown (0)', 'unknown (0)', '—']] },
         matrix: { header: ['Task', 'claude'], rows: [['fix', '100% (1/1)']] },
         caption: CAPTION,
       });

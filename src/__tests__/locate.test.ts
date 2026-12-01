@@ -1,16 +1,19 @@
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { isDeepStrictEqual } from 'node:util';
+import { afterEach, describe, expect, it } from 'vitest';
 import { nextToolHomes } from '../tool-home-record.js';
-import { cleanupOf, installOf, ownOf, unreadWrites, writable, writesOf, type EntryPlace, type FilePlace, type FilesChannel, type Read } from '../locate.js';
-import { envToolHome, movedToolHome, toolHome, type Host } from '../tool-home.js';
-import { isToolId, TOOLS } from '../tools.js';
+import { cleanupOf, installOf, locate, locatingOnce, ownOf, unreadWrites, writable, writesOf, type EntryPlace, type FilePlace, type FilesChannel, type Install, type Read } from '../locate.js';
+import { envToolHome, movedToolHome, toolHome, toolHomeOf, type Host } from '../tool-home.js';
+import { TOOLS } from '../tools.js';
+import { isToolId, useToolInstances } from '../tool-registry.js';
 import { samePlaces } from '../resources/places.js';
 import type { ToolId } from '../tools.js';
+import { DEFAULT_TOOL_PATHS } from '../types.js';
 
 function linuxHost(env: Record<string, string>, existing: readonly string[] = ['/new/hermes', '/x/opencode', '/home/m/.openclaw']): Host {
   return {
     platform: 'linux', path: path.posix, home: '/home/m', profileHome: '/home/m', env, toolHomes: { kind: 'missing' }, cwd: () => '/home/m',
-    exists: async (file) => existing.includes(file), readJson: async () => ({ kind: 'missing' }),
+    exists: async (file) => existing.includes(file), readOpenclawConfig: async () => ({ kind: 'missing' }),
     realpath: async (file) => file, readText: async () => null, existsNow: () => false, readTextNow: () => null, userToolRoots: async () => undefined,
   };
 }
@@ -20,7 +23,7 @@ describe('nextToolHomes', () => {
     const { homes, changes } = await nextToolHomes({ hermes: '/old/hermes' }, linuxHost({ HERMES_HOME: '/new/hermes' }), 'init');
 
     expect(homes).toEqual({ hermes: '/new/hermes' });
-    expect(changes).toEqual([{ tool: 'hermes', variable: 'HERMES_HOME', dir: '/new/hermes' }]);
+    expect(changes).toEqual([{ tool: 'hermes', variable: 'HERMES_HOME', dir: '/new/hermes', previous: '/old/hermes' }]);
   });
 
   it('keeps a record from a shell without the variable, and clears it when the variable is set but blank', async () => {
@@ -29,7 +32,7 @@ describe('nextToolHomes', () => {
     const cleared = await nextToolHomes({ opencode: '/x/opencode' }, linuxHost({ XDG_CONFIG_HOME: '' }), 'init');
 
     expect(cleared.homes).toEqual({});
-    expect(cleared.changes).toEqual([{ tool: 'opencode', variable: 'XDG_CONFIG_HOME', dir: null }]);
+    expect(cleared.changes).toEqual([{ tool: 'opencode', variable: 'XDG_CONFIG_HOME', dir: null, previous: '/x/opencode' }]);
   });
 
   it('never changes an existing record on a pull', async () => {
@@ -43,7 +46,7 @@ describe('nextToolHomes', () => {
     const { homes, changes } = await nextToolHomes({ hermes: '/old/hermes' }, linuxHost({ HERMES_HOME: '/later/hermes' }), 'init');
 
     expect(homes).toEqual({ hermes: '/later/hermes' });
-    expect(changes).toEqual([{ tool: 'hermes', variable: 'HERMES_HOME', dir: '/later/hermes' }]);
+    expect(changes).toEqual([{ tool: 'hermes', variable: 'HERMES_HOME', dir: '/later/hermes', previous: '/old/hermes' }]);
   });
 
   it('lets init record a home a tool\'s own variable names before it exists', async () => {
@@ -102,14 +105,14 @@ describe('nextToolHomes and Hermes\'s active_profile', () => {
     const { homes, changes } = await nextToolHomes({ hermes: '/srv/hermes' }, { ...sticky, env: { HERMES_HOME: '' } }, 'init');
 
     expect(homes).toEqual({});
-    expect(changes).toEqual([{ tool: 'hermes', variable: 'HERMES_HOME', dir: null }]);
+    expect(changes).toEqual([{ tool: 'hermes', variable: 'HERMES_HOME', dir: null, previous: '/srv/hermes' }]);
   });
 });
 
 describe('nextToolHomes on Windows', () => {
   const windowsHost = (env: Record<string, string>, existing: readonly string[]): Host => ({
     platform: 'win32', path: path.win32, home: 'C:\\Users\\m', profileHome: 'C:\\Users\\m', env, toolHomes: { kind: 'missing' },
-    cwd: () => 'C:\\repo', exists: async (file) => existing.includes(file), readJson: async () => ({ kind: 'missing' }),
+    cwd: () => 'C:\\repo', exists: async (file) => existing.includes(file), readOpenclawConfig: async () => ({ kind: 'missing' }),
     realpath: async (file) => file, readText: async () => null, existsNow: () => false, readTextNow: () => null, userToolRoots: async () => undefined,
   });
   const appData = 'C:\\Users\\m\\AppData\\Local';
@@ -125,7 +128,7 @@ describe('nextToolHomes on Windows', () => {
     const { homes, changes } = await nextToolHomes({ hermes: 'D:\\hermes-moved' }, windowsHost({ HERMES_HOME: '', LOCALAPPDATA: appData }, ['D:\\hermes-moved', `${appData}\\hermes`]), 'init');
 
     expect(homes).toEqual({});
-    expect(changes).toEqual([{ tool: 'hermes', variable: 'HERMES_HOME', dir: null }]);
+    expect(changes).toEqual([{ tool: 'hermes', variable: 'HERMES_HOME', dir: null, previous: 'D:\\hermes-moved' }]);
   });
 
   it('follows active_profile inside the Windows default a pull recorded', async () => {
@@ -196,7 +199,7 @@ describe('envToolHome', () => {
   it('puts Hermes in the Windows default when LOCALAPPDATA is relative', () => {
     const host: Host = {
       platform: 'win32', path: path.win32, home: 'C:\\Users\\m', profileHome: 'C:\\Users\\m', env: { LOCALAPPDATA: 'relative-appdata' }, toolHomes: { kind: 'missing' },
-      cwd: () => 'C:\\repo', exists: async () => true, readJson: async () => ({ kind: 'missing' }),
+      cwd: () => 'C:\\repo', exists: async () => true, readOpenclawConfig: async () => ({ kind: 'missing' }),
       realpath: async (file) => file, readText: async () => null, existsNow: () => false, readTextNow: () => null, userToolRoots: async () => undefined,
     };
 
@@ -336,5 +339,166 @@ describe('installOf', () => {
     expect(installOf({ toolPaths: {} }, { scope: 'project', projectRoot: '/repo', repo: { kind: 'self' } })).toMatchObject({ gitExclude: false, repo: 'self', workspaceChildren: false });
     expect(installOf(team, { scope: 'project', projectRoot: '/repo', repo: { kind: 'git' }, children: { children: [child], leftOut: [], roots: [], fingerprint: 'f' } }))
       .toMatchObject({ gitExclude: true, repo: 'team', workspaceChildren: true });
+  });
+});
+
+describe('locatingOnce', () => {
+  const root = '/home/m/work/proj';
+  const install: Install = { toolPaths: DEFAULT_TOOL_PATHS, agents: {}, toolRoots: {}, gitExclude: false, scope: 'project', projectRoot: root, repo: 'team', workspaceChildren: false, keepsKnowledgeInside: false };
+  const claudeSkills = async () => writable(await locate('claude', 'skills', { ...install }));
+
+  it('answers a tool and resource from the disk as the walk first saw it, and the next walk sees what changed', async () => {
+    const existing = new Set<string>();
+    const host: Host = { ...linuxHost({}), exists: async (file) => existing.has(file), existsNow: (file) => existing.has(file) };
+
+    const inWalk = await locatingOnce(async () => {
+      const before = await claudeSkills();
+      existing.add(`${root}/.claude`);
+
+      return [before, await claudeSkills()];
+    }, host);
+
+    expect(inWalk).toEqual([null, null]);
+    expect(await locatingOnce(claudeSkills, host)).toEqual({ kind: 'dir', path: `${root}/.claude/skills` });
+  });
+
+  it('answers an install whose tool paths differ apart from the first, in the same walk', async () => {
+    const host: Host = { ...linuxHost({}), exists: async () => true, existsNow: () => true };
+    const moved: Install = { ...install, toolPaths: { ...DEFAULT_TOOL_PATHS, claude: { ...DEFAULT_TOOL_PATHS.claude, skills: '.claude/team-skills' } } };
+
+    const places = await locatingOnce(async () => [ownOf(await locate('claude', 'skills', install)), ownOf(await locate('claude', 'skills', moved))], host);
+
+    expect(places).toEqual([{ kind: 'dir', path: `${root}/.claude/skills` }, { kind: 'dir', path: `${root}/.claude/team-skills` }]);
+  });
+
+  // A pull's item walk keeps its first answers, so a copy one tool writes must not change what another tool would get.
+  it.each(['project', 'user'] as const)('lets a %s pull\'s copies change no answer the rest of its walk reads, but a tool\'s that writes the same copies', async (scope) => {
+    const tools = Object.keys(DEFAULT_TOOL_PATHS);
+    const walks = [{ walked: 'skills', reads: ['skills'] }, { walked: 'rules', reads: ['rules', 'blocks'] }, { walked: 'agents', reads: ['agents'] }] as const;
+    const each: Install = { ...install, agents: { enabledAgents: tools } };
+    const scoped: Install = scope === 'project' ? each : { toolPaths: each.toolPaths, agents: each.agents, toolRoots: {}, gitExclude: false, scope };
+    const changed: string[] = [];
+
+    for (const everyInstalled of [false, true]) {
+      for (const writer of tools) {
+        for (const { walked, reads } of walks) {
+          const existing = new Set<string>();
+          const host: Host = { ...linuxHost({}), exists: async (file) => existing.has(file), existsNow: (file) => existing.has(file) };
+          const create = (file: string) => { for (let dir = file; dir !== '/'; dir = path.posix.dirname(dir)) existing.add(dir); };
+          const writes = async (tool: string, resource: (typeof reads)[number]) => writesOf(await locate(tool, resource, scoped, host)).map((place) => place.path);
+          const answers = async () => Promise.all(tools.flatMap((tool) => reads.map(async (resource) => ({ tool, resource, answer: await locate(tool, resource, scoped, host) }))));
+
+          for (const tool of everyInstalled ? tools : [writer]) {
+            for (const resource of ['skills', 'rules', 'blocks', 'agents'] as const) {
+              for (const gate of (await locate(tool, resource, scoped, host)).gates) if (gate.kind === 'installed') create(gate.probe);
+            }
+          }
+
+          if (writable(await locate(writer, walked, scoped, host)) === null) continue;
+          const before = await answers();
+          for (const file of await writes(writer, walked)) create(file);
+          const after = await answers();
+
+          for (const [index, { tool, resource, answer }] of after.entries()) {
+            const theirs = await writes(tool, resource);
+            const ours = new Set(await writes(writer, resource));
+
+            if (!isDeepStrictEqual(answer, before[index].answer) && !(theirs.length > 0 && theirs.every((file) => ours.has(file)))) {
+              changed.push(`${writer} ${walked} changes ${tool} ${resource}${everyInstalled ? ' with every tool installed' : ''}`);
+            }
+          }
+        }
+      }
+    }
+
+    expect(changed).toEqual([]);
+  });
+});
+
+describe('an instance of Codex under the Codex root the member recorded (toolRoots.codex)', () => {
+  const host = linuxHost({}, ['/home/m/.codex-work']);
+  const install: Install = { toolPaths: { ...DEFAULT_TOOL_PATHS, 'acme-codex': DEFAULT_TOOL_PATHS.codex }, agents: {}, toolRoots: { codex: '/home/m/.codex-work' }, gitExclude: false, scope: 'user' };
+  const instance = { kind: 'instance', name: 'acme-codex', extends: 'codex', command: 'acme-codex', source: 'team', file: '/repo/tools/acme-codex.yaml', location: 'tools/acme-codex.yaml', revision: 'r1' } as const;
+  const placeOf = async (tool: string, resource: 'skills' | 'hooks') => ownOf(await locate(tool, resource, install, host))?.path;
+
+  afterEach(() => {
+    useToolInstances(new Map());
+  });
+
+  it('puts an instance that keeps the home of Codex where Codex is', async () => {
+    useToolInstances(new Map([['acme-codex', instance]]));
+
+    expect(await placeOf('acme-codex', 'skills')).toBe('/home/m/.codex-work/skills');
+    expect(await placeOf('acme-codex', 'hooks')).toBe(await placeOf('codex', 'hooks'));
+  });
+
+  it.each([
+    { set: 'moved from Codex\'s', paths: undefined },
+    { set: 'of its own', paths: { skills: '.acme-codex/skills' } },
+  ])('keeps an instance with a home of its own and paths $set in that home, reads it there, and gives it the shared skills directory a Codex build reads', async ({ paths }) => {
+    useToolInstances(new Map([['acme-codex', { ...instance, home: { dir: '.acme-codex' }, ...(paths === undefined ? {} : { paths }) }]]));
+    const own: Install = { ...install, toolPaths: { ...install.toolPaths, 'acme-codex': { ...DEFAULT_TOOL_PATHS.codex, skills: '.acme-codex/skills' } } };
+    const skills = await locate('acme-codex', 'skills', own, host);
+
+    expect([ownOf(skills)?.path, skills.shared?.path, unreadWrites(skills, host)]).toEqual(['/home/m/.acme-codex/skills', '/home/m/.agents/skills', []]);
+  });
+
+  it.each(['user', 'project'] as const)('takes an instance as installed in %s scope by its nested home, not by the directory that holds it', async (scope) => {
+    useToolInstances(new Map([['acme-codex', { ...instance, home: { dir: 'work/.acme-codex' } }]]));
+    const paths = { ...DEFAULT_TOOL_PATHS.codex, skills: 'work/.acme-codex/skills', settings: 'work/.acme-codex/hooks.json' };
+    const own: Install = scope === 'user'
+      ? { ...install, toolPaths: { ...install.toolPaths, 'acme-codex': paths } }
+      : { ...install, toolPaths: { ...install.toolPaths, 'acme-codex': paths }, scope, projectRoot: '/p', repo: 'team', workspaceChildren: false, keepsKnowledgeInside: false };
+    const base = scope === 'user' ? '/home/m' : '/p';
+    const skills = await locate('acme-codex', 'skills', own, linuxHost({}, [`${base}/work`]));
+
+    expect(skills.gates).toContainEqual({ kind: 'installed', probe: `${base}/work/.acme-codex`, met: false });
+  });
+});
+
+describe('the home an instance\'s own variable moves', () => {
+  const instance = { kind: 'instance', name: 'acme-codex', extends: 'codex', home: { dir: '.acme-codex', env: 'ACME_CODEX_HOME' }, source: 'team', file: '/repo/tools/acme-codex.yaml', location: 'tools/acme-codex.yaml', revision: 'r1' } as const;
+  const recorded = (homes: Record<string, string>, env: Record<string, string> = {}): Host => ({ ...linuxHost(env, ['/x/acme']), toolHomes: { kind: 'ok', homes } });
+
+  afterEach(() => {
+    useToolInstances(new Map());
+  });
+
+  it('is recorded as a shipped tool\'s own variable is: init records and replaces it, a pull only fills a missing record, a blank one clears it', async () => {
+    useToolInstances(new Map([['acme-codex', instance]]));
+
+    expect(await nextToolHomes({}, linuxHost({ ACME_CODEX_HOME: '/x/acme' }, ['/x/acme']), 'pull')).toEqual({ homes: { 'acme-codex': '/x/acme' }, changes: [{ tool: 'acme-codex', variable: 'ACME_CODEX_HOME', dir: '/x/acme' }] });
+    expect((await nextToolHomes({ 'acme-codex': '/x/acme' }, linuxHost({ ACME_CODEX_HOME: '/y/acme' }, ['/y/acme']), 'pull')).homes).toEqual({ 'acme-codex': '/x/acme' });
+    expect((await nextToolHomes({ 'acme-codex': '/x/acme' }, linuxHost({ ACME_CODEX_HOME: '/y/acme' }), 'init')).homes).toEqual({ 'acme-codex': '/y/acme' });
+    expect(await nextToolHomes({ 'acme-codex': '/x/acme' }, linuxHost({ ACME_CODEX_HOME: '' }), 'init')).toEqual({ homes: {}, changes: [{ tool: 'acme-codex', variable: 'ACME_CODEX_HOME', dir: null, previous: '/x/acme' }] });
+  });
+
+  it('names the default home an instance leaves on its first move, so init can release it', async () => {
+    useToolInstances(new Map([['acme-codex', instance]]));
+
+    expect((await nextToolHomes({}, linuxHost({ ACME_CODEX_HOME: '/x/acme' }), 'init')).changes).toEqual([{ tool: 'acme-codex', variable: 'ACME_CODEX_HOME', dir: '/x/acme', previous: '/home/m/.acme-codex' }]);
+    expect((await nextToolHomes({}, linuxHost({ ACME_CODEX_HOME: '/home/m/.acme-codex' }), 'init')).changes).toEqual([{ tool: 'acme-codex', variable: 'ACME_CODEX_HOME', dir: '/home/m/.acme-codex' }]);
+  });
+
+  it('is read from the record in a shell without the variable, and the record wins over another value, as for a shipped tool', () => {
+    useToolInstances(new Map([['acme-codex', instance]]));
+
+    expect(toolHomeOf('acme-codex', recorded({ 'acme-codex': '/x/acme' }))?.dir).toBe('/x/acme');
+    expect(toolHomeOf('acme-codex', recorded({ 'acme-codex': '/x/acme' }, { ACME_CODEX_HOME: '/y/acme' }))?.dir).toBe('/x/acme');
+    expect(toolHomeOf('acme-codex', recorded({}))?.dir).toBe('/home/m/.acme-codex');
+  });
+});
+
+describe('a recorded Codex root keeps the shared skills directory among its reads (#1886)', () => {
+  const host = linuxHost({}, ['/home/m/.codex-work']);
+  const install: Install = { toolPaths: DEFAULT_TOOL_PATHS, agents: {}, toolRoots: { codex: '/home/m/.codex-work' }, gitExclude: false, scope: 'user' };
+
+  it('reads the recorded skills directory and the shared one', async () => {
+    const skills = await locate('codex', 'skills', install, host);
+    const reads = skills.reads === 'unknown' ? [] : skills.reads.map((read) => read.path);
+
+    expect(reads).toEqual(['/home/m/.codex-work/skills', '/home/m/.agents/skills']);
+    expect(skills.shared?.path).toBe('/home/m/.agents/skills');
+    expect(unreadWrites(skills, host)).toEqual([]);
   });
 });

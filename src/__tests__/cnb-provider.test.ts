@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 
 // Provider modules import the logger; stub it so importing has no side effects.
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
   log: { info: vi.fn(), success: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), dim: vi.fn() },
   spinner: () => ({
     start: vi.fn().mockReturnThis(),
@@ -118,6 +118,21 @@ describe('cnbRepoClone credential persistence', () => {
     expect(cfgCall[0]).toEqual('git');
     expect(cfgCall[1]).toEqual(['config', '--local', 'credential.helper', '!cnb git-credential']);
     expect(cfgCall[2]?.cwd).toBe('/tmp/clone');
+  });
+
+  it('puts the long-path option ahead of the clone subcommand on Windows', () => {
+    process.env.CNB_TOKEN = 'tok123';
+    mockedSpawnSync.mockReturnValue({ status: 0, stdout: '', stderr: '' });
+    const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+
+    try {
+      cnbRepoClone('acme/harness', '/tmp/clone');
+    } finally {
+      platformSpy.mockRestore();
+    }
+
+    const cloneCall = mockedSpawnSync.mock.calls[0];
+    expect(cloneCall[1].slice(0, 2)).toEqual(['-c', 'core.longpaths=true']);
   });
 
   it('embeds the token in the clone URL and skips the helper-config step (CI path)', () => {

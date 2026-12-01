@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { benchmarkFixture, envelope, said, TEAM_URL, type BenchmarkFixture } from '../helpers/benchmark-fixture.js';
+import { benchmarkFixture, envelope, said, TEAM_URL, type BenchmarkFixture, type CliResult } from '../helpers/benchmark-fixture.js';
 
 const fixtures: BenchmarkFixture[] = [];
 
@@ -181,81 +181,91 @@ describe('a team benchmark workflow', () => {
     });
     fixtures.push(fixture);
 
-    const started = await fixture.teamai(['workflow', 'start', 'teamai-benchmark', '--driver', 'local', '--sandbox', '--timeout', '10m', '--inputs', '{"suite":"fix","aliases":"team"}']);
+    const started = await fixture.teamai(['workflow', 'start', 'teamai-benchmark', '--driver', 'local', '--sandbox', '--timeout', '10m', '--inputs', '{"suite":"fix","aliases":"team","tasks":[],"arms":[],"fail_on_regression":false}']);
 
     expect(started.code, said(started)).toBe(1);
     expect(envelope(started).error).toMatchObject({ code: 'workflow_namespace_conflict' });
     expect(fixture.runIds()).toEqual([]);
   }, 180_000);
 
-  it('is refused by benchmark run, leaving no run, when it takes no input suite', async () => {
-    const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: true });
-    fixtures.push(fixture);
-    fixture.pushTeam({ 'workflows/teamai-benchmark.yaml': RELAXED.replace('inputs: { suite: string }', 'inputs: { name: string }').replaceAll('inputs.suite', 'inputs.name') });
-    const pulled = await fixture.teamai(['pull']);
-
-    const ran = await fixture.teamai(['benchmark', 'run', 'fix']);
-
-    expect(pulled.code, said(pulled)).toBe(0);
-    expect(ran.code).toBe(1);
-    expect(envelope(ran).error).toEqual({ code: 'invalid_inputs', message: 'The team\'s workflows/teamai-benchmark.yaml replaces teamai\'s benchmark workflow and takes no input suite, so teamai benchmark run cannot give it the suite. Add inputs: { suite: string } to it, or remove it to run teamai\'s default.' });
-    expect(fixture.runIds()).toEqual([]);
-  }, 180_000);
-
-  it('is refused by benchmark run --member-aliases, leaving no run, when it takes no input aliases', async () => {
+  it('is refused by benchmark run --task or --arm, leaving no run, when it takes no input tasks or arms', async () => {
     const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: true });
     fixtures.push(fixture);
     fixture.pushTeam({ 'workflows/teamai-benchmark.yaml': RELAXED });
     const pulled = await fixture.teamai(['pull']);
 
-    const ran = await fixture.teamai(['benchmark', 'run', 'fix', '--member-aliases']);
+    const task = await fixture.teamai(['benchmark', 'run', 'fix', '--task', 'fix']);
+    const arm = await fixture.teamai(['benchmark', 'run', 'fix', '--arm', 'claude']);
+
+    expect(pulled.code, said(pulled)).toBe(0);
+    expect(task.code).toBe(1);
+    expect(envelope(task).error).toEqual({ code: 'invalid_inputs', message: 'The team\'s workflows/teamai-benchmark.yaml replaces teamai\'s benchmark workflow and takes no input tasks, so teamai benchmark run cannot give it --task. Add tasks: [string] to its inputs and pass it to teamai benchmark plan --tasks, or run without --task.' });
+    expect(arm.code).toBe(1);
+    expect(envelope(arm).error).toEqual({ code: 'invalid_inputs', message: 'The team\'s workflows/teamai-benchmark.yaml replaces teamai\'s benchmark workflow and takes no input arms, so teamai benchmark run cannot give it --arm. Add arms: [string] to its inputs and pass it to teamai benchmark plan --arms, or run without --arm.' });
+    expect(fixture.runIds()).toEqual([]);
+  }, 180_000);
+
+  it('is refused by benchmark run --fail-on-regression, leaving no run, when it takes no input fail_on_regression', async () => {
+    const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: true });
+    fixtures.push(fixture);
+    fixture.pushTeam({ 'workflows/teamai-benchmark.yaml': RELAXED });
+    const pulled = await fixture.teamai(['pull']);
+
+    const ran = await fixture.teamai(['benchmark', 'run', 'fix', '--fail-on-regression']);
 
     expect(pulled.code, said(pulled)).toBe(0);
     expect(ran.code).toBe(1);
-    expect(envelope(ran).error).toEqual({ code: 'invalid_inputs', message: 'The team\'s workflows/teamai-benchmark.yaml replaces teamai\'s benchmark workflow and takes no input aliases, so teamai benchmark run cannot give it --member-aliases. Add aliases: string to its inputs and pass it to teamai benchmark plan --aliases, or run without --member-aliases.' });
+    expect(envelope(ran).error).toEqual({ code: 'invalid_inputs', message: 'The team\'s workflows/teamai-benchmark.yaml replaces teamai\'s benchmark workflow and takes no input fail_on_regression, so teamai benchmark run cannot give it --fail-on-regression. Add fail_on_regression: boolean to its inputs and pass it to teamai benchmark report as COMPARE, or run without --fail-on-regression.' });
     expect(fixture.runIds()).toEqual([]);
   }, 180_000);
 });
 
 /** A team benchmark workflow whose plan step prints a plan of a schemaVersion no teamai reads, and a bundle of `steps`. */
 function futurePlan(steps: ReadonlyArray<Record<string, unknown>>): string {
-  const printed = { definition: { definition: { schemaVersion: 'v1alpha1', name: 'future', description: 'A newer plan.', steps } }, plan: { schemaVersion: 99 } };
+  const printed = { definition: { definition: { schemaVersion: 'v1alpha1', name: 'future', description: 'A newer plan.', steps } }, plan: { schemaVersion: 99, suite: { name: 'fix' } } };
   return RELAXED.replace('command: teamai benchmark plan "$SUITE"', `command: node -e 'process.stdout.write(process.argv[1])' '${JSON.stringify(printed)}'`);
 }
 
 const StepsSchema = z.object({ steps: z.array(z.object({ id: z.string(), status: z.string(), message: z.string().optional() }).passthrough()) }).passthrough();
-const FUTURE = 'printed a benchmark plan of schemaVersion 99, and this teamai reads only schemaVersion 1. Run the benchmark with the teamai that planned it, or start it again.';
+const FUTURE = 'measures a benchmark plan of schemaVersion 99, which the teamai that started it froze, and this teamai reads only schemaVersion 3, so the run cannot go on here. Run it with the teamai that started it, or start the suite again with teamai benchmark run fix.';
 
 describe('a plan of an unknown schemaVersion', () => {
-  it('fails the report, and benchmark run exits 1 though the run succeeded', async () => {
+  it('runs none of the steps it planned, and benchmark run exits 1 naming teamai benchmark run', async () => {
     const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: false });
     fixtures.push(fixture);
     fixture.pushTeam({ 'workflows/teamai-benchmark.yaml': futurePlan([{ id: 'noop', command: 'node -e 0' }]) });
     const pulled = await fixture.teamai(['pull']);
 
     const ran = await fixture.teamai(['benchmark', 'run', 'fix']);
-    const done = z.object({ run: z.string() }).passthrough().parse(envelope(ran).data?.done);
-    const report = StepsSchema.parse(fixture.runFile(done.run)).steps.find((step) => step.id === 'report');
+    const refused = z.object({ code: z.string(), message: z.string() }).parse(envelope(ran).error);
+    const runId = /^Run (r[0-9a-f]+) /.exec(refused.message)?.[1] ?? '';
+    const started = StepsSchema.parse(fixture.runFile(runId)).steps.filter((step) => !['pending', 'running'].includes(step.status)).map((step) => step.id);
 
     expect(pulled.code, said(pulled)).toBe(0);
     expect(ran.code, said(ran)).toBe(1);
-    expect(done).toMatchObject({ outcome: 'succeeded', finally: [{ id: 'report', outcome: 'failed' }] });
-    expect(report).toMatchObject({ status: 'failed', message: expect.stringContaining(FUTURE) });
+    expect(refused).toEqual({ code: 'benchmark_plan_outdated', message: `Run ${runId} ${FUTURE}` });
+    expect(started).toEqual(['plan']);
   }, 180_000);
 
-  it('fails a benchmark check', async () => {
-    const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: false });
+});
+
+describe('the driver workflows.driver names', () => {
+  it('is the one benchmark run and self-improvement run start for: none leaves each run open for any driver', async () => {
+    const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: true });
     fixtures.push(fixture);
-    fixture.pushTeam({ 'workflows/teamai-benchmark.yaml': futurePlan([{ id: 'check', command: 'teamai benchmark check --trial' }]) });
+    fixture.pushTeam({ 'teamai.yaml': `team: acme\nrepo: ${TEAM_URL}\nprovider: git\nworkflows:\n  driver: none\n` });
     const pulled = await fixture.teamai(['pull']);
 
-    const ran = await fixture.teamai(['benchmark', 'run', 'fix']);
-    const done = z.object({ run: z.string() }).passthrough().parse(envelope(ran).data?.done);
-    const check = StepsSchema.parse(fixture.runFile(done.run)).steps.find((step) => step.id === 'trials.check');
+    const benchmark = await fixture.teamai(['benchmark', 'run', 'fix']);
+    const improvement = await fixture.teamai(['self-improvement', 'run', 'fix-rate', '--suite', 'fix']);
+    const left = (ran: CliResult) => z.object({ run: z.string() }).passthrough().parse(envelope(ran).data).run;
 
     expect(pulled.code, said(pulled)).toBe(0);
-    expect(ran.code).toBe(1);
-    expect(check).toMatchObject({ status: 'failed', message: expect.stringContaining(FUTURE) });
+    expect(benchmark.code, said(benchmark)).toBe(0);
+    expect(benchmark.stderr).toContain(`Left open: run ${left(benchmark)} of teamai-benchmark, which workflows.driver none leaves to any driver.`);
+    expect(improvement.code, said(improvement)).toBe(0);
+    expect(improvement.stderr).toContain(`Left open: run ${left(improvement)} of teamai-self-improvement, which workflows.driver none leaves to any driver.`);
+    expect(fixture.toolLaunches()).toEqual([]);
   }, 180_000);
 });
 
@@ -264,8 +274,8 @@ describe('the benchmark workflow', () => {
     const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: true });
     fixtures.push(fixture);
 
-    const unbounded = await fixture.teamai(['workflow', 'start', 'teamai-benchmark', '--inputs', '{"suite":"fix","aliases":"team"}', '--driver', 'local']);
-    const longer = await fixture.teamai(['workflow', 'start', 'teamai-benchmark', '--inputs', '{"suite":"fix","aliases":"team"}', '--driver', 'local', '--timeout', '11m']);
+    const unbounded = await fixture.teamai(['workflow', 'start', 'teamai-benchmark', '--inputs', '{"suite":"fix","aliases":"team","tasks":[],"arms":[],"fail_on_regression":false}', '--driver', 'local']);
+    const longer = await fixture.teamai(['workflow', 'start', 'teamai-benchmark', '--inputs', '{"suite":"fix","aliases":"team","tasks":[],"arms":[],"fail_on_regression":false}', '--driver', 'local', '--timeout', '11m']);
 
     expect(unbounded.code, said(unbounded)).toBe(1);
     expect(envelope(unbounded).data?.done).toMatchObject({ outcome: 'failed' });

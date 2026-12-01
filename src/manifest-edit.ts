@@ -1,6 +1,6 @@
-import { DetachedTeamRepoError, pullRepo, pushRepoBranch, checkoutMaster, generateBranchName } from './utils/git.js';
-import { log, spinner } from './utils/logger.js';
-import { createPrWithFallback } from './push.js';
+import { DetachedTeamRepoError, pullRepo, pushRepoBranch, checkoutMaster, unusedBranchName } from './utils/git.js';
+import { log, spinner } from '@teamai/shared/log';
+import { createPrWithFallback, providerOpensPullRequests } from './push.js';
 import type { TeamaiConfig, LocalConfig } from './types.js';
 
 // Shared plumbing for the admin commands that edit `manifest/*.yaml`
@@ -20,7 +20,7 @@ export async function pullLatest(repoPath: string): Promise<void> {
 
 /**
  * Run a manifest admin edit (write manifest + open PR) against the right repo.
- * In single-repo mode the manifest is knowledge on main, so the edit runs inside
+ * In self mode the manifest is knowledge on main, so the edit runs inside
  * an isolated knowledge worktree (never the user's active tree); otherwise the
  * team repo clone is pulled first. A dry run reads the post-pull branch contents
  * from a throwaway checkout instead and never pulls, since the pull can reset a clone
@@ -51,14 +51,17 @@ export async function runManifestEdit(
             await withKnowledgeWorktree(localConfig, body);
         }
     } catch (e) {
+        // Every branch is a failed edit: the caller asked for a manifest change
+        // and did not get one, so the exit code says so whichever way it failed.
         if (e instanceof DirtyPreviewError || e instanceof DetachedTeamRepoError) {
             log.error(e.message);
-            process.exitCode = 1;
         } else if (e instanceof EmptyRepoError) {
             log.error(e.message);
         } else {
             log.error(`${label} update failed: ${e instanceof Error ? e.message : String(e)}`);
         }
+
+        process.exitCode = 1;
     }
 }
 
@@ -70,7 +73,7 @@ export async function pushManifestChange(input: {
     prDescription: string;
 }): Promise<void> {
     const { repoPath, teamConfig, localConfig, commitMsg, prDescription } = input;
-    const branchName = generateBranchName(localConfig.username);
+    const branchName = await unusedBranchName(repoPath, localConfig.username);
 
     try {
         const hasChanges = await pushRepoBranch(
@@ -88,7 +91,7 @@ export async function pushManifestChange(input: {
 
         log.success(`Pushed branch ${branchName}`);
 
-        await createPrWithFallback(
+        const prUrl = await createPrWithFallback(
             teamConfig,
             localConfig,
             branchName,
@@ -96,8 +99,15 @@ export async function pushManifestChange(input: {
             prDescription,
         );
 
+        // A branch no one reviews does not deliver the edit, so the manifest
+        // change is not done — unless nothing here opens pull requests at all:
+        // a provider that reaches only git, or a remote that names no hosted
+        // repository.
+        if (!prUrl && providerOpensPullRequests(teamConfig, localConfig)) process.exitCode = 1;
+
         await checkoutMaster(repoPath);
     } catch (e) {
         log.error(`Push failed: ${e instanceof Error ? e.message : String(e)}`);
+        process.exitCode = 1;
     }
 }

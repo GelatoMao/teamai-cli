@@ -1,13 +1,12 @@
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { syncScorersThenWorkflows } from '../scorers/team-sync.js';
 import type { LocalConfig } from '../types.js';
 import { knownSecrets } from '../env-resolution.js';
-import { syncWorkflowDefinitions } from '../workflow/cache.js';
-import { leaseNext, reportAttempt, startRun } from '../workflow/engine.js';
+import { leaseNext, reportAttempt, startRun, type SoleDriver } from '../workflow/engine.js';
 import { retryStep } from '../workflow/run-controls.js';
 import { readRun } from '../workflow/store.js';
 import type { DriverCan } from '../workflow/requirements.js';
@@ -52,7 +51,7 @@ outputs:
 
 async function startPlanned(config: LocalConfig, body = PLANNED): Promise<string> {
   fs.writeFileSync(path.join(config.repo.localPath, 'workflows', 'planned.yaml'), body);
-  await syncWorkflowDefinitions(config);
+  await syncScorersThenWorkflows(config);
   const started = await startRun(config, 'planned', {}, { secrets: await knownSecrets(config) });
   if ('error' in started) throw new Error(started.error.message);
   return String(started.data.run);
@@ -91,6 +90,14 @@ describe('workflow: { from }', () => {
     expect(run.admitted?.plan?.hash).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  it('leases the steps of the workflow a run admitted one at a time, never whole, to a driver that runs whole workflows', async () => {
+    const config = testConfig();
+    const runId = await startPlanned(config);
+    await settle(config, runId, 'plan', { definition: { definition: GENERATED }, plan: { trials: ['hello'] } });
+
+    expect(await leaseNext(config, runId, driver, { can: { workspace: ['read-only'], workflow: true } })).toMatchObject({ data: { lease: { step: 'trials.hello' } } });
+  });
+
   it('admits a bundle whose producer reuses one object in two steps', async () => {
     const config = testConfig();
     const runId = await startPlanned(config);
@@ -120,7 +127,7 @@ describe('a workflow output run in a copy with a role', () => {
     fs.mkdirSync(path.join(config.repo.localPath, 'manifest'));
     fs.writeFileSync(path.join(config.repo.localPath, 'manifest', 'roles.yaml'), 'version: 1\nroles:\n  - id: review\n    resources: { knowledge: [], skills: [review] }\n  - id: spec\n    resources: { knowledge: [], skills: [spec] }\n');
     fs.writeFileSync(path.join(config.repo.localPath, 'workflows', 'planned.yaml'), PLANNED_IN_ROLE_COPY);
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
     const started = await startRun(config, 'planned', {}, { secrets: await knownSecrets(config), base: { ref: 'main', commit: 'a'.repeat(40) } });
     if ('error' in started) throw new Error(started.error.message);
     const runId = String(started.data.run);
@@ -165,19 +172,21 @@ describe('admitting a workflow output', () => {
 
   it.each([
     ['a value that is no bundle', { definition: 'generated' },
-      'Step "plan" output definition is not a workflow this run can admit: definition: Invalid input: expected record, received string; a bundle is { definition, workflows?, scorers?, teamRevision? }'],
+      'Step "plan" output definition is not a workflow this run can admit: definition: Invalid input: expected record, received string; a bundle is { definition, workflows? }'],
     ['a bundle with a key it does not define', { definition: GENERATED, trials: 3 },
-      'Step "plan" output definition is not a workflow this run can admit: Unrecognized key: "trials"; a bundle is { definition, workflows?, scorers?, teamRevision? }'],
+      'Step "plan" output definition is not a workflow this run can admit: Unrecognized key: "trials"; a bundle is { definition, workflows? }'],
     ['a definition that does not parse', { definition: { ...GENERATED, steps: [{ id: 'hello' }] } },
-      'Step "plan" output definition is not a workflow this run can admit: workflows/generated.yaml:5: field "steps[0]": a step has exactly one action: command, prompt, prompt_file, or workflow; or no action with end, approve, or choose'],
+      'Step "plan" output definition is not a workflow this run can admit: workflows/generated.yaml:5: field "steps[0]": a step has exactly one action: command, prompt, prompt_file, answer, answer_file, or workflow; or no action with end, approve, or choose'],
     ['a from step of its own', { definition: { ...GENERATED, steps: [{ id: 'make', command: 'node make.js', output: { definition: 'workflow' } }, { id: 'run', needs: ['make'], workflow: { from: 'make' } }] } },
       'Step "plan" output definition is not a workflow this run can admit: workflows/generated.yaml: step "run" runs workflow: { from }, which a workflow output may not'],
     ['a prompt file', { definition: { ...GENERATED, steps: [{ id: 'hello', prompt_file: 'prompts/hello.md' }] } },
       'Step "plan" output definition is not a workflow this run can admit: workflows/generated.yaml: step "hello" has prompt_file, which a workflow output may not; print the prompt as prompt'],
+    ['an answer file', { definition: { ...GENERATED, steps: [{ id: 'hello', answer_file: 'prompts/hello.md', output: { text: 'string' } }] } },
+      'Step "plan" output definition is not a workflow this run can admit: workflows/generated.yaml: step "hello" has answer_file, which a workflow output may not; print the answer as answer'],
     ['finally steps', { definition: { ...GENERATED, finally: [{ id: 'tidy', command: 'rm -rf tmp' }] } },
       'Step "plan" output definition is not a workflow this run can admit: workflows/generated.yaml has finally steps, which a workflow output may not; only a run of that workflow runs them'],
-    ['a generated scorer without a colon', { definition: GENERATED, scorers: { correctness: { sourceHash: 'h', content: 'c', generated: true } } },
-      'Step "plan" output definition is not a workflow this run can admit: scorers.correctness: a generated scorer name holds a colon, such as teamai:correctness:<task>; a bundle is { definition, workflows?, scorers?, teamRevision? }'],
+    ['scorers, which a run reads at its team pin and from its own files', { definition: GENERATED, scorers: { 'teamai:correctness:fix': { sourceHash: 'h', content: 'c', generated: true } } },
+      'Step "plan" output definition is not a workflow this run can admit: Unrecognized key: "scorers"; a bundle is { definition, workflows? }'],
     ['a named workflow that names a credential a strict sandbox withholds', {
       definition: { ...GENERATED, steps: [{ id: 'hello', workflow: 'inner.0123456789ab', requires: { isolation: 'sandbox', strict: true } }] },
       workflows: { 'inner.0123456789ab': inner([{ id: 'push', command: 'git push', requires: { env: ['GH_TOKEN'] } }]) },
@@ -189,7 +198,7 @@ describe('admitting a workflow output', () => {
     ['a named workflow that does not parse', {
       definition: GENERATED,
       workflows: { 'inner.0123456789ab': inner([{ id: 'work' }]) },
-    }, 'Step "plan" output definition is not a workflow this run can admit: workflows/inner.0123456789ab.yaml:5: field "steps[0]": a step has exactly one action: command, prompt, prompt_file, or workflow; or no action with end, approve, or choose'],
+    }, 'Step "plan" output definition is not a workflow this run can admit: workflows/inner.0123456789ab.yaml:5: field "steps[0]": a step has exactly one action: command, prompt, prompt_file, answer, answer_file, or workflow; or no action with end, approve, or choose'],
     ['named workflows that run each other', {
       definition: { ...GENERATED, steps: [{ id: 'hello', workflow: 'inner.0123456789ab' }] },
       workflows: {
@@ -198,8 +207,6 @@ describe('admitting a workflow output', () => {
       },
     }, 'Step "plan" output definition is not a workflow this run can admit: workflows/inner.0123456789ab.yaml:6: field "steps[0].workflow": step "there" runs workflow "inner.ba9876543210" in a cycle: inner.0123456789ab -> inner.ba9876543210 -> inner.0123456789ab'],
     ['a definition with no name', { definition: { schemaVersion: 'v1alpha1', description: 'Say hello.', steps: [{ id: 'hello', command: 'node hello.js' }] } }, 'Step "plan" output definition is not a workflow this run can admit: workflows/definition.yaml:1: field "name": name must be a non-empty token'],
-    ['a team commit that does not exist', { definition: GENERATED, teamRevision: 'deadbeefdeadbeef' },
-      expect.stringMatching(/^Step "plan" output definition is not a workflow this run can admit: its team scorers could not be read at team commit deadbeefdeadbeef: the team repo at .+ does not have it/)],
   ])('fails the producer for %s, and runs nothing it printed', async (_case, definition, message) => {
     const config = testConfig();
     const runId = await startPlanned(config);
@@ -270,31 +277,12 @@ describe('admitting a workflow output', () => {
     expect(JSON.stringify(reported)).not.toContain('sekrit-value-123');
   });
 
-  it('fails the producer when a team scorer its output lists holds a secret value, and stores no copy of it', async () => {
-    const config = testConfig();
-    fs.mkdirSync(path.join(config.repo.localPath, 'scorers'));
-    fs.writeFileSync(path.join(config.repo.localPath, 'scorers', 'quality.md'), '---\nlabels:\n  - { value: ok, score: 1, description: Fine. }\n  - { value: bad, score: 0, description: Not. }\npassingScore: 1\n---\nCompare with sekrit-value-123.\n');
-    const runId = await startPlanned(config);
-    const secrets = { DEPLOY_TOKEN: 'sekrit-value-123' };
-    const { lease } = LeaseSchema.parse(await leaseNext(config, runId, driver)).data;
-
-    const reported = await reportAttempt(config, runId, {
-      attempt: lease.attempt, revision: lease.revision, outcome: 'success', driver,
-      outputs: { definition: { definition: { ...GENERATED, steps: [{ id: 'hello', prompt: 'Say hello.', scorers: { names: ['quality'] } }] } }, plan: {} },
-    }, secrets);
-
-    expect(reported).toMatchObject({ data: { step: { status: 'failed', failure: { code: 'invalid_output', message: expect.stringContaining('scorer quality holds the value of DEPLOY_TOKEN') } } } });
-    expect(JSON.stringify(await readRun(config, runId))).not.toContain('sekrit-value-123');
-  });
-
-  it('runs a named workflow the bundle brings, and pins its generated scorers under their names', async () => {
+  it('runs a named workflow the bundle brings, under the name it brings it by', async () => {
     const config = testConfig();
     const runId = await startPlanned(config);
-    const pin = { sourceHash: 'h1', relativePath: 'benchmarks/s/tasks/fix.yaml', content: '---\nlabels:\n  - { value: ok, score: 1, description: Fine. }\npassingScore: 1\n---\nJudge it.\n', generated: true };
     const bundle = {
       definition: { ...GENERATED, steps: [{ id: 'arm', workflow: 'inner.0123456789ab' }] },
       workflows: { 'inner.0123456789ab': inner([{ id: 'work', command: 'node work.js' }]) },
-      scorers: { 'teamai:correctness:fix': pin },
     };
 
     await settle(config, runId, 'plan', { definition: bundle, plan: {} });
@@ -305,7 +293,6 @@ describe('admitting a workflow output', () => {
     const run = await readRun(config, runId);
     if (typeof run !== 'object') throw new Error(`run ${run}`);
     expect(Object.keys(run.workflows ?? {})).toEqual(['inner.0123456789ab']);
-    expect(run.scorers).toEqual({ 'teamai:correctness:fix': pin });
   });
 });
 
@@ -330,7 +317,7 @@ outputs:`)}`);
     const reported = await settle(config, runId, 'plan', { definition: { definition: GENERATED, workflows }, plan: {} });
 
     expect(reported).toMatchObject({ data: { step: { status: 'failed', failure: { code: 'invalid_output',
-      message: 'Step "plan" output definition brings "inner.0123456789ab", which this run already holds with other content; name each workflow and generated scorer by its content.' } } } });
+      message: 'Step "plan" output definition brings "inner.0123456789ab", which this run already holds with other content; name each workflow by its content.' } } } });
     const run = await readRun(config, runId);
     expect(typeof run === 'object' && run.workflows?.['inner.0123456789ab']?.steps).toEqual([{ id: 'work', command: 'node team-work.js' }]);
   });
@@ -350,7 +337,7 @@ steps:
     loop: { back_to: round, max_iterations: 2 }
 `);
 
-    const synced = await syncWorkflowDefinitions(config);
+    const synced = await syncScorersThenWorkflows(config);
     const started = await startRun(config, 'planned', {}, { secrets: await knownSecrets(config) });
 
     expect(synced.invalid.map((diagnostic) => diagnostic.message)).toContain('step "round" runs workflow "produce", whose step "plan" outputs a workflow, so it runs once; step "round" may not repeat in a loop or run per item of a for_each');
@@ -378,7 +365,7 @@ describe('a run with a from step', () => {
   ])('of workflow %s with aliases %s, names the command that starts it again', async (name, aliases, command) => {
     const config = testConfig();
     fs.writeFileSync(path.join(config.repo.localPath, 'workflows', `${name}.yaml`), PLANNED.replace('name: planned', `name: ${name}\ninputs: { suite: string, aliases: string }`));
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
     const started = await startRun(config, name, { suite: 'fix', aliases }, { secrets: await knownSecrets(config) });
     if ('error' in started) throw new Error(started.error.message);
     const runId = String(started.data.run);
@@ -388,50 +375,63 @@ describe('a run with a from step', () => {
   });
 });
 
-describe('the team scorers a bundle lists', () => {
-  const scorer = (rubric: string) => `---
-labels:
-  - { value: good, score: 1, description: Fine. }
-  - { value: bad, score: 0, description: Not fine. }
-passingScore: 1
----
-${rubric}
-`;
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' }).toString().trim();
+describe('workflow: { from } on a driver that launches no AI tool, as the built-in host', () => {
+  const HOST: SoleDriver = { driver: 'host', offers: [{ runtime: 'host', inProcess: true, can: { tools: [], prompt: false, answer: false } }] };
+  const SCORED = { ...GENERATED, steps: [{ id: 'tidy', workflow: { steps: [{ id: 'lint', command: 'node lint.js' }] }, scorers: ['quality'] }] };
 
-  it('pins them as the team commit the bundle names stores them, not as the member has them now', async () => {
+  it('fails the step that runs a produced workflow with a scored step, before any of its steps runs, as a start refuses one it knows', async () => {
     const config = testConfig();
-    const root = path.dirname(config.repo.localPath);
-    const file = path.join(config.repo.localPath, 'scorers', 'quality.md');
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, scorer('Judge as the team did then.'));
-    git(root, 'init', '--quiet');
-    git(root, 'add', '-A');
-    git(root, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '--quiet', '-m', 'scorer');
-    const frozen = git(root, 'rev-parse', 'HEAD');
-    fs.writeFileSync(file, scorer('Judge as the team does now.'));
-    const runId = await startPlanned(config);
-    const definition = { ...GENERATED, steps: [{ id: 'fix', prompt: 'Fix it.', scorers: ['quality'] }] };
+    fs.mkdirSync(path.join(config.repo.localPath, 'scorers'), { recursive: true });
+    fs.writeFileSync(path.join(config.repo.localPath, 'scorers', 'quality.md'), '---\nlabels:\n  - { value: good, score: 1, description: Did the work }\n  - { value: bad, score: 0, description: Did not }\npassingScore: 1\nsamplingRate: 100\n---\nJudge the work.\n');
+    fs.writeFileSync(path.join(config.repo.localPath, 'workflows', 'planned.yaml'), PLANNED);
+    await syncScorersThenWorkflows(config);
+    const started = await startRun(config, 'planned', {}, { secrets: await knownSecrets(config), alone: HOST });
+    if ('error' in started) throw new Error(started.error.message);
+    const runId = String(started.data.run);
+    const onHost = { can: HOST.offers[0].can, alone: HOST };
+    const { lease } = LeaseSchema.parse(await leaseNext(config, runId, driver, onHost)).data;
+    await reportAttempt(config, runId, { attempt: lease.attempt, revision: lease.revision, outcome: 'success', driver, outputs: { definition: { definition: SCORED }, plan: {} } });
 
-    await settle(config, runId, 'plan', { definition: { definition, teamRevision: frozen }, plan: {} });
-
+    expect(await leaseNext(config, runId, driver, onHost)).toMatchObject({ data: { done: { outcome: 'failed' } } });
+    expect(await readRun(config, runId)).toMatchObject({
+      steps: expect.arrayContaining([
+        expect.objectContaining({ id: 'plan', status: 'succeeded' }),
+        expect.objectContaining({ id: 'trials', status: 'failed', failure: { code: 'requirement_unmet', message: 'Step "tidy" is scored, and its judge runs on an AI tool, which driver "host" does not launch: it runs only commands, gates and workflows whose steps need none. Run the workflow with --driver local.' } }),
+      ]),
+    });
+    // No step of the produced workflow ran: its inline workflow step is cancelled, and the command in it skipped unstarted.
     const run = await readRun(config, runId);
     if (typeof run !== 'object') throw new Error(`run ${run}`);
-    expect(run.scorers?.quality?.content).toContain('Judge as the team did then.');
+    expect(run.steps.filter((step) => step.id.startsWith('trials.')).map(({ id, status }) => ({ id, status }))).toEqual([{ id: 'trials.tidy', status: 'cancelled' }, { id: 'trials.tidy.lint', status: 'skipped' }]);
   });
+});
 
-  it('pins them from the member cache when the bundle names no team commit', async () => {
+describe('workflow: { from } per item of a for_each, on a driver that launches no AI tool', () => {
+  const HOST: SoleDriver = { driver: 'host', offers: [{ runtime: 'host', inProcess: true, can: { tools: [], prompt: false, answer: false } }] };
+  const PROMPTED = { ...GENERATED, steps: [{ id: 'hello', command: 'node hello.js' }, { id: 'ask', needs: ['hello'], prompt: 'Review the greeting.' }] };
+  const EACH = PLANNED.replace('    workflow: { from: plan }\n', '    for_each: { items: steps.plan.outputs.plan, max_parallel: 1 }\n    workflow: { from: plan }\n');
+
+  it('leases no step of an item that starts once the item before it is refused, in the same next', async () => {
     const config = testConfig();
-    const file = path.join(config.repo.localPath, 'scorers', 'quality.md');
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, scorer('Judge as the member has it.'));
-    const runId = await startPlanned(config);
-    const definition = { ...GENERATED, steps: [{ id: 'fix', prompt: 'Fix it.', scorers: ['quality'] }] };
+    fs.mkdirSync(path.join(config.repo.localPath, 'scorers'), { recursive: true });
+    fs.writeFileSync(path.join(config.repo.localPath, 'scorers', 'quality.md'), '---\nlabels:\n  - { value: good, score: 1, description: Did the work }\n  - { value: bad, score: 0, description: Did not }\npassingScore: 1\nsamplingRate: 100\n---\nJudge the work.\n');
+    fs.writeFileSync(path.join(config.repo.localPath, 'workflows', 'planned.yaml'), EACH);
+    await syncScorersThenWorkflows(config);
+    const started = await startRun(config, 'planned', {}, { secrets: await knownSecrets(config), alone: HOST });
+    if ('error' in started) throw new Error(started.error.message);
+    const runId = String(started.data.run);
+    const onHost = { can: HOST.offers[0].can, alone: HOST };
+    const { lease } = LeaseSchema.parse(await leaseNext(config, runId, driver, onHost)).data;
+    await reportAttempt(config, runId, { attempt: lease.attempt, revision: lease.revision, outcome: 'success', driver, outputs: { definition: { definition: PROMPTED }, plan: ['a', 'b'] } });
 
-    await settle(config, runId, 'plan', { definition: { definition }, plan: {} });
-
+    const next = await leaseNext(config, runId, driver, onHost);
     const run = await readRun(config, runId);
     if (typeof run !== 'object') throw new Error(`run ${run}`);
-    expect(run.scorers?.quality?.content).toContain('Judge as the member has it.');
+
+    const trials = run.steps.filter((step) => step.id.startsWith('trials')).map(({ id, status }) => ({ id, status }));
+    // The second item starts only once the first is refused, the case this pins.
+    expect(trials).toContainEqual({ id: 'trials[1]', status: 'failed' });
+    expect(trials).not.toContainEqual(expect.objectContaining({ status: 'leased' }));
+    expect(next).toMatchObject({ data: { done: { outcome: 'failed' } } });
   });
 });

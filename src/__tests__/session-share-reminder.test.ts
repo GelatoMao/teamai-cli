@@ -4,15 +4,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
+import { syncScorersThenWorkflows } from '../scorers/team-sync.js';
 import { loadLocalConfigForScope } from '../config.js';
 import { readContributeState, writeContributeState } from '../contribute-check.js';
 import { buildHandlerRegistry } from '../hook-handlers.js';
 import { SessionShare } from '../session-share.js';
 import type { LocalConfig } from '../types.js';
-import { CONTRIBUTE_BASE_THRESHOLD, CONTRIBUTE_SMART_THRESHOLD } from '../types.js';
 import { AGENT_SESSION_ENV } from '../utils/session-id.js';
-import { syncWorkflowDefinitions } from '../workflow/cache.js';
 import { skillHarness } from './helpers/skill-harness.js';
+
+/** min_tools and min_score of hooks/teamai-friction-reminder/HOOK.yaml, teamai's default. */
+const CONTRIBUTE_BASE_THRESHOLD = 15;
+const CONTRIBUTE_SMART_THRESHOLD = 20;
 
 const SESSION = '7c1e0000-0000-4000-8000-000000000003';
 const DESCRIBE = 'teamai workflow start --describe teamai-share-learnings --driver skill';
@@ -64,7 +67,7 @@ async function stopOf(tool: string, config: LocalConfig | null, payload: Record<
   if (!stop) throw new Error('no contribute-check handler');
   const output = await stop.execute({ session_id: SESSION, cwd: project, ...payload }, tool, config);
   if (output === null) return null;
-  const parsed = z.object({ hookSpecificOutput: z.object({ additionalContext: z.string() }) }).safeParse(JSON.parse(output));
+  const parsed = z.object({ hookSpecificOutput: z.object({ additionalContext: z.string() }) }).safeParse(JSON.parse(String(output)));
   return parsed.success ? parsed.data.hookSpecificOutput.additionalContext : null;
 }
 
@@ -143,7 +146,7 @@ describe('the friction reminder keeps today\'s text, offering nothing,', () => {
     const workflows = path.join(config.repo.localPath, 'workflows');
     fs.mkdirSync(workflows);
     fs.writeFileSync(path.join(workflows, 'teamai-share-learnings.yaml'), 'schemaVersion: v1alpha1\nname: teamai-share-learnings\ndescription: Our close-out, started by hand only.\ninvoke: deny\nsteps:\n  - id: note\n    command: node -e "console.log(\'closed\')"\n');
-    expect((await syncWorkflowDefinitions(config)).cached).toEqual(['teamai-share-learnings']);
+    expect((await syncScorersThenWorkflows(config)).cached).toEqual(['teamai-share-learnings']);
 
     await expectTodaysReminder(config);
   });
@@ -153,7 +156,7 @@ describe('the friction reminder keeps today\'s text, offering nothing,', () => {
     const workflows = path.join(config.repo.localPath, 'workflows');
     fs.mkdirSync(workflows);
     fs.writeFileSync(path.join(workflows, 'teamai-share-session.yaml'), 'schemaVersion: v1alpha1\nname: teamai-share-session\nalias: wrap-up\ndescription: Publish this session our way.\ninputs: { session: string, source: string }\nsteps:\n  - id: note\n    command: node -e "console.log(\'wrapped\')"\n');
-    expect((await syncWorkflowDefinitions(config)).cached).toEqual(['teamai-share-session']);
+    expect((await syncScorersThenWorkflows(config)).cached).toEqual(['teamai-share-session']);
 
     await expectTodaysReminder(config);
   });
@@ -174,7 +177,7 @@ steps:
     onTestFinished(() => fs.rmSync(harness.root, { recursive: true, force: true }));
     const started = await harness.call({ kind: 'start', name: 'note', answers: { confirmed: false }, inputs: undefined }, { session: SESSION });
     if (!('data' in started) || !('turn' in started.data)) throw new Error(JSON.stringify(started));
-    const offerTo = (sessionId: string) => SessionShare.reminderOffer(harness.config, { tool: 'claude', sessionId, cwd: harness.work, run: { runMode: 'attended' } }, { judgeTools: () => [] });
+    const offerTo = (sessionId: string) => SessionShare.reminderOffer(harness.config, { tool: 'claude', sessionId, cwd: harness.work, run: { runMode: 'attended' } });
 
     expect(await offerTo(SESSION)).toBeUndefined();
     expect(await offerTo('another-session')).toEqual({ publish: true, scorers: [] });
@@ -191,7 +194,7 @@ steps:
     const user = await memberConfig();
     fs.mkdirSync(path.join(user.repo.localPath, 'workflows'));
     fs.writeFileSync(path.join(user.repo.localPath, 'workflows', 'note.yaml'), NOTE);
-    await syncWorkflowDefinitions(user);
+    await syncScorersThenWorkflows(user);
     execFileSync('git', ['init', '-q', '-b', 'main', project]);
     execFileSync('git', ['-C', project, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'fixture']);
     const harness = await skillHarness({}, { install: { config: user, checkout: project } });
@@ -203,7 +206,7 @@ steps:
     if (!('data' in started) || !('turn' in started.data)) throw new Error(JSON.stringify(started));
     const inProject: LocalConfig = { ...user, scope: 'project', projectRoot: project, dataHome: path.join(project, '.teamai') };
 
-    expect(await SessionShare.reminderOffer(inProject, { tool: 'claude', sessionId: SESSION, cwd: project, run: { runMode: 'attended' } }, { judgeTools: () => [] })).toBeUndefined();
+    expect(await SessionShare.reminderOffer(inProject, { tool: 'claude', sessionId: SESSION, cwd: project, run: { runMode: 'attended' } })).toBeUndefined();
   });
 
   it('is nothing outside any project while the session drives a run of a project on this machine', async () => {
@@ -216,7 +219,7 @@ steps:
     fs.mkdirSync(partition, { recursive: true });
     fs.writeFileSync(path.join(partition, 'config.yaml'), `repo:\n  localPath: ${user.repo.localPath}\n  remote: https://example.test/acme/team.git\nusername: tester\nscope: project\nprojectRoot: ${project}\n`);
     const inProject: LocalConfig = { ...user, scope: 'project', projectRoot: project, dataHome: partition };
-    await syncWorkflowDefinitions(inProject);
+    await syncScorersThenWorkflows(inProject);
     const harness = await skillHarness({}, { install: { config: inProject, checkout: project } });
     onTestFinished(() => fs.rmSync(harness.root, { recursive: true, force: true }));
     vi.stubEnv('HOME', home);
@@ -224,6 +227,6 @@ steps:
     const started = await harness.call({ kind: 'start', name: 'note', answers: { confirmed: false }, inputs: undefined }, { session: SESSION });
     if (!('data' in started) || !('turn' in started.data)) throw new Error(JSON.stringify(started));
 
-    expect(await SessionShare.reminderOffer(user, { tool: 'claude', sessionId: SESSION, cwd: home, run: { runMode: 'attended' } }, { judgeTools: () => [] })).toBeUndefined();
+    expect(await SessionShare.reminderOffer(user, { tool: 'claude', sessionId: SESSION, cwd: home, run: { runMode: 'attended' } })).toBeUndefined();
   });
 });

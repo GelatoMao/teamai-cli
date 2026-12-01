@@ -1,8 +1,9 @@
 import YAML from 'yaml';
-import { parseYaml } from './utils/yaml.js';
+import { parseYaml } from '@teamai/shared/yaml';
 import { ZodError, z } from 'zod';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   TeamaiConfigSchema,
   LocalConfigSchema,
@@ -20,22 +21,28 @@ import {
   getDataHome,
   MemberSettingsSchema,
   MemberWorkflowSettingsSchema,
+  DriverTuningSchema,
+  type DriverTuning,
   WorkflowToolSchema,
   type MemberSettings,
   type MemberWorkflowSettings,
   type RoleAssignment,
-  type JsonValue,
   SELF_BRANCH_HOME_DIRNAME,
 } from './types.js';
-import { readFileIfExists, readFileSafe, readJson, writeFileAtomic, writeJsonAtomic, expandHome, pathExists } from './utils/fs.js';
+import type { JsonValue } from '@teamai/shared/json';
+import { readFileIfExists, readFileSafe, readJson, writeFileAtomic, writeJsonAtomic, pathExists } from './utils/fs.js';
 import { nearestGitEntry, resolveAnchors } from './utils/git.js';
-import { getUserHome } from './utils/home.js';
+import { getUserHome, expandHome } from '@teamai/shared/home';
+import { EPHEMERAL_CONFIG_ENV } from './launch-context.js';
 import { resolvePartitionDir, writeAnchorFile } from './utils/partition.js';
-import { log } from './utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { listRoleIds, loadRolesManifest, RolesManifestNotFoundError } from './roles.js';
 import { loadRoleAssignmentsIfPresent, resolveAssignedRoles, ROLE_ASSIGNMENTS_FILE } from './role-assignments.js';
 import { warnOnce } from './utils/warn-once.js';
 import { AllowSchema } from './workflow/requirements.js';
+import { personalToolInstances, teamToolInstances, withToolInstances } from './tool-instances.js';
+import { workflowNamespacesOf } from './resource-namespaces.js';
+import { toolInstancesFor } from './tool-registry.js';
 
 /**
  * Loads that serve a --dry-run write nothing: the legacy role migration, the
@@ -46,7 +53,7 @@ type LoadOptions = {
   /** Omit the legacy-role preview notice for a read-only load on a plain command. */
   suppressMigrationNotice?: boolean;
   /**
-   * false: a single-repo clone with no config yet loads as no config, without
+   * false: a clone in self mode with no config yet loads as no config, without
    * the clone-time self-heal. For `init`, which sets the project up itself.
    */
   selfHeal?: boolean;
@@ -208,6 +215,7 @@ function withLocalRoles(config: LocalConfig): LocalConfig {
 /** `config` with its own settings restored before a fresh machine overlay is applied. */
 function withLocalMemberSettings(config: LocalConfig): LocalConfig {
   if (!config.memberSettingsOverlay) return config;
+  refuseUnmarkedSettings(config);
   const { memberSettingsOverlay, ...rest } = config;
 
   for (const key of MEMBER_SETTING_KEYS) delete rest[key];
@@ -280,9 +288,25 @@ function withAssignedRoles(config: LocalConfig, roles: string[], source: 'assign
 }
 
 /**
- * Load the team config (teamai.yaml) from the team repo
+ * The namespaces `member` receives tool instances from in the team repo at `repoPath` (`workflowNamespacesOf`). With no
+ * member, only a repo with no manifest to filter by reads its namespaces.
  */
-export async function loadTeamConfig(repoPath: string): Promise<TeamaiConfig | null> {
+async function memberNamespaces(repoPath: string, member: LocalConfig | null): Promise<readonly string[] | 'legacy'> {
+  if (member === null) {
+    const manifests = await Promise.all(['roles.yaml', 'projects.yaml'].map((file) => pathExists(path.join(repoPath, 'manifest', file))));
+
+    return manifests.some(Boolean) ? [] : 'legacy';
+  }
+
+  return workflowNamespacesOf(member);
+}
+
+/**
+ * Load the team config (teamai.yaml) from the team repo, with the tool instances of `member`: the namespaces their roles
+ * and projects select, and their scope over another's instance of one name. `null` reads it for no member, as for a
+ * team repo teamai only inspects: the team root's instances, or every namespace's in a repo with no manifest.
+ */
+export async function loadTeamConfig(repoPath: string, member: LocalConfig | null): Promise<TeamaiConfig | null> {
   const content = await readFileSafe(path.join(repoPath, 'teamai.yaml'));
 
   if (!content) {
@@ -294,12 +318,29 @@ export async function loadTeamConfig(repoPath: string): Promise<TeamaiConfig | n
   try {
     const raw = parseYaml(content);
 
-    return TeamaiConfigSchema.parse(raw);
+    return await withToolInstances({ root: repoPath, scope: member?.scope, isForMember: member !== null, namespaces: () => memberNamespaces(repoPath, member) }, TeamaiConfigSchema.parse(raw));
   } catch (e) {
     log.error(`Invalid teamai.yaml: ${describeConfigError(e)}`);
 
     return null;
   }
+}
+
+/**
+ * The tools the team repo at `repoPath` adds to those teamai ships, for no member: the keys of `teamConfig`, its
+ * teamai.yaml as `loadTeamConfig(repoPath, null)` read it, which hold its tool instances, and each instance refused for its
+ * home, which only the init that names it can move. With no teamai.yaml yet, as on the first init of a new team repo,
+ * its tools/ instances and the member's own still count.
+ */
+export async function teamToolIds(repoPath: string, teamConfig: TeamaiConfig | null): Promise<string[]> {
+  if (teamConfig) return [...new Set([...Object.keys(teamConfig.toolPaths), ...toolInstancesFor('guard').map(({ name }) => name)])];
+
+  const [team, own] = await Promise.all([
+    teamToolInstances({ root: repoPath, namespaces: () => memberNamespaces(repoPath, null) }),
+    personalToolInstances(),
+  ]);
+
+  return [...team, ...own].map((instance) => instance.name);
 }
 
 /**
@@ -312,25 +353,7 @@ export async function loadTeamAgentLanguage(
 ): Promise<'en' | 'zh' | undefined> {
   if (!config) return undefined;
 
-  return (await loadTeamConfig(config.repo.localPath))?.language;
-}
-
-/**
- * Same as {@link loadTeamAgentLanguage}, resolved the way a hook finds its
- * scope: project over user, and a removed worktree keeps the scope its session
- * recorded. A lookup failure keeps the historical bilingual text.
- */
-export async function loadTeamAgentLanguageForHook(
-  payload: Parameters<typeof import('./dashboard-collector.js').resolveHookConfig>[0],
-  tool?: string,
-): Promise<'en' | 'zh' | undefined> {
-  try {
-    const { resolveHookConfig } = await import('./dashboard-collector.js');
-
-    return loadTeamAgentLanguage(await resolveHookConfig(payload, tool ?? 'claude'));
-  } catch {
-    return undefined;
-  }
+  return (await loadTeamConfig(config.repo.localPath, null))?.language;
 }
 
 /** A YAML mapping read from a machine file, its values not validated yet. */
@@ -383,8 +406,12 @@ function readMachineWorkflowSettings(raw: RawMapping, configPath: string): Membe
 
   const settings: RawMapping = {};
 
-  for (const key of ['max_parallel', 'auto_approve', 'sandbox'] as const) {
-    const value = memberSettingAt(workflow, key, MemberWorkflowSettingsSchema.shape[key], configPath);
+  // Every key is read through its schema unless it is read entry by entry below, so a key added to the schema works
+  // here without a change. A key the schema keeps as written (`retention`, `driver`, `idle_timeout`) is warned about
+  // by the code that reads it, and the next level decides.
+  for (const [key, schema] of Object.entries(MemberWorkflowSettingsSchema.shape)) {
+    if (key === 'tools' || key === 'drivers' || key === 'allow') continue;
+    const value = memberSettingAt(workflow, key, schema, configPath);
 
     if (value !== undefined) settings[key] = value;
   }
@@ -404,6 +431,23 @@ function readMachineWorkflowSettings(raw: RawMapping, configPath: string): Membe
     if (Object.keys(accepted).length > 0) settings.tools = accepted;
   } else if (Object.prototype.hasOwnProperty.call(workflow, 'tools')) {
     warnOnce(`Ignoring workflows.tools in ${configPath}: expected an object.`);
+  }
+
+  const drivers = OptionalMappingSchema.parse(workflow.drivers);
+
+  if (drivers) {
+    const accepted: Record<string, DriverTuning> = {};
+
+    for (const [name, value] of Object.entries(drivers)) {
+      const parsed = DriverTuningSchema.safeParse(value);
+
+      if (parsed.success) accepted[name] = parsed.data;
+      else warnOnce(`Ignoring workflows.drivers.${name} in ${configPath}: ${describeConfigError(parsed.error)}.`);
+    }
+
+    if (Object.keys(accepted).length > 0) settings.drivers = accepted;
+  } else if (Object.prototype.hasOwnProperty.call(workflow, 'drivers')) {
+    warnOnce(`Ignoring workflows.drivers in ${configPath}: expected an object.`);
   }
 
   const allow = OptionalMappingSchema.parse(workflow.allow);
@@ -427,6 +471,26 @@ function readMachineWorkflowSettings(raw: RawMapping, configPath: string): Membe
   }
 
   return Object.keys(settings).length > 0 ? MemberWorkflowSettingsSchema.parse(settings) : undefined;
+}
+
+/**
+ * `workflows.drivers` of the machine file under the workspace's, merged by driver, then by runtime, then by option key,
+ * so a member who tunes one option of one runtime keeps every other option the machine file sets.
+ */
+function mergeDriverTuning(machine: Record<string, DriverTuning> | undefined, local: Record<string, DriverTuning> | undefined): Record<string, DriverTuning> | undefined {
+  if (!machine && !local) return undefined;
+  const merged: Record<string, DriverTuning> = {};
+
+  for (const name of new Set([...Object.keys(machine ?? {}), ...Object.keys(local ?? {})])) {
+    const below = machine?.[name]?.runtimes ?? {};
+    const above = local?.[name]?.runtimes ?? {};
+    const runtimes: DriverTuning['runtimes'] = {};
+
+    for (const use of new Set([...Object.keys(below), ...Object.keys(above)])) runtimes[use] = { ...below[use], ...above[use] };
+    merged[name] = { runtimes };
+  }
+
+  return merged;
 }
 
 /** Read valid member settings from a machine file, whether or not it is a user-scope install. */
@@ -514,6 +578,7 @@ function applyMachineSettings(config: LocalConfig, machine: MemberSettings): Loc
         ...local.workflows,
         tools: { ...machine.workflows?.tools, ...local.workflows?.tools },
         allow: { ...machine.workflows?.allow, ...local.workflows?.allow },
+        drivers: mergeDriverTuning(machine.workflows?.drivers, local.workflows?.drivers),
       }
     : undefined;
 
@@ -531,7 +596,14 @@ function applyMachineSettings(config: LocalConfig, machine: MemberSettings): Loc
     ...(modelAliases ? { modelAliases } : { modelAliases: undefined }),
   };
 
-  return { ...config, ...effective, memberSettingsOverlay: { local } };
+  const overlaid: LocalConfig = { ...config, ...effective };
+
+  return { ...overlaid, memberSettingsOverlay: { local, applied: appliedSettings(overlaid) } };
+}
+
+/** A copy of each member setting `config` holds, which a save compares with what it holds then. */
+function appliedSettings(config: LocalConfig): MemberSettings {
+  return structuredClone(Object.fromEntries(MEMBER_SETTING_KEYS.flatMap((key) => (config[key] === undefined ? [] : [[key, config[key]]]))));
 }
 
 /** Apply the machine settings after the role overlay, at every existing config-load seam. */
@@ -551,8 +623,22 @@ export function ownMemberSettings(config: LocalConfig): MemberSettings {
   return config.memberSettingsOverlay?.local ?? config;
 }
 
+/**
+ * Refuses `config` when a member setting changed on it, not through markMemberSettingsWritten: that change is not in its
+ * overlay's own settings, so a save or a later mark would drop it.
+ */
+function refuseUnmarkedSettings(config: LocalConfig): void {
+  const overlay = config.memberSettingsOverlay;
+  const unmarked = overlay ? MEMBER_SETTING_KEYS.filter((key) => !isDeepStrictEqual(config[key], overlay.applied[key])) : [];
+
+  if (unmarked.length > 0) {
+    throw new Error(`teamai changed the member settings ${unmarked.join(', ')} of this config without marking them written (markMemberSettingsWritten), so saving it would drop them. The config file is unchanged. This is a bug in teamai: please report it with the command you ran.`);
+  }
+}
+
 /** Mark settings a command deliberately wrote, so a later save keeps them even when they equal a machine value. */
 export function markMemberSettingsWritten(config: LocalConfig, written: MemberSettings): LocalConfig {
+  refuseUnmarkedSettings(config);
   const local = config.memberSettingsOverlay?.local ?? MemberSettingsSchema.parse(config);
 
   const workflows = local.workflows || written.workflows
@@ -565,14 +651,14 @@ export function markMemberSettingsWritten(config: LocalConfig, written: MemberSe
     : undefined;
 
   const overlaid: MemberSettings = { ...local, ...written };
-  const marked: LocalConfig = { ...config, ...written, memberSettingsOverlay: { local: overlaid } };
+  const marked: LocalConfig = { ...config, ...written };
 
   if (workflows) {
     marked.workflows = { ...workflows, tools: workflows.tools ?? {} };
     overlaid.workflows = workflows;
   }
 
-  return marked;
+  return { ...marked, memberSettingsOverlay: { local: overlaid, applied: appliedSettings(marked) } };
 }
 
 /** Whether `configPath` holds an install. A file that cannot be read or parsed counts as one, so its install is kept. */
@@ -620,6 +706,10 @@ async function readAiSetting(configPath: string): Promise<LocalConfig['ai']> {
  * cannot be used, which is logged.
  */
 export async function loadLocalConfig(options: LoadOptions = {}): Promise<LocalConfig | null> {
+  const ephemeral = process.env[EPHEMERAL_CONFIG_ENV];
+
+  // A process of a run with no teamai init reads the config the run built, whichever loader it calls.
+  if (ephemeral) return readEphemeralConfig(ephemeral, process.cwd());
   const configPath = expandHome(getUserConfigPath());
   const content = await readFileSafe(configPath);
 
@@ -641,7 +731,7 @@ export async function loadLocalConfig(options: LoadOptions = {}): Promise<LocalC
 
 /**
  * Serialize a LocalConfig for on-disk storage, dropping runtime-only fields.
- * `dataHome` is derived from the projectAnchor at runtime and the config file
+ * `dataHome` is derived from the repoAnchor at runtime and the config file
  * lives inside that directory, so it must never be persisted (a stale absolute
  * path would defeat the anchor-derived design and break on another machine).
  * `roleUnresolved` describes one load of the roles manifest, not the member,
@@ -656,7 +746,8 @@ function serializeLocalConfig(config: LocalConfig, carriedSettings?: MemberSetti
   // The overlaid roles are the team's, read fresh on every load. Writing them
   // would leave a stale copy behind once the assignment changes or the file
   // goes, and a stale copy is exactly what a member must not be able to keep.
-  const { dataHome: _dataHome, branchHome: _branchHome, roleUnresolved: _roleUnresolved, children: _children, roleAssignment: _assignment, memberSettingsOverlay: overlay, stepRole: _stepRole, ...persisted } = withLocalRoles(config);
+  refuseUnmarkedSettings(config);
+  const { dataHome: _dataHome, branchHome: _branchHome, roleUnresolved: _roleUnresolved, children: _children, roleAssignment: _assignment, memberSettingsOverlay: overlay, stepRole: _stepRole, ephemeralConfig: _ephemeralConfig, ...persisted } = withLocalRoles(config);
   const localSettings = overlay?.local ?? MemberSettingsSchema.parse(persisted);
 
   const settings = { ...localSettings };
@@ -690,14 +781,20 @@ async function readSettingsOnlyConfig(configPath: string): Promise<MemberSetting
 export async function saveLocalConfig(config: LocalConfig): Promise<void> {
   const configPath = expandHome(getUserConfigPath());
   const carriedSettings = await readSettingsOnlyConfig(configPath);
-  const ai = config.ai ?? await readAiSetting(configPath);
-  await writeFileAtomic(configPath, serializeLocalConfig(ai ? { ...config, ai } : config, carriedSettings));
+  await writeFileAtomic(configPath, serializeLocalConfig(await withKeptAiSetting(config, configPath), carriedSettings));
 }
 
 /** Writes a project/local config; its own file remains an install record. */
 async function writeLocalConfig(configPath: string, config: LocalConfig): Promise<void> {
-  const ai = config.ai ?? await readAiSetting(configPath);
-  await writeFileAtomic(configPath, serializeLocalConfig(ai ? { ...config, ai } : config));
+  await writeFileAtomic(configPath, serializeLocalConfig(await withKeptAiSetting(config, configPath)));
+}
+
+/** `config`, keeping the `ai` its file `configPath` sets when it holds none itself. */
+async function withKeptAiSetting(config: LocalConfig, configPath: string): Promise<LocalConfig> {
+  if (config.ai) return config;
+  const ai = await readAiSetting(configPath);
+
+  return ai ? markMemberSettingsWritten(config, { ai }) : config;
 }
 
 /**
@@ -731,6 +828,11 @@ export class NotInitializedError extends Error {
   readonly name = 'NotInitializedError';
 }
 
+/** The local config names a team repo that has no teamai.yaml: the config loads, its team does not. */
+export class TeamConfigNotFoundError extends Error {
+  readonly name = 'TeamConfigNotFoundError';
+}
+
 /** The local config and the team config it points at, as the init checks return them. */
 export type TeamaiInit = { localConfig: LocalConfig; teamConfig: TeamaiConfig };
 
@@ -754,13 +856,27 @@ export class UnreadableProjectConfigError extends Error {
 }
 
 /**
+ * Whether no teamai install serves `cwd`: detection finds no config at all, rather than one it cannot read or use. Reads
+ * only: nothing is migrated or self-healed.
+ */
+export async function isUninitialized(cwd?: string): Promise<boolean> {
+  try {
+    await autoDetectInit(cwd, { dryRun: true, selfHeal: false, suppressMigrationNotice: true, children: false });
+
+    return false;
+  } catch (error) {
+    return error instanceof NotInitializedError;
+  }
+}
+
+/**
  * Require that teamai is initialized (local config exists)
  */
 export async function requireInit(options: LoadOptions = {}): Promise<TeamaiInit> {
   const localConfig = await loadLocalConfig(options);
 
   if (!localConfig) return throwMissingOrInvalid(expandHome(getUserConfigPath()));
-  const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+  const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
   if (!teamConfig) return throwTeamConfigMissingOrInvalid(localConfig.repo.localPath);
 
@@ -798,7 +914,7 @@ async function throwTeamConfigMissingOrInvalid(repoPath: string): Promise<never>
   const teamConfigPath = path.join(repoPath, 'teamai.yaml');
 
   if (!(await pathExists(teamConfigPath))) {
-    throw new Error('Team config (teamai.yaml) not found. Check your repo path.');
+    throw new TeamConfigNotFoundError('Team config (teamai.yaml) not found. Check your repo path.');
   }
 
   const content = await readFileSafe(teamConfigPath);
@@ -808,6 +924,18 @@ async function throwTeamConfigMissingOrInvalid(repoPath: string): Promise<never>
     : 'it is not a valid team config (the error is printed above)';
 
   throw new Error(`The team config at ${teamConfigPath} could not be read: ${why}. Fix it in the team repo, or ask a team admin to.`);
+}
+
+/**
+ * The team config (teamai.yaml) in `repoPath`, with `member`'s tool instances as `loadTeamConfig` reads them, or null
+ * when the team has none; one that cannot be used throws, naming it.
+ */
+export async function loadTeamConfigIfPresent(repoPath: string, member: LocalConfig | null): Promise<TeamaiConfig | null> {
+  const teamConfig = await loadTeamConfig(repoPath, member);
+
+  if (teamConfig || !(await pathExists(path.join(repoPath, 'teamai.yaml')))) return teamConfig;
+
+  return throwTeamConfigMissingOrInvalid(repoPath);
 }
 
 // ─── Scope-aware config loading ─────────────────────────
@@ -886,7 +1014,7 @@ export async function saveLocalConfigForScope(
       if (path.resolve(expandHome(dataHome)) === path.resolve(partition)) {
         const anchors = await resolveAnchors(config.projectRoot);
 
-        if (anchors) await writeAnchorFile(partition, anchors.projectAnchor);
+        if (anchors) await writeAnchorFile(partition, anchors.repoAnchor);
       }
     }
   } catch {
@@ -929,9 +1057,9 @@ export async function saveStateForScope(state: State, localConfig: LocalConfig):
  * Resolution order (issue #374 P1):
  *  1. Legacy config directly at `<dir>/.teamai/config.yaml` — the fast path for
  *     an un-migrated install run from the repo root, and the self-heal bootstrap
- *     seam for single-repo mode. dataHome = `<dir>/.teamai`.
+ *     seam for self mode. dataHome = `<dir>/.teamai`.
  *  2. Otherwise resolve the git anchors and try the per-project PARTITION
- *     (`~/.teamai/projects/<slug>/config.yaml`, keyed on the shared projectAnchor)
+ *     (`~/.teamai/projects/<slug>/config.yaml`, keyed on the shared repoAnchor)
  *     — where a new/migrated install keeps its machine data out of the workspace.
  *     dataHome = the partition.
  *  3. Failing that, the repo's workspace-root `.teamai` (the subdirectory case for
@@ -944,7 +1072,7 @@ export async function saveStateForScope(state: State, localConfig: LocalConfig):
 /**
  * Resolve the machine-data home for a project given its workspace root:
  * the per-project partition (`~/.teamai/projects/<slug>/`, keyed on the shared
- * projectAnchor) when inside a git repo, else the legacy `<projectRoot>/.teamai`
+ * repoAnchor) when inside a git repo, else the legacy `<projectRoot>/.teamai`
  * (non-git dir). Used by init to place a NEW project's data outside the
  * workspace. Self mode does not call this (its data stays in the repo until P2).
  */
@@ -953,7 +1081,7 @@ export async function resolveProjectDataHome(projectRoot: string, options: LoadO
 
   // resolvePartitionDir (not bare projectDataHome) so an install whose partition
   // predates the #546 naming widening is adopted (renamed) at init time too.
-  return anchors ? resolvePartitionDir(anchors.projectAnchor, options) : path.join(projectRoot, '.teamai');
+  return anchors ? resolvePartitionDir(anchors.repoAnchor, options) : path.join(projectRoot, '.teamai');
 }
 
 /**
@@ -1068,6 +1196,10 @@ async function findProjectConfig(
   options: LoadOptions,
 ): Promise<LocalConfig | null> {
   const dir = cwd ?? process.cwd();
+  const ephemeral = process.env[EPHEMERAL_CONFIG_ENV];
+
+  // A process of a run with no teamai init reads the config the run built, wherever it runs.
+  if (ephemeral) return readEphemeralConfig(ephemeral, dir);
 
   // Resolve git anchors FIRST so the result never depends on which directory of
   // the repo we run from (issue #374 review): a repo with both a partition and a
@@ -1081,18 +1213,18 @@ async function findProjectConfig(
     // 1. An existing partition config is AUTHORITATIVE. It was written by a real
     //    `teamai init`, so it always wins — a mere working-tree `.teamai/teamai.yaml`
     //    (which may be untracked/unverified) must never hijack it. Switching that
-    //    project to single-repo mode is `init --self`'s job (it retires the
+    //    project to self mode is `init --self`'s job (it retires the
     //    partition), not detection's.
     // resolvePartitionDir (not bare projectDataHome): a partition written
     // before the #546 naming widening still carries the legacy
     // `<basename>-<hash>` name; adoption renames it into the current name so
     // detection — and every command after it — keeps finding the config.
-    const partitionDir = await resolvePartitionDir(anchors.projectAnchor, options);
+    const partitionDir = await resolvePartitionDir(anchors.repoAnchor, options);
     const fromPartition = await readConfigFrom(partitionDir, anchors.workspaceRoot, undefined, onUnreadable);
 
     if (fromPartition) return fromPartition;
     // 2. No partition config yet. A workspace that declares `mode: self` self-heals
-    //    on a fresh clone (issue #198): bootstrapSelfRepo now writes the machine
+    //    on a fresh clone (issue #198): bootstrapSelfMode now writes the machine
     //    config into the PARTITION (P2), not <workspaceRoot>/.teamai. So run the
     //    self-heal and, on success, read the config back FROM THE PARTITION.
     const healed = await selfHealAndReadPartition(anchors.workspaceRoot, partitionDir, onUnreadable, options);
@@ -1105,9 +1237,34 @@ async function findProjectConfig(
     return readConfigFrom(legacyDir, anchors.workspaceRoot, undefined, onUnreadable);
   }
 
-  // Not a git repo: fall back to a legacy `.teamai` directly at `dir` (also runs
-  // the self-heal bootstrap for a freshly-cloned single-repo project).
-  return readConfigFrom(path.join(dir, '.teamai'), dir, dir, onUnreadable, options);
+  // An unreadable repository is not permission to inherit another workspace.
+  if (await nearestGitEntry(dir)) return readConfigFrom(path.join(dir, '.teamai'), dir, dir, onUnreadable, options);
+
+  // A non-git workspace can also be opened from a subdirectory. Use its nearest
+  // config, keeping all delivery anchored to the directory that owns it.
+  for (let root = path.resolve(dir); ; root = path.dirname(root)) {
+    let unreadable = false;
+
+    const config = await readConfigFrom(path.join(root, '.teamai'), root, root, (configPath, error) => {
+      unreadable = true;
+      onUnreadable?.(configPath, error);
+    }, options);
+
+    if (config || unreadable) return config;
+
+    if (path.dirname(root) === root) return null;
+  }
+}
+
+/**
+ * The config a run with no `teamai init` built at `file` for itself, as a process of the run in `cwd` reads it: in place
+ * of any config `cwd` has, with the run's checkout or worktree as its workspace. Null once the run removed it.
+ */
+export async function readEphemeralConfig(file: string, cwd: string): Promise<LocalConfig | null> {
+  const anchors = await resolveAnchors(cwd);
+  const config = await readConfigFrom(path.dirname(file), anchors?.workspaceRoot ?? cwd);
+
+  return config && { ...config, ephemeralConfig: file };
 }
 
 /**
@@ -1116,17 +1273,17 @@ async function findProjectConfig(
  * (where machine data lives). Returns null when there is no project-scope
  * config there.
  *
- * When `selfHealRepoRoot` is given and the config is missing, run the single-repo
+ * When `selfHealRepoRoot` is given and the config is missing, run the self-mode
  * self-heal (issue #198): a teammate who cloned a repo carrying
  * `.teamai/teamai.yaml` with `mode: self` has the knowledge on disk but no local
- * config (gitignored). bootstrapSelfRepo writes it under `<repoRoot>/.teamai`,
+ * config (gitignored). bootstrapSelfMode writes it under `<repoRoot>/.teamai`,
  * then we re-read. It is a no-op ('skip') for any non-self dir, so this stays
  * cheap on the hot path. Only passed for the legacy `<root>/.teamai` shape (the
  * partition is teamai-managed and never bootstrapped).
  */
 /**
- * Self-heal a freshly-cloned single-repo project (issue #198), then read the
- * config back from the PARTITION. bootstrapSelfRepo is a no-op ('skip') for any
+ * Self-heal a freshly-cloned self-mode project (issue #198), then read the
+ * config back from the PARTITION. bootstrapSelfMode is a no-op ('skip') for any
  * non-self workspace, so this stays cheap on the hot path; it only writes a
  * config (into the partition, per P2) when the workspace carries a `mode: self`
  * marker and the developer's git provider is already authenticated. Returns the
@@ -1143,8 +1300,8 @@ async function selfHealAndReadPartition(
   if (options.dryRun) return previewSelfHeal(workspaceRoot, partitionDir, workspaceRoot);
 
   try {
-    const { bootstrapSelfRepo } = await import('./bootstrap.js');
-    const result = await bootstrapSelfRepo(workspaceRoot, { silent: true });
+    const { bootstrapSelfMode } = await import('./bootstrap.js');
+    const result = await bootstrapSelfMode(workspaceRoot, { silent: true });
 
     if (result !== 'bootstrapped') return null;
   } catch {
@@ -1169,8 +1326,8 @@ export async function readConfigFrom(
     if (options.dryRun) return previewSelfHeal(selfHealRepoRoot, dataHomeDir, projectRoot);
 
     try {
-      const { bootstrapSelfRepo } = await import('./bootstrap.js');
-      const result = await bootstrapSelfRepo(selfHealRepoRoot, { silent: true });
+      const { bootstrapSelfMode } = await import('./bootstrap.js');
+      const result = await bootstrapSelfMode(selfHealRepoRoot, { silent: true });
 
       if (result !== 'bootstrapped') return null;
     } catch {
@@ -1262,14 +1419,14 @@ function anchorProjectConfig(config: LocalConfig, dataHomeDir: string, projectRo
 }
 
 /**
- * Attach the shared side-branch home (#1443). For a single-repo team both the
+ * Attach the shared side-branch home (#1443). For a team in self mode both the
  * user scope and the project partition keep `reports-wt` / `learnings-wt` in a
  * subdirectory of the repository's project partition, so every scope and every
  * checkout of the business repo resolve one checkout and one lock per branch,
  * and a git-mode clone in the same partition (whose checkouts are its siblings)
  * never claims the same paths.
  *
- * Keyed on the shared project anchor (`resolvePartitionDir`, so a partition
+ * Keyed on the shared repo anchor (`resolvePartitionDir`, so a partition
  * under its pre-#546 name is adopted, not recreated). No anchor (outside git)
  * leaves it unset and `getWorktreeDir` keeps the scope's historical location.
  * Runtime-only: `serializeLocalConfig` drops it, like `dataHome`.
@@ -1280,7 +1437,7 @@ async function withBranchHome(config: LocalConfig, options: LoadOptions = {}): P
   const anchors = await resolveAnchors(root);
 
   if (!anchors) return config;
-  const partition = await resolvePartitionDir(anchors.projectAnchor, { dryRun: options.dryRun });
+  const partition = await resolvePartitionDir(anchors.repoAnchor, { dryRun: options.dryRun });
 
   return { ...config, branchHome: path.join(partition, SELF_BRANCH_HOME_DIRNAME) };
 }
@@ -1358,7 +1515,7 @@ export async function requireInitForScope(
     return throwMissingOrInvalid(expandHome(getConfigPath(scope, projectRoot)));
   }
 
-  const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+  const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
   if (!teamConfig) return throwTeamConfigMissingOrInvalid(localConfig.repo.localPath);
 
@@ -1385,7 +1542,7 @@ export async function autoDetectInit(cwd?: string, options: LoadOptions & { chil
   if (unreadable) throw new UnreadableProjectConfigError(unreadable);
 
   if (projectConfig) {
-    const teamConfig = await loadTeamConfig(projectConfig.repo.localPath);
+    const teamConfig = await loadTeamConfig(projectConfig.repo.localPath, projectConfig);
 
     if (!teamConfig) return throwTeamConfigMissingOrInvalid(projectConfig.repo.localPath);
 

@@ -1,12 +1,13 @@
 import path from 'node:path';
-import { readFile, readdir, rm, stat } from 'node:fs/promises';
+import { readdir, rm, stat } from 'node:fs/promises';
+import { readRegularFile } from '@teamai/shared/regular-file';
 import { createHash } from 'node:crypto';
 import type { Dirent } from 'node:fs';
 import matter from 'gray-matter';
 import { z } from 'zod';
-import { errnoCode, expandHome, readFileSafe, readJson, writeJsonAtomic, listFiles, pathExists, isIgnored } from './fs.js';
+import { errnoCode, readFileSafe, readJson, writeJsonAtomic, listFiles, pathExists, isDraft, isIgnored } from './fs.js';
 import { tokenize, wordSegments, MAX_TOKENIZE_CHARS } from './tokenizer.js';
-import { log } from './logger.js';
+import { log } from '@teamai/shared/log';
 import { teamRuleBody, teamRuleData } from '../resources/team-rule.js';
 import {
   SEARCH_INDEX_VERSION,
@@ -22,13 +23,19 @@ import {
   UserVotesSchema,
   UserVotesV2Schema,
 } from '../types.js';
-import { getUserHome } from './home.js';
-import { walkLearningsTree } from './learnings-roots.js';
-import { parseRelatedBlock, relationsFromLinks } from '../asset-relations.js';
-import type { StoredRelation } from '../asset-relations.js';
+import { getUserHome, expandHome } from '@teamai/shared/home';
+import { createGit, headStateOf, HEAD_STATUS } from './git.js';
+import { learningsRoots, walkLearningsTree } from './learnings-roots.js';
+import { isWithin } from './agent-path.js';
+import { parseRelatedBlock, relationsFromLinks } from '../resource-relations.js';
+import type { StoredRelation } from '../resource-relations.js';
 import { localLinkTargets } from './markdown-links.js';
 import type { FrontmatterValue } from './frontmatter.js';
-import { parseYaml } from './yaml.js';
+import type { ConfidenceFactors } from '../maintenance/confidence.js';
+import { parseYaml } from '@teamai/shared/yaml';
+import { TeamSkillSource } from '../resources/team-skill-source.js';
+import { RESOURCE_LAYOUTS } from '../resources/resolver.js';
+import { RECALL_TRACE_ENV } from '../recall-provenance.js';
 
 /**
  * After this checkout's index is rebuilt by a pull. Self mode keeps one index
@@ -409,7 +416,8 @@ interface VoteAggregation {
 
 async function aggregateVotes(votesDir?: string, voteScope?: LocalConfig): Promise<VoteAggregation> {
   const scores = new Map<string, number>();
-  const agg = new Map<string, { recalled: number; upvoted: number; lastRecalled: string; lastUpvoted: string }>();
+  const { addVoteEntry, computeConfidence } = await import('../maintenance/confidence.js');
+  const agg = new Map<string, ConfidenceFactors>();
 
   const contents = voteScope
     ? await (await import('../votes.js')).readIndexVoteFiles(voteScope)
@@ -429,20 +437,7 @@ async function aggregateVotes(votesDir?: string, voteScope?: LocalConfig): Promi
           const recalled = entry.recalled_count ?? 0;
           const upvoted = entry.upvoted_count ?? 0;
           scores.set(docId, (scores.get(docId) ?? 0) + recalled * 0.3 + upvoted * 1.0);
-
-          const existing = agg.get(docId) ?? { recalled: 0, upvoted: 0, lastRecalled: '', lastUpvoted: '' };
-          existing.recalled += recalled;
-          existing.upvoted += upvoted;
-
-          if (entry.last_recalled_at > existing.lastRecalled) {
-            existing.lastRecalled = entry.last_recalled_at;
-          }
-
-          if (entry.last_upvoted_at && entry.last_upvoted_at > existing.lastUpvoted) {
-            existing.lastUpvoted = entry.last_upvoted_at;
-          }
-
-          agg.set(docId, existing);
+          agg.set(docId, addVoteEntry(agg.get(docId), entry));
         }
       } else {
         const v1 = UserVotesSchema.safeParse(parsed);
@@ -452,11 +447,7 @@ async function aggregateVotes(votesDir?: string, voteScope?: LocalConfig): Promi
         for (const [docId, entry] of Object.entries(v1.data.votes)) {
           scores.set(docId, (scores.get(docId) ?? 0) + 1);
 
-          const existing = agg.get(docId) ?? { recalled: 0, upvoted: 0, lastRecalled: '', lastUpvoted: '' };
-          existing.recalled += 1;
-
-          if (entry.at > existing.lastRecalled) existing.lastRecalled = entry.at;
-          agg.set(docId, existing);
+          agg.set(docId, addVoteEntry(agg.get(docId), { recalled_count: 1, upvoted_count: 0, last_recalled_at: entry.at }));
         }
       }
     } catch {
@@ -464,17 +455,9 @@ async function aggregateVotes(votesDir?: string, voteScope?: LocalConfig): Promi
     }
   }
 
-  const { computeConfidence } = await import('../maintenance/confidence.js');
   const confidenceMap = new Map<string, number>();
 
-  for (const [docId, data] of agg) {
-    confidenceMap.set(docId, computeConfidence({
-      recalledCount: data.recalled,
-      upvotedCount: data.upvoted,
-      lastRecalledAt: data.lastRecalled,
-      lastUpvotedAt: data.lastUpvoted || undefined,
-    }));
-  }
+  for (const [docId, factors] of agg) confidenceMap.set(docId, computeConfidence(factors));
 
   return { scores, confidenceMap };
 }
@@ -607,7 +590,7 @@ async function entryFromMdFile(
   let content: string;
 
   try {
-    content = await readFile(expandHome(absPath), 'utf-8');
+    content = await readRegularFile(expandHome(absPath), 'utf-8');
   } catch (e) {
     reads.unreadable.push({ path: absPath, reason: failureReason(e) });
 
@@ -672,9 +655,9 @@ async function entryFromMdFile(
 
   const docId = filenameForId.replace(/\.md$/i, '');
 
-  // Asset relations (#1552): a rule, doc or learning declares outgoing
+  // Resource relations (#1552): a rule, doc or learning declares outgoing
   // relations in a `related:` frontmatter block; a local link to another
-  // asset becomes REFERENCES. Existence of the target is not checked here —
+  // resource becomes REFERENCES. Existence of the target is not checked here —
   // the build order (learnings before skills) would reject valid targets —
   // recall resolves a stored relation against what this scope can see and
   // prints nothing when the other end does not resolve. Malformed input is
@@ -763,7 +746,7 @@ async function listDir(dir: string, reads: BuildReads): Promise<Dirent[] | null>
   if (reads.given.some((given) => isUnder(dir, given))) return null;
 
   try {
-    return (await readdir(expandHome(dir), { withFileTypes: true })).filter((entry) => !isIgnored(entry.name));
+    return (await readdir(expandHome(dir), { withFileTypes: true })).filter((entry) => !isIgnored(entry.name) && !isDraft(entry.name));
   } catch (e) {
     if (errnoCode(e) === 'ENOENT') return [];
     reads.unreadable.push({ path: dir, reason: failureReason(e) });
@@ -865,7 +848,7 @@ async function collectLearningsEntries(
  * Collect entries from a recursive *.md directory (used for `docs` and
  * `rules`, which may have subdirectories like `rules/common/`).
  * `treePathPrefix` is the directory's place in the team tree (`rules/`,
- * `docs/`); left undefined for collections that are not team assets, so
+ * `docs/`); left undefined for collections that are not team resources, so
  * their entries stay unaddressable by relations.
  */
 async function collectRecursiveMdEntries(
@@ -937,6 +920,15 @@ async function collectSkillEntries(
       if (entry.isDirectory() && !entry.name.startsWith('.')) {
         await walk(path.join(current, entry.name), entry.name, relDir ? `${relDir}/${entry.name}` : entry.name);
       }
+
+      // A skill kept as one file sits at the root or one namespace deep, as pull reads it.
+      const skill = entry.isFile() && !relDir.includes('/') ? RESOURCE_LAYOUTS.skills.fileName(entry.name) : null;
+
+      if (skill !== null && await TeamSkillSource.isDescribed(path.join(current, entry.name))) {
+        const e = await entryFromMdFile(path.join(current, entry.name), `${skill}.md`, 'skills', reads, `skills/${relDir ? `${relDir}/` : ''}${skill}`);
+
+        if (e) out.push(e);
+      }
     }
   }
 
@@ -975,8 +967,9 @@ function skillDirTreePath(dir: string): string {
 }
 
 /**
- * Entries for an explicit list of skill directories, each `<dir>/SKILL.md`,
- * named after the directory (doc_id = skill name) as `collectSkillEntries` does.
+ * Entries for an explicit list of team skills, each its SKILL.md (or the one
+ * file it is kept as), named after the skill (doc_id = skill name) as
+ * `collectSkillEntries` does.
  * Pull delivers only directories with a `SKILL.md`, so a missing one is unreadable.
  */
 async function collectSkillDirEntries(
@@ -984,7 +977,7 @@ async function collectSkillDirEntries(
   reads: BuildReads,
 ): Promise<SearchIndexEntry[]> {
   return entriesFromMdFiles(
-    dirs.map((dir) => ({ absPath: path.join(dir, 'SKILL.md'), id: `${path.basename(dir)}.md`, treePath: skillDirTreePath(dir) })),
+    dirs.map((dir) => ({ absPath: TeamSkillSource.skillMd(dir), id: `${TeamSkillSource.name(dir)}.md`, treePath: skillDirTreePath(dir) })),
     'skills',
     reads,
   );
@@ -1154,6 +1147,22 @@ export async function indexInMemory(opts: BuildIndexOptions): Promise<SearchInde
   const entries: SearchIndexEntry[] = [];
 
   const learningsDirs = opts.learningsDirs ?? (opts.learningsDir ? [opts.learningsDir] : []);
+  const config = opts.voteScope;
+  const branchRoot = config && config.repo.kind !== 'http' ? learningsRoots(config).write : undefined;
+  const branch = branchRoot && path.dirname(branchRoot);
+
+  // Sample around collection; a changed or dirty checkout cannot name the inputs faithfully.
+  const revision = async (dir: string) => createGit(dir).raw([...HEAD_STATUS, '--untracked-files=normal'])
+    .then(headStateOf, () => null);
+
+  const traceProvenance = process.env[RECALL_TRACE_ENV] === '1';
+
+  const revisions = async () => Promise.all([
+    traceProvenance && config && config.repo.kind !== 'http' ? revision(config.repo.localPath) : null,
+    traceProvenance && branch && branchRoot && learningsDirs.includes(branchRoot) && await pathExists(path.join(branch, '.git')) ? revision(branch) : null,
+  ]);
+
+  const [teamBefore, learningsBefore] = await revisions();
 
   if (learningsDirs.length > 0) {
     entries.push(...await collectLearningsEntries(learningsDirs, opts.learningsNamespaces, reads));
@@ -1180,7 +1189,7 @@ export async function indexInMemory(opts: BuildIndexOptions): Promise<SearchInde
   }
 
   if (opts.codebaseDir) {
-    // Local codebase pages are not team assets: no tree path, so relations
+    // Local codebase pages are not team resources: no tree path, so relations
     // never point at them and they cannot shadow a team doc's tree path.
     entries.push(...await collectRecursiveMdEntries(opts.codebaseDir, 'docs', reads));
   }
@@ -1240,6 +1249,23 @@ export async function indexInMemory(opts: BuildIndexOptions): Promise<SearchInde
   };
 
   if (opts.children) index.children = opts.children;
+
+  if (traceProvenance && config && reads.unreadable.length === 0 && opts.skills?.kind !== 'keep-indexed') {
+    const [teamAfter, learningsAfter] = await revisions();
+
+    const stable = (before: typeof teamBefore, after: typeof teamAfter): string | undefined =>
+      before && after && !before.dirty && !after.dirty && before.head === after.head ? before.head : undefined;
+
+    const teamRevision = stable(teamBefore, teamAfter);
+    // Local and inherited learnings may have no single Git revision.
+    const learnings = entries.filter((entry) => entry.type === 'learnings');
+
+    const learningsRevision = learnings.length === 0 ? null
+      : branchRoot && learnings.every(({ path: file }) => file && isWithin(file, branchRoot))
+        ? stable(learningsBefore, learningsAfter) : undefined;
+
+    if (teamRevision !== undefined || learningsRevision !== undefined) index.provenance = { teamRevision, learningsRevision };
+  }
 
   return index;
 }

@@ -1,5 +1,5 @@
 /**
- * Real CLI: a member's coding session shares what it taught with teamai's default teamai-share-learnings in a single-repo install,
+ * Real CLI: a member's coding session shares what it taught with teamai's default teamai-share-learnings in an install in self mode,
  * driving the run with the skill driver as the session's agent does. The step runner runs `teamai contribute` for real,
  * resolved from PATH to the CLI under test, and the agent takes judge work with the `teamai score` line its step names.
  */
@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { readSessionOutcomes } from '../../dashboard-collector.js';
-import { encodeCwdClaude } from '../../session-flow/fs.js';
+import { encodeCwdClaude } from '@teamai/tool-core/sessions/fs';
 import type { LocalConfig } from '../../types.js';
 import { readRun } from '../../workflow/store.js';
 import { waitForDetachedChildren } from '../helpers/detached-processes.js';
@@ -20,7 +20,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const CLI = path.join(ROOT, 'dist', 'index.js');
 const SESSION = '7c1e0000-0000-4000-8000-000000001388';
 const TITLES = ['Retry the pod readiness probe', 'pnpm needs --frozen-lockfile in CI'];
-const SHARE_INPUTS = { session: SESSION, source: 'claude-code', publish: false, scorers: [], judge: 'driver' };
+const SHARE_INPUTS = { session: SESSION, source: 'claude-code', publish: false, scorers: [] };
 
 const EnvelopeSchema = z.object({ data: z.record(z.string(), z.unknown()).optional(), error: z.object({ code: z.string(), message: z.string() }).optional() });
 const DescribeSchema = z.object({ describe: z.object({ ask: z.object({ question: z.object({ options: z.array(z.object({ start: z.string() })).nonempty() }) }) }) });
@@ -90,7 +90,7 @@ function turnOf(data: Record<string, unknown>): z.infer<typeof TurnSchema> {
 }
 
 /**
- * A single-repo install of a new checkout whose origin is a local bare repository, with `team` (paths under `.teamai/`)
+ * An install in self mode of a new checkout whose origin is a local bare repository, with `team` (paths under `.teamai/`)
  * committed to main, after `teamai pull`.
  */
 function selfModeInstall(team: Record<string, string> = {}): Install {
@@ -174,8 +174,8 @@ function sharing(install: Install): StepWork {
   };
 }
 
-/** Step `id` of `run`, which succeeded, as the run file in the data home of the install's project keeps it. */
-async function succeededStep(install: Install, run: string, id: string) {
+/** `run`, as the run file in the data home of the install's project keeps it. */
+async function runOf(install: Install, run: string) {
   const projects = path.join(install.home, '.teamai', 'projects');
   const [project, ...others] = fs.readdirSync(projects);
   if (project === undefined || others.length > 0) throw new Error(`expected one project data home in ${projects}`);
@@ -185,13 +185,18 @@ async function succeededStep(install: Install, run: string, id: string) {
   };
   const state = await readRun(config, run);
   if (typeof state === 'string') throw new Error(`run ${run} is ${state}`);
-  const step = state.steps.find((candidate) => candidate.id === id);
+  return state;
+}
+
+/** Step `id` of `run`, which succeeded. */
+async function succeededStep(install: Install, run: string, id: string) {
+  const step = (await runOf(install, run)).steps.find((candidate) => candidate.id === id);
   if (step?.status !== 'succeeded') throw new Error(`step ${id} of run ${run} is ${step?.status ?? 'missing'}`);
   return step;
 }
 
 describe('sharing an agent session with teamai\'s default teamai-share-learnings (#1388)', () => {
-  it('shares each learning with teamai contribute in a single-repo checkout after teamai pull, and leaves the checkout as it found it', () => {
+  it('shares each learning with teamai contribute in a checkout in self mode after teamai pull, and leaves the checkout as it found it', () => {
     const install = selfModeInstall();
     expect(git(install, 'status', '--porcelain', '--untracked-files=all')).toBe('');
 
@@ -235,7 +240,7 @@ describe('sharing an agent session with teamai\'s default teamai-share-learnings
     for (const event of ofSession) expect(event).not.toHaveProperty('launchedBy');
   });
 
-  it('ends a judging item with an empty label when teamai score refuses the lease, and the run still succeeds', async () => {
+  it('gives up its teamai-score step when no tool of the session runs the scorer\'s model, and the run still succeeds', async () => {
     const install = selfModeInstall({
       'scorers/review-quality.md': '---\nlabels:\n  - { value: thorough, score: 1, description: Did the work }\n  - { value: shallow, score: 0, description: Did not }\npassingScore: 0.5\nsamplingRate: 0\nmodel: fast\n---\nJudge whether the session did what the member asked.\n',
       'models/aliases.yaml': 'aliases:\n  fast:\n    codex: gpt-6-mini\n',
@@ -246,28 +251,18 @@ describe('sharing an agent session with teamai\'s default teamai-share-learnings
       { type: 'user', uuid: 'u1', parentUuid: null, cwd: install.repo, sessionId: SESSION, timestamp: '2026-10-20T10:00:00.000Z', message: { role: 'user', content: 'Add retries.' } },
       { type: 'assistant', uuid: 'u2', parentUuid: 'u1', cwd: install.repo, sessionId: SESSION, timestamp: '2026-10-20T10:00:01.000Z', message: { role: 'assistant', model: 'claude-x', content: [{ type: 'text', text: 'Added the retries.' }] } },
     ].map((record) => `${JSON.stringify(record)}\n`).join(''));
-    const refusals: Envelope[] = [];
+    const worked: string[] = [];
 
-    const shared = shareSession(install, { ...SHARE_INPUTS, scorers: ['review-quality'] }, (step, brief) => {
-      if (step === 'learning') return { learnings: [] };
-      const take = /^teamai score .+$/m.exec(brief)?.[0];
-      if (take === undefined) throw new Error(`the brief of ${step} names no teamai score line:\n${brief}`);
-      const taken = teamai(install, wordsOf(take.replace('<your tool>', 'claude')), SESSION);
-      const refusal = envelopeOf(taken.stdout);
-      refusals.push(refusal);
-      const empty = /If teamai answers (.+), return an empty label\./.exec(brief)?.[1]?.split(/, | or /) ?? [];
-      expect(empty).toContain(refusal.error?.code);
-      return { label: '' };
+    const shared = shareSession(install, { ...SHARE_INPUTS, scorers: ['review-quality'] }, (step) => {
+      worked.push(step);
+      return { learnings: [] };
     });
 
-    expect(refusals).toEqual([{ error: {
-      code: 'judge_model_unavailable',
-      message: 'Scorer "review-quality" asks for model alias "fast", which has no model for claude in models/aliases.yaml. Add one, or remove model from the scorer.',
-    } }]);
-    expect(shared.events.filter((event) => event.kind === 'settled' && event.step === 'share-session.score-driver[0]')).toEqual([{ kind: 'settled', step: 'share-session.score-driver[0]', outcome: 'success' }]);
+    expect(worked).toEqual(['learning']);
     expect(shared.outcome).toBe('succeeded');
-    expect((await succeededStep(install, shared.run, 'share-session.score-driver')).results).toEqual([
-      expect.objectContaining({ item: 'review-quality', outcome: 'success', outputs: { label: '' } }),
-    ]);
+    const statuses = new Map((await runOf(install, shared.run)).steps.map((step) => [step.id, step.status]));
+    expect(statuses.get('share-session.score.score[0]')).toBe('cancelled');
+    expect(statuses.get('share-session.score.score[0].judge')).toBe('skipped');
+    expect(await succeededStep(install, shared.run, 'share-session.score')).toMatchObject({ outputs: { labels: [expect.objectContaining({ outcome: 'cancelled' })] } });
   });
 });

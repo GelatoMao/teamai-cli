@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
+import { TeamSkillSource } from './resources/team-skill-source.js';
 import path from 'node:path';
-import { createGit, DetachedTeamRepoError, getDefaultBranch, pullRepo, remotesMatch } from './utils/git.js';
+import { createGit, createGitWithBlockTimeout, DetachedTeamRepoError, getDefaultBranch, pullRepo, remotesMatch } from './utils/git.js';
 import type { GlobalOptions, LocalConfig } from './types.js';
 
 export type ResolvedTeamRef = { ref: string; kind: 'branch' | 'tag' | 'commit'; commit: string };
@@ -18,11 +19,15 @@ export type TeamRefBlock = 'no_workspace' | 'user_scope' | 'self' | 'http';
 export function teamRefBlocker(project: LocalConfig | null, user: LocalConfig | null): { block: TeamRefBlock; message: string } | null {
   if (!project) return { block: 'no_workspace', message: '--team-ref needs a teamai workspace here. Run teamai init --scope workspace here first.' };
 
-  if (project.inheritUserScope || (user && remotesMatch(project.repo.remote, user.repo.remote))) {
-    return { block: 'user_scope', message: '--team-ref pins one workspace, but this team also reaches it through user scope, where every workspace shares one copy. Remove the user-scope install, or turn off inheritUserScope, to pin a workspace.' };
+  if (user && remotesMatch(project.repo.remote, user.repo.remote)) {
+    return { block: 'user_scope', message: '--team-ref cannot pin this workspace because user scope uses the same team repository. Use an isolated workspace install without that user-scope install or user-scope inheritance.' };
   }
 
-  if (project.repo.kind === 'self') return { block: 'self', message: "--team-ref does not apply in single-repo mode: the project's own commit decides which team assets it has." };
+  if (project.inheritUserScope) {
+    return { block: 'user_scope', message: '--team-ref cannot pin a workspace that inherits user scope. Turn off inheritUserScope in this workspace before retrying.' };
+  }
+
+  if (project.repo.kind === 'self') return { block: 'self', message: "--team-ref does not apply in self mode: the project's own commit decides which team resources it has." };
 
   if (project.repo.kind === 'http') return { block: 'http', message: '--team-ref needs a git team repo. This team is served over HTTP.' };
 
@@ -98,6 +103,8 @@ export async function transitionTeamRepo(
   const localPath = config.repo.localPath;
   const ref = options.teamRef ?? config.repo.ref;
 
+  if (options.dryRun) return { label: ref ? `team ref "${ref}"` : 'current team revision', transition: 'none' };
+
   if (ref === undefined) {
     try { return { label: await pullRepo(localPath, signal), transition: 'none' }; }
     catch (error) { if (!(error instanceof DetachedTeamRepoError)) throw error; }
@@ -105,9 +112,7 @@ export async function transitionTeamRepo(
 
   try {
     const git = createGit(localPath, signal);
-    await git.fetch(['--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*']);
-
-    if (options.dryRun) return { label: ref ? `team ref "${ref}"` : 'current team revision', transition: 'none' };
+    await createGitWithBlockTimeout(localPath, signal).fetch(['--progress', '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*']);
     const defaultBranch = await getDefaultBranch(localPath);
     const symbolic = (await git.raw(['symbolic-ref', '-q', 'HEAD'])).trim();
     const branch = symbolic ? symbolic.replace(/^refs\/heads\//, '') : 'HEAD';
@@ -199,14 +204,31 @@ export async function removedTeamResources(localPath: string, previous: string, 
     const names: RemovedTeamResources = { skills: new Set(), rules: new Set(), agents: new Set() };
     const tree = await git.raw(['ls-tree', '-rz', rev, '--', 'skills/', 'rules/', 'agents/']);
 
-    for (const entry of tree.split('\0')) {
-      const [metadata, file] = entry.split('\t');
+    const entries = tree.split('\0').map((entry) => entry.split('\t')).filter((parts): parts is [string, string] => parts[1] !== undefined);
 
-      if (!file) continue;
-      const skill = /^skills\/(?:[^/]+\/)?([^/]+)\/SKILL\.md$/.exec(file);
+    // A folder that holds its marker is one resource; every other file in it is one of its files.
+    const folders = entries
+      .map(([, file]) => /^(?:skills\/(.+)\/SKILL|rules\/(.+)\/RULE|agents\/(.+)\/AGENT)\.md$/.exec(file))
+      .filter((match) => match !== null)
+      .map((match) => ({ dir: match[0].slice(0, match[0].lastIndexOf('/') + 1), name: match[1] ?? match[2] ?? match[3] ?? '' }));
 
-      if (skill) names.skills.add(skill[1]);
-      else if (metadata.startsWith('160000 ') && file.startsWith('skills/')) names.skills.add(file.split('/').at(-1)!);
+    const folderOf = (file: string): string | undefined => folders.find(({ dir }) => file.startsWith(dir))?.name;
+
+    for (const [metadata, file] of entries) {
+      const type = (['skills', 'rules', 'agents'] as const).find((kind) => file.startsWith(`${kind}/`));
+      const folder = folderOf(file);
+
+      if (type === undefined) continue;
+
+      if (folder !== undefined) {
+        names[type].add(type === 'rules' ? folder : folder.split('/').at(-1)!);
+        continue;
+      }
+
+      if (metadata.startsWith('160000 ') && type === 'skills') names.skills.add(file.split('/').at(-1)!);
+      const skill = /^skills\/(?:[^/]+\/)?([^/]+)\.md$/.exec(file);
+
+      if (skill && skill[1].toLowerCase() !== 'readme' && TeamSkillSource.describes(await git.raw(['show', `${rev}:${file}`]))) names.skills.add(skill[1]);
       const rule = /^rules\/(.+)\.md$/.exec(file);
 
       if (rule) names.rules.add(rule[1]);

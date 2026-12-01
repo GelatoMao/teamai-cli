@@ -1,18 +1,19 @@
 import path from 'node:path';
 import fse from 'fs-extra';
 import YAML from 'yaml';
-import { parseYaml } from './utils/yaml.js';
+import { parseYaml } from '@teamai/shared/yaml';
 import { z } from 'zod';
-import { isSelfMode, LocalConfigSchema, SYNC_LOCK_FILENAME, WORKTREE_DIRNAMES, type LocalConfig } from './types.js';
+import { isSelfMode, KNOWLEDGE_LOCK_FILENAME, LocalConfigSchema, SYNC_LOCK_FILENAME, WORKTREE_DIRNAMES, type LocalConfig } from './types.js';
 import { getRemoteUrl, resolveAnchors } from './utils/git.js';
 import { resolvePartitionDir, writeAnchorFile } from './utils/partition.js';
 import { realpath } from 'node:fs/promises';
-import { expandHome, listFilesRecursive, pathExists, readFileIfExists, readFileSafe, remove, writeFile } from './utils/fs.js';
+import { listFilesRecursive, pathExists, readFileIfExists, readFileSafe, remove, writeFile } from './utils/fs.js';
 import { acquireLock, releaseLock } from './update.js';
 import { detectProjectConfig, readConfigFrom } from './config.js';
-import { getUserHome } from './utils/home.js';
-import { log } from './utils/logger.js';
+import { getUserHome, expandHome } from '@teamai/shared/home';
+import { log } from '@teamai/shared/log';
 import { acquireQueueLock, countQueued, pendingLearningsDir, queueOwner, sameQueueOwner, setAsideCheckoutQueue, withQueueLock, type QueueOwner } from './utils/pending-learnings.js';
+import { copyRegularTree, moveRegularTree } from '@teamai/shared/regular-file';
 
 /**
  * P1-3 automatic migration (issue #374).
@@ -47,19 +48,22 @@ const SKIP_ENTRIES = new Set<string>([
   // mistaken for a live lock.
   SYNC_LOCK_FILENAME,
   '.update-lock',
+  KNOWLEDGE_LOCK_FILENAME,
 ]);
 
 /**
  * The transient files `acquireLock` makes next to a lock (src/update.ts): the
  * `<lock>.<uuid>.tmp` of its exclusive create, the reclaim `.sentinel` (with its
- * own create temp and `.reclaim-<uuid>`), and the reclaim's `.new-<uuid>`. A
- * contending process creates and removes them while the copy runs (#760).
+ * own create temp, the `.steal-<uuid>` claims that remove a dead one, each with
+ * its create temp, and an older teamai's `.reclaim-<uuid>`), and the reclaim's
+ * `.new-<uuid>`. A contending process creates and removes them while the copy
+ * runs (#760).
  */
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 
 const LOCK_ARTIFACT = new RegExp(
-  `^(?:${[SYNC_LOCK_FILENAME, '.update-lock'].map((l) => l.replace(/\./g, '\\.')).join('|')})` +
-    `(?:\\.sentinel(?:\\.${UUID}\\.tmp|\\.reclaim-${UUID})?|\\.${UUID}\\.tmp|\\.new-${UUID})$`,
+  `^(?:${[SYNC_LOCK_FILENAME, '.update-lock', KNOWLEDGE_LOCK_FILENAME].map((l) => l.replace(/\./g, '\\.')).join('|')})` +
+    `(?:\\.sentinel(?:\\.steal-${UUID})*(?:\\.${UUID}\\.tmp|\\.reclaim-${UUID})?|\\.${UUID}\\.tmp|\\.new-${UUID})$`,
 );
 
 /** Whether a top-level entry stays behind: a SKIP_ENTRIES name or a lock artifact. */
@@ -206,7 +210,7 @@ export async function planMigration(cwd?: string, options: { dryRun?: boolean } 
   // checks below honest — otherwise an upgraded CLI would see "no partition"
   // and re-copy a retired workspace's data into a second, empty partition.
   // A dry run adopts nothing: the preview reads the partition where it is (#893).
-  const partitionDir = await resolvePartitionDir(anchors.projectAnchor, options);
+  const partitionDir = await resolvePartitionDir(anchors.repoAnchor, options);
   const legacyConfig = path.join(legacyDir, 'config.yaml');
 
   // Gate on scope/kind read from config.yaml. It is normally in the repo, but a
@@ -269,7 +273,7 @@ export async function planMigration(cwd?: string, options: { dryRun?: boolean } 
       return null;
     }
 
-    return { legacyDir, partitionDir, anchor: anchors.projectAnchor, mode: 'self', legacyOwner };
+    return { legacyDir, partitionDir, anchor: anchors.repoAnchor, mode: 'self', legacyOwner };
   }
 
   // Non-self (git/http): keyed on legacy config.yaml — the git-mode migration
@@ -288,10 +292,10 @@ export async function planMigration(cwd?: string, options: { dryRun?: boolean } 
     // checked out the knowledge that switch committed: retiring the whole dir
     // would take it too.
     if (isSelfMode(partition.config) && (await holdsSelfKnowledge(legacyDir))) {
-      return { legacyDir, partitionDir, anchor: anchors.projectAnchor, mode: 'superseded', previousOwner: legacyOwner };
+      return { legacyDir, partitionDir, anchor: anchors.repoAnchor, mode: 'superseded', previousOwner: legacyOwner };
     }
 
-    return { legacyDir, partitionDir, anchor: anchors.projectAnchor, mode: 'retire-only', legacyOwner };
+    return { legacyDir, partitionDir, anchor: anchors.repoAnchor, mode: 'retire-only', legacyOwner };
   }
 
   // A partition config that detection cannot read is not "built": the legacy dir
@@ -305,7 +309,7 @@ export async function planMigration(cwd?: string, options: { dryRun?: boolean } 
     return null;
   }
 
-  return { legacyDir, partitionDir, anchor: anchors.projectAnchor, mode: 'full', legacyOwner };
+  return { legacyDir, partitionDir, anchor: anchors.repoAnchor, mode: 'full', legacyOwner };
 }
 
 /** Tell the member why the legacy dir stays and what lets the next run migrate it (#797). */
@@ -506,13 +510,12 @@ export async function runMigration(
     }
 
     // 1. Copy into a sibling staging dir (NOT the partition itself) so an
-    //    interrupted copy never looks like a built partition. Use raw fse.copy
+    //    interrupted copy never looks like a built partition. Use copyRegularTree
     //    (NOT copyDir): copyDir filters out `.git`, which would corrupt the
     //    team-repo clone. Skip disposable worktrees and lock files.
     await remove(staging);
     await fse.ensureDir(path.dirname(partitionDir));
-    await fse.copy(legacyDir, staging, {
-      overwrite: true,
+    await copyRegularTree(legacyDir, staging, {
       filter: (src) => {
         const rel = path.relative(legacyDir, src);
 
@@ -597,7 +600,7 @@ async function settleOrphanQueue(): Promise<void> {
   if (!(await holdsQueued(path.join(legacyDir, SELF_LEGACY_QUEUE)))) return;
 
   if (await pathExists(path.join(legacyDir, 'config.yaml'))) return;
-  const partitionDir = await resolvePartitionDir(anchors.projectAnchor);
+  const partitionDir = await resolvePartitionDir(anchors.repoAnchor);
   const partition = await readPartitionState(partitionDir, anchors.workspaceRoot);
 
   if (partition.state !== 'built') return;
@@ -644,7 +647,7 @@ export async function queueKeptInCheckout(
   const queueDir = config ? pendingLearningsDir(config) : null;
 
   if (queueDir && isInside(queueDir, legacyDir)) {
-    const partitionDir = await resolvePartitionDir(anchors.projectAnchor, options);
+    const partitionDir = await resolvePartitionDir(anchors.repoAnchor, options);
     const partition = await readPartitionState(partitionDir, anchors.workspaceRoot);
 
     switch (partition.state) {
@@ -777,7 +780,7 @@ async function rebasePath(
  *    `.gitignore` (`*`) INTO the dir BEFORE renaming, so the backup ignores its
  *    own contents regardless of its final name or the repo's ignore rules.
  *
- * REFUSES to rename a dir that holds single-repo team knowledge (a `teamai.yaml`
+ * REFUSES to rename a dir that holds self-mode team knowledge (a `teamai.yaml`
  * with `mode: self`): that directory is committed to main, and renaming it to
  * `.bak` would wipe the knowledge from the working tree. Self installs are
  * relocated selectively (migrateSelfA1), never retired wholesale — reaching here
@@ -787,7 +790,7 @@ async function rebasePath(
 async function retireLegacy(legacyDir: string): Promise<string> {
   if (await holdsSelfKnowledge(legacyDir)) {
     throw new Error(
-      `migration refused to rename ${legacyDir} to .bak: it holds single-repo ` +
+      `migration refused to rename ${legacyDir} to .bak: it holds self-mode ` +
         `team knowledge (teamai.yaml mode: self) committed to main. This is a ` +
         `guard against wiping knowledge — self installs relocate machine data ` +
         `selectively, never by renaming the whole directory.`,
@@ -850,7 +853,7 @@ async function retireSupersededInstall(legacyDir: string, partitionDir: string, 
     await writeFile(path.join(backup, '.gitignore'), BACKUP_GITIGNORE);
   }
 
-  const move = (name: string) => fse.move(path.join(legacyDir, name), path.join(backup, name));
+  const move = (name: string) => moveRegularTree(path.join(legacyDir, name), path.join(backup, name));
 
   for (const name of present) if (name !== 'config.yaml') await move(name);
 
@@ -878,7 +881,7 @@ async function retireSupersededInstall(legacyDir: string, partitionDir: string, 
 const SelfModeTeamaiYamlSchema = z.object({ mode: z.literal('self') });
 
 /**
- * True when `dir` (a `.teamai/`) carries single-repo team knowledge — a
+ * True when `dir` (a `.teamai/`) carries self-mode team knowledge — a
  * `teamai.yaml` with `mode: self`. Such a directory is committed to main and must
  * never be renamed away. Malformed/absent yaml → false (nothing to protect).
  */
@@ -911,7 +914,7 @@ async function holdsSelfKnowledge(dir: string): Promise<boolean> {
  * NOT a direct copy onto `dest`. A concurrent self pull/push does NOT take the
  * partition `.sync-lock` (lockScope skips non-git kinds), so it can read
  * `<partition>/env.local` while we relocate: the atomic rename guarantees it sees
- * either the complete file or nothing, never a half-written one. Uses raw fse.copy
+ * either the complete file or nothing, never a half-written one. Uses copyRegularTree
  * (NOT copyDir) so a nested `.git` under workspaces/ survives.
  *
  * False, relocating nothing, when learnings are still queued in the checkout
@@ -958,7 +961,7 @@ async function migrateSelfA1(legacyDir: string, partitionDir: string, legacyOwne
     // source. A leftover .tmp from an earlier crash is cleared first.
     const tmp = `${dest}.${process.pid}.tmp`;
     await remove(tmp);
-    await fse.copy(src, tmp, { overwrite: true });
+    await copyRegularTree(src, tmp);
     await fse.rename(tmp, dest);
 
     if (!(await pathExists(dest))) {
@@ -971,7 +974,7 @@ async function migrateSelfA1(legacyDir: string, partitionDir: string, legacyOwne
 
   if (moved.length > 0) {
     log.success(
-      `Slimmed single-repo .teamai/: relocated ${moved.length} machine-data item(s) ` +
+      `Slimmed self-mode .teamai/: relocated ${moved.length} machine-data item(s) ` +
         `to ${partitionDir} (team knowledge stays in the repo).`,
     );
   } else {
@@ -1155,7 +1158,7 @@ async function mergeDirIntoPartition(src: string, dest: string): Promise<void> {
     const childSrc = path.join(src, child);
     const tmp = `${childDest}.${process.pid}.tmp`;
     await remove(tmp);
-    await fse.copy(childSrc, tmp, { overwrite: true });
+    await copyRegularTree(childSrc, tmp);
     await fse.rename(tmp, childDest);
   }
 }
@@ -1172,7 +1175,7 @@ async function listMigratableEntries(legacyDir: string): Promise<string[]> {
  *  - config.yaml parses as a LocalConfig,
  *  - if the source has a team-repo git clone, the staged copy has its `.git`
  *    AND `git rev-parse HEAD` works on it (proves the copy did NOT drop `.git`
- *    — the copyDir-vs-fse.copy trap — and the clone is actually usable, not just
+ *    — the copyDir-vs-copyRegularTree trap — and the clone is actually usable, not just
  *    present-but-corrupt),
  *  - every migratable top-level entry made it across.
  * Runs on the STAGING copy, before the atomic rename, so any shortfall aborts

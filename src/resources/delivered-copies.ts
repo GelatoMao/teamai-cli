@@ -1,14 +1,16 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fse from 'fs-extra';
+import { readRegularFile } from '@teamai/shared/regular-file';
 import { gitTracks, gitUntracked } from '../git-exclude.js';
 import type { DeliveryRecorder } from '../git-exclude-delivered.js';
 import type { AgentModelRecords, CopyOrigin, DeliveryTarget, ResourceItem } from '../types.js';
-import { fileHash, listFilesRecursive, remove } from '../utils/fs.js';
-import { log } from '../utils/logger.js';
+import { fileHash, isDraft, listFilesRecursive, remove } from '../utils/fs.js';
+import { log } from '@teamai/shared/log';
 import { resolveReal } from '../utils/path-safety.js';
 import { historicalVersions, matchesHistory, readBlob, readRenderedBlob } from '../utils/team-history.js';
 import { isUneditedGeneratedSkill } from '../workflow/discovery/generated-marker.js';
+import { TeamSkillSource } from './team-skill-source.js';
 import { warnOnce } from '../utils/warn-once.js';
 
 /**
@@ -169,9 +171,9 @@ async function nextHashes(previous: DeliveredHashes, item: ResourceItem, target:
   const { withSkillFrontmatter } = await import('./skills.js');
   const next = new Map<string, string | null>();
 
-  for (const file of await listFilesRecursive(item.sourcePath)) {
+  for (const file of await TeamSkillSource.files(item.sourcePath)) {
     if (path.basename(file) === CONTRIBUTORS_FILE) continue;
-    const bytes = await fse.readFile(path.join(item.sourcePath, file));
+    const bytes = await readRegularFile(TeamSkillSource.fileAt(item.sourcePath, file));
     const text = bytes.toString('utf-8');
     const written = file === 'SKILL.md' ? withSkillFrontmatter(text, item.name) : text;
     next.set(path.join(target.dest, file), contentHash(written === text ? bytes : written));
@@ -211,7 +213,7 @@ export async function isUneditedSkillCopy(previous: DeliveredHashes, dest: strin
  * Read-only.
  */
 export async function isTeamSkillAsDelivered(previous: DeliveredHashes, dest: string, teamDir: string): Promise<boolean> {
-  const item: ResourceItem = { name: path.basename(teamDir), type: 'skills', sourcePath: teamDir, relativePath: '', status: 'modified' };
+  const item: ResourceItem = { name: TeamSkillSource.name(teamDir), type: 'skills', sourcePath: teamDir, relativePath: '', status: 'modified' };
   const next = await nextHashes(previous, item, { tool: '', dest });
 
   return [...next].every(([file, hash]) => hash !== null && previous[file] === hash);
@@ -237,13 +239,13 @@ export async function isRecordedFromTeamSkill(
   if (recorded === undefined) return false;
   const { withSkillFrontmatter } = await import('./skills.js');
 
-  for (const version of await historicalVersions(repoPath, `${teamDir}/${SKILL_MD}`, { currentLifetime: true, rev: options.rev }) ?? []) {
+  for (const version of await historicalVersions(repoPath, TeamSkillSource.skillMd(teamDir).split(path.sep).join('/'), { currentLifetime: true, rev: options.rev }) ?? []) {
     const source = await readBlob(repoPath, version.blob);
     const bytes = source === null ? null : await readRenderedBlob(repoPath, version.blob, version.path) ?? source;
 
     if (bytes === null) continue;
     const text = bytes.toString('utf-8');
-    const written = withSkillFrontmatter(text, path.posix.basename(teamDir));
+    const written = withSkillFrontmatter(text, TeamSkillSource.name(teamDir));
 
     const hashes = options.normalizeLineEndings === false
       ? new Set([contentHash(written === text ? bytes : written)])
@@ -261,8 +263,9 @@ async function withDisk(previous: DeliveredHashes, next: Iterable<[string, strin
 
 /**
  * Whether the file at `file`, which has no delivery record, is teamai's
- * (#993): its bytes are a version of `origin.pathspec` in the history of
- * `origin.repoPath`, or one of `origin.renders` of such a version, compared
+ * (#993): it holds a built-in teamai ships (`origin.builtin`), or its bytes
+ * are a version of `origin.pathspec` (or of one of `origin.alternatives`) in the history of `origin.repoPath`, or
+ * one of `origin.renders` of such a version, compared
  * by git blob id. False when there is no file, or git cannot read the history:
  * without proof, it is the member's. Read-only; run it only for a file that
  * exists without a record, as it reads the history.
@@ -270,19 +273,38 @@ async function withDisk(previous: DeliveredHashes, next: Iterable<[string, strin
 export async function isTeamaiCopy(file: string, origin: CopyOrigin): Promise<boolean> {
   // teamai writes files, never links: a link is the member's, whatever its target holds.
   if (await isLink(file)) return false;
-  const bytes = await fse.readFile(file).catch(() => null);
+  const bytes = await readRegularFile(file).catch(() => null);
 
   if (bytes === null) return false;
 
-  if (await matchesHistory(origin.repoPath, origin.pathspec, bytes)) return true;
+  if (origin.builtin) return true;
 
-  for (const render of origin.renders ?? []) {
-    if (await matchesHistory(origin.repoPath, origin.pathspec, bytes, render)) return true;
+  for (const { repoPath, pathspec, renders } of [origin, ...origin.alternatives ?? []]) {
+    if (await matchesHistory(repoPath, pathspec, bytes)) return true;
+
+    for (const render of renders ?? []) {
+      if (await matchesHistory(repoPath, pathspec, bytes, render)) return true;
+    }
   }
 
   log.debug(`${file} has no delivery record and matches no team version of ${origin.pathspec}: it is the member's`);
 
   return false;
+}
+
+/**
+ * Where the file at `rel` in a copy of the skill `origin` names comes from: that path in the skill directory. Its
+ * SKILL.md is also a version of the skill kept as one file (`origin.alternatives`), and `origin.renders` apply to it.
+ */
+function skillFileOrigin(origin: CopyOrigin, rel: string): CopyOrigin {
+  const fileOrigin: CopyOrigin = { repoPath: origin.repoPath, pathspec: `${origin.pathspec}/${rel}` };
+
+  if (rel !== SKILL_MD) return fileOrigin;
+  fileOrigin.renders = origin.renders;
+
+  if (origin.alternatives !== undefined) fileOrigin.alternatives = origin.alternatives;
+
+  return fileOrigin;
 }
 
 /**
@@ -362,13 +384,7 @@ export async function isTeamaiSkillCopy(
 
     if (next != null && await fileHash(file) === next) continue;
 
-    const fileOrigin: CopyOrigin = {
-      repoPath: origin.repoPath,
-      pathspec: `${origin.pathspec}/${rel}`,
-      renders: rel === SKILL_MD ? origin.renders : undefined,
-    };
-
-    if (!await isTeamaiCopy(file, fileOrigin)) return false;
+    if (!await isTeamaiCopy(file, skillFileOrigin(origin, rel))) return false;
   }
 
   return true;
@@ -435,11 +451,7 @@ export async function teamaiSkillFiles(
         continue;
       }
 
-      const fileOrigin: CopyOrigin = {
-        repoPath: origin.repoPath, pathspec: `${origin.pathspec}/${entryRel}`, renders: entryRel === SKILL_MD ? origin.renders : undefined,
-      };
-
-      const teamais = previous?.[file] !== undefined || await isTeamaiCopy(file, fileOrigin);
+      const teamais = previous?.[file] !== undefined || await isTeamaiCopy(file, skillFileOrigin(origin, entryRel));
       (teamais ? result.teamais : result.members).push(file);
     }
   };
@@ -458,7 +470,7 @@ export async function teamaiSkillFiles(
 export async function deliveredSkillFiles(source: string, dest: string, blocked: readonly string[] = []): Promise<string[]> {
   const delivered = (rel: string): boolean => !blocked.some((entry) => rel === entry || rel.startsWith(`${entry}/`));
 
-  return (await listFilesRecursive(source)).filter(delivered).map((rel) => path.join(dest, ...rel.split('/')));
+  return (await TeamSkillSource.files(source)).filter(delivered).map((rel) => path.join(dest, ...rel.split('/')));
 }
 
 /**
@@ -474,11 +486,7 @@ async function holdsMembersFile(previous: DeliveredHashes, dir: string, origin?:
 
     if (origin === undefined) return true;
 
-    const fileOrigin: CopyOrigin = {
-      repoPath: origin.repoPath, pathspec: `${origin.pathspec}/${rel}`, renders: rel === SKILL_MD ? origin.renders : undefined,
-    };
-
-    if (!await isTeamaiCopy(file, fileOrigin)) return true;
+    if (!await isTeamaiCopy(file, skillFileOrigin(origin, rel))) return true;
   }
 
   return false;
@@ -591,6 +599,9 @@ export async function judgeCopy(previous: DeliveredHashes | undefined, item: Res
   if (await isMembersCopy(previous, item, target)) return { kind: 'member' };
 
   if (previous === undefined) return { kind: 'write' };
+
+  // The built-in a pull that kept its revision wrote while the team's copy was missing (#1691).
+  if (target.origin?.shipped !== undefined && await fileHash(target.dest) === contentHash(target.origin.shipped)) return { kind: 'write' };
   const verdict = classifyCopy(await withDisk(previous, await nextHashes(previous, item, target)));
 
   // A recorded skill the member added a file to, at a path the team now delivers too, is kept
@@ -611,8 +622,8 @@ export async function judgeCopy(previous: DeliveredHashes | undefined, item: Res
 export async function blockingEntries(dest: string, sourcePath: string): Promise<string[]> {
   const blocked = new Set<string>();
 
-  for (const rel of await listFilesRecursive(sourcePath)) {
-    if (!(await fse.lstat(path.join(sourcePath, rel)).catch(() => null))?.isFile()) continue;
+  for (const rel of await TeamSkillSource.files(sourcePath)) {
+    if (!(await fse.lstat(TeamSkillSource.fileAt(sourcePath, rel)).catch(() => null))?.isFile()) continue;
     const parts = rel.split(/[\\/]/);
 
     for (let i = 1; i <= parts.length; i++) {
@@ -638,7 +649,7 @@ async function overwritesMembersFile(previous: DeliveredHashes, item: ResourceIt
   if (item.type !== 'skills' || target.origin === undefined) return false;
   const { withSkillFrontmatter } = await import('./skills.js');
 
-  for (const rel of await listFilesRecursive(item.sourcePath)) {
+  for (const rel of await TeamSkillSource.files(item.sourcePath)) {
     const file = path.join(target.dest, rel);
 
     if (previous[file] !== undefined) continue;
@@ -647,17 +658,13 @@ async function overwritesMembersFile(previous: DeliveredHashes, item: ResourceIt
     const disk = await fileHash(file);
 
     if (disk === null) continue;
-    const bytes = await fse.readFile(path.join(item.sourcePath, rel));
+    const bytes = await readRegularFile(TeamSkillSource.fileAt(item.sourcePath, rel));
     const text = bytes.toString('utf-8');
     const written = rel === SKILL_MD ? withSkillFrontmatter(text, item.name) : text;
 
     if (disk === contentHash(written === text ? bytes : written)) continue;
 
-    const fileOrigin: CopyOrigin = {
-      repoPath: target.origin.repoPath, pathspec: `${target.origin.pathspec}/${rel}`, renders: rel === SKILL_MD ? target.origin.renders : undefined,
-    };
-
-    if (!await isTeamaiCopy(file, fileOrigin)) return true;
+    if (!await isTeamaiCopy(file, skillFileOrigin(target.origin, rel))) return true;
   }
 
   return false;
@@ -710,11 +717,15 @@ export async function judgeRemoval(
   previous: DeliveredHashes | undefined, dest: string, origin?: CopyOrigin, otherRecords: DeliveredHashes = {},
 ): Promise<'remove' | 'edited' | 'notTeamais'> {
   const recorded = previous === undefined ? [] : recordedUnder(previous, dest);
+  const entry = await fse.lstat(dest).catch(() => null);
 
   // A link the member put there is theirs: teamai never writes one.
-  if (await isLink(dest)) return recorded.length > 0 || recordedUnder(otherRecords, dest).length > 0 ? 'edited' : 'notTeamais';
+  if (entry?.isSymbolicLink()) return recorded.length > 0 || recordedUnder(otherRecords, dest).length > 0 ? 'edited' : 'notTeamais';
 
   if (recorded.length > 0) {
+    // A file replacing a delivered directory makes all recorded children look absent.
+    if (entry && !entry.isDirectory() && recorded.some((file) => file !== dest)) return 'edited';
+
     // A link the member put inside a recorded skill changes it: removing the directory would take the link.
     if (await holdsNonRegular(dest)) return 'edited';
     const files = await withDisk(previous ?? {}, recorded.map((file) => [file, null]));
@@ -770,8 +781,8 @@ export async function recordDelivered(hashes: DeliveredHashes, dest: string, ski
 
   const files = skillSource === undefined
     ? [dest]
-    : (await listFilesRecursive(skillSource))
-      .filter((file) => path.basename(file) !== CONTRIBUTORS_FILE)
+    : (await TeamSkillSource.files(skillSource))
+      .filter((file) => path.basename(file) !== CONTRIBUTORS_FILE && !isDraft(file))
       .map((file) => path.join(dest, file));
 
   for (const file of files) {
@@ -814,6 +825,7 @@ export function forgetDelivered(hashes: DeliveredHashes, dest: string): void {
  * there is no record to update.
  */
 export async function removeDelivered(ledger: DeliveryLedger | undefined, dest: string): Promise<void> {
+  // oxlint-disable-next-line teamai/remove-delivered -- the one deletion the rule points to; the record follows below
   await remove(dest);
 
   if (ledger) forgetDelivered(ledger.hashes, dest);

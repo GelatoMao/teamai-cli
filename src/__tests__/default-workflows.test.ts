@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { syncScorersThenWorkflows } from '../scorers/team-sync.js';
 import type { LocalConfig } from '../types.js';
-import { log } from '../utils/logger.js';
-import { listCachedWorkflows, loadCachedWorkflow, loadWorkflowTree, syncWorkflowDefinitions } from '../workflow/cache.js';
+import { log } from '@teamai/shared/log';
+import { listCachedWorkflows, loadCachedWorkflow, loadWorkflowTree } from '../workflow/cache.js';
+import { renderWorkflowSkill } from '../workflow/discovery/render.js';
 import { startRun } from '../workflow/engine.js';
+import { formatDiagnostic } from '../workflow/parse.js';
 import { buildStartRecord } from '../workflow/records.js';
 import { readRun } from '../workflow/store.js';
 import { knownSecrets } from '../env-resolution.js';
@@ -53,45 +56,46 @@ describe('default workflows', () => {
   it('resolve teamai-share-session and teamai-share-learnings to the teamai defaults until the team adds a file of that name', async () => {
     const config = testConfig();
     writeWorkflow(config, 'build', workflow('build'));
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
 
     const shipped = await loadCachedWorkflow(config, 'teamai-share-session');
     expect(shipped).toMatchObject({ source: 'default', relativePath: 'workflows/teamai-share-session.yaml', definition: { name: 'teamai-share-session', invoke: 'ask' } });
     expect(shipped?.teamRevision).toBeUndefined();
-    expect(await sources(config)).toEqual([['build', 'team'], ['teamai-benchmark', 'default'], ['teamai-self-improvement', 'default'], ['teamai-session-to-task', 'default'], ['teamai-share-learnings', 'default'], ['teamai-share-session', 'default']]);
+    expect(await sources(config)).toEqual([['build', 'team'], ['teamai-benchmark', 'default'], ['teamai-ci-extract-mr', 'default'], ['teamai-codebase-deep-enrich', 'default'], ['teamai-codebase-enrich', 'default'], ['teamai-draft-learning-updates', 'default'], ['teamai-finished-sessions', 'default'], ['teamai-import-from-iwiki', 'default'], ['teamai-import-from-mr', 'default'], ['teamai-import-from-repo', 'default'], ['teamai-import-learnings', 'default'], ['teamai-import-rules', 'default'], ['teamai-new-scorer', 'default'], ['teamai-promote-learning', 'default'], ['teamai-score', 'default'], ['teamai-self-improvement', 'default'], ['teamai-session-to-task', 'default'], ['teamai-sessions-to-tasks', 'default'], ['teamai-share-learnings', 'default'], ['teamai-share-learnings-from-sessions', 'default'], ['teamai-share-session', 'default'], ['teamai-try-scorer', 'default']]);
     expect(await loadCachedWorkflow(config, 'session-close')).toBeNull();
 
     writeWorkflow(config, 'teamai-share-session', workflow('teamai-share-session'));
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
 
     expect(await loadCachedWorkflow(config, 'teamai-share-session')).toMatchObject({ source: 'team', definition: { steps: [{ command: 'node compile.js' }] } });
-    expect(await sources(config)).toEqual([['build', 'team'], ['teamai-benchmark', 'default'], ['teamai-self-improvement', 'default'], ['teamai-session-to-task', 'default'], ['teamai-share-learnings', 'default'], ['teamai-share-session', 'team']]);
+    expect(await sources(config)).toEqual([['build', 'team'], ['teamai-benchmark', 'default'], ['teamai-ci-extract-mr', 'default'], ['teamai-codebase-deep-enrich', 'default'], ['teamai-codebase-enrich', 'default'], ['teamai-draft-learning-updates', 'default'], ['teamai-finished-sessions', 'default'], ['teamai-import-from-iwiki', 'default'], ['teamai-import-from-mr', 'default'], ['teamai-import-from-repo', 'default'], ['teamai-import-learnings', 'default'], ['teamai-import-rules', 'default'], ['teamai-new-scorer', 'default'], ['teamai-promote-learning', 'default'], ['teamai-score', 'default'], ['teamai-self-improvement', 'default'], ['teamai-session-to-task', 'default'], ['teamai-sessions-to-tasks', 'default'], ['teamai-share-learnings', 'default'], ['teamai-share-learnings-from-sessions', 'default'], ['teamai-share-session', 'team'], ['teamai-try-scorer', 'default']]);
   });
 
   it('resolve teamai-session-to-task to the teamai default, interactive and asked before it starts, until the team adds a file of that name', async () => {
     const config = testConfig();
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
 
     expect(await loadCachedWorkflow(config, 'teamai-session-to-task')).toMatchObject({
       source: 'default',
       definition: {
         invoke: 'ask',
         steps: [
-          { id: 'draft', interactive: true, output: { type: 'object', fields: { verdict: { type: 'enum', values: ['draft', 'skip'] }, file: { type: 'string' }, path: { type: 'string' } } } },
-          { id: 'propose', if: "steps.draft.outputs.verdict == 'draft'", hitl: { kind: 'approve', required: false } },
+          { id: 'draft', interactive: true, output: { type: 'object', fields: { verdict: { type: 'enum', values: ['draft', 'skip'] }, file: { type: 'string' }, id: { type: 'string' } } } },
+          { id: 'check', if: "steps.draft.outputs.verdict == 'draft'" },
+          { id: 'propose', if: "steps.draft.outputs.verdict == 'draft'", hitl: { kind: 'approve', required: false }, workspace: { team: { branch: 'teamai/session-to-task/{{ inputs.suite }}/{{ steps.draft.outputs.id }}' } }, deliver: 'pr' },
         ],
       },
     });
 
     writeWorkflow(config, 'teamai-session-to-task', workflow('teamai-session-to-task'));
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
 
     expect(await loadCachedWorkflow(config, 'teamai-session-to-task')).toMatchObject({ source: 'team', definition: { steps: [{ command: 'node compile.js' }] } });
   });
 
   it('share several learnings with one approval, then share the session with teamai-share-session', async () => {
     const config = testConfig();
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
 
     const learnings = await loadCachedWorkflow(config, 'teamai-share-learnings');
     if (!learnings) throw new Error('teamai-share-learnings is not runnable');
@@ -100,12 +104,57 @@ describe('default workflows', () => {
       fields: { learnings: { type: 'array', items: { type: 'object', fields: { title: { type: 'string' }, file: { type: 'string' }, namespace: { type: 'string' } } } } },
     });
     const tree = await loadWorkflowTree(config, learnings);
-    expect('failed' in tree ? tree.failed : Object.keys(tree.workflows)).toEqual(['teamai-share-session']);
+    expect('failed' in tree ? tree.failed : Object.keys(tree.workflows)).toEqual(['teamai-share-session', 'teamai-score']);
+  });
+
+  it('ask about each finished session to share learnings from, then run teamai-share-learnings on each picked one', async () => {
+    const config = testConfig();
+    await syncScorersThenWorkflows(config);
+
+    const fromSessions = await loadCachedWorkflow(config, 'teamai-share-learnings-from-sessions');
+    if (!fromSessions) throw new Error('teamai-share-learnings-from-sessions is not runnable');
+    expect(fromSessions.definition).toMatchObject({ invoke: 'ask', steps: [{ id: 'sessions', command: 'teamai session list --finished --all --within "$WITHIN" --json', env: { WITHIN: '{{ inputs.within }}' } }, { id: 'pick' }, { id: 'share' }] });
+    const tree = await loadWorkflowTree(config, fromSessions);
+    expect('failed' in tree ? tree.failed : Object.keys(tree.workflows)).toEqual(['teamai-share-learnings', 'teamai-share-session', 'teamai-score']);
+  });
+
+  it('list the sessions a suite could take a task from, let the AI pick within sizes, then run teamai-session-to-task on each pick one at a time', async () => {
+    const config = testConfig();
+    await syncScorersThenWorkflows(config);
+
+    const toTasks = await loadCachedWorkflow(config, 'teamai-sessions-to-tasks');
+    if (!toTasks) throw new Error('teamai-sessions-to-tasks is not runnable');
+    expect(toTasks.definition).toMatchObject({
+      invoke: 'ask',
+      defaults: { inputs: { sizes: 'S=40,3 M=200,10 L=800,30' } },
+      steps: [
+        { id: 'local', command: 'teamai session list --finished --all --within 30d --suite "$SUITE" --sizes "$SIZES" --json' },
+        { id: 'pushed', command: 'teamai session list --all --suite "$SUITE" --sizes "$SIZES" --json' },
+        { id: 'pick', answer: expect.any(String) },
+        { id: 'draft', forEach: { items: 'steps.pick.outputs.picks', maxParallel: 1 }, workflow: 'teamai-session-to-task' },
+      ],
+    });
+    const tree = await loadWorkflowTree(config, toTasks);
+    expect('failed' in tree ? tree.failed : Object.keys(tree.workflows)).toEqual(['teamai-session-to-task']);
+  });
+
+  it('keep the whole description of each one an agent may start in the skill teamai pull generates for it', async () => {
+    const config = testConfig();
+    await syncScorersThenWorkflows(config);
+    const advertised = (await listCachedWorkflows(config)).flatMap(({ definition: { name, alias, description, invoke } }) => (invoke === 'ask' || invoke === 'allow' ? [{ name, alias, description, invoke }] : []));
+
+    expect(advertised.map(({ name }) => name)).toContain('teamai-import-from-mr');
+    for (const { name, alias, description, invoke } of advertised) {
+      const skill = renderWorkflowSkill({ name, alias, description, invoke, source: 'default', skill: name }, 'claude');
+      const kept = JSON.parse(skill.split('\n').find((line) => line.startsWith('description: '))?.slice('description: '.length) ?? '""');
+
+      expect(kept, `${name}: shorten its description so the generated skill keeps all of it`).toContain(description.replace(/\s+/g, ' ').trim().replace(/\.$/, ''));
+    }
   });
 
   it('are never written to the workflow cache', async () => {
     const config = testConfig();
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
     await loadCachedWorkflow(config, 'teamai-share-session');
 
     const home = config.dataHome ?? '';
@@ -124,18 +173,21 @@ steps:
     command: echo wrapped
 `);
     const warn = vi.spyOn(log, 'warn');
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
 
     expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      '[workflows] teamai\'s default teamai-finished-sessions cannot start: step "share" with.publish is not an input workflow "teamai-share-session" declares',
+      '[workflows] teamai\'s default teamai-finished-sessions cannot start: step "share" with.scorers is not an input workflow "teamai-share-session" declares',
+      '[workflows] teamai\'s default teamai-finished-sessions cannot start: step "share" with.demand is not an input workflow "teamai-share-session" declares',
       '[workflows] teamai\'s default teamai-share-learnings cannot start: step "share-session" with.publish is not an input workflow "teamai-share-session" declares',
       '[workflows] teamai\'s default teamai-share-learnings cannot start: step "share-session" with.scorers is not an input workflow "teamai-share-session" declares',
-      '[workflows] teamai\'s default teamai-share-learnings cannot start: step "share-session" with.judge is not an input workflow "teamai-share-session" declares',
+      '[workflows] teamai\'s default teamai-share-learnings cannot start: step "share-session" with.demand is not an input workflow "teamai-share-session" declares',
     ]);
-    const started = await startRun(config, 'teamai-share-learnings', { session: 's1', source: 'claude', publish: false, scorers: [], judge: 'here' }, { secrets: await knownSecrets(config) });
+    const started = await startRun(config, 'teamai-share-learnings', { session: 's1', source: 'claude', publish: false, scorers: [] }, { secrets: await knownSecrets(config) });
 
     expect(started).toMatchObject({ error: {
       code: 'invalid_inputs',
-      message: 'Workflow "teamai-share-learnings" step "share-session" passes publish, scorers, judge to workflow "teamai-share-session", which does not declare them. Make the two agree, then pull again.',
+      message: 'Workflow "teamai-share-learnings" step "share-session" passes publish, scorers, demand to workflow "teamai-share-session", which does not declare them. Make the two agree, then pull again.',
     } });
   });
 
@@ -151,12 +203,15 @@ steps:
     command: echo wrapped
 `);
     const warn = vi.spyOn(log, 'warn');
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
 
     expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      '[workflows] teamai\'s default teamai-finished-sessions cannot start: step "share" with.publish is not an input workflow "teamai-share-session" declares',
+      '[workflows] teamai\'s default teamai-finished-sessions cannot start: step "share" with.scorers is not an input workflow "teamai-share-session" declares',
+      '[workflows] teamai\'s default teamai-finished-sessions cannot start: step "share" with.demand is not an input workflow "teamai-share-session" declares',
       '[workflows] teamai\'s default teamai-share-learnings cannot start: step "share-session" with.publish is not an input workflow "teamai-share-session" declares',
       '[workflows] teamai\'s default teamai-share-learnings cannot start: step "share-session" with.scorers is not an input workflow "teamai-share-session" declares',
-      '[workflows] teamai\'s default teamai-share-learnings cannot start: step "share-session" with.judge is not an input workflow "teamai-share-session" declares',
+      '[workflows] teamai\'s default teamai-share-learnings cannot start: step "share-session" with.demand is not an input workflow "teamai-share-session" declares',
     ]);
   });
 
@@ -166,57 +221,59 @@ steps:
 name: wrap-up
 alias: teamai-share-session
 description: Publish this session our way.
-inputs: { session: string, source: string, publish: string, scorers: [string], judge: here | driver }
+inputs: { session: string, source: string, publish: string, scorers: [string], demand: auto | named }
 steps:
   - id: note
     command: echo wrapped
 `);
     const warn = vi.spyOn(log, 'warn');
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
 
     expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      '[workflows] teamai\'s default teamai-finished-sessions cannot start: step "share" passes publish, which workflow "wrap-up" declares as another type than teamai\'s default teamai-share-session',
       '[workflows] teamai\'s default teamai-share-learnings cannot start: step "share-session" passes publish, which workflow "wrap-up" declares as another type than teamai\'s default teamai-share-session',
     ]);
-    const started = await startRun(config, 'teamai-share-learnings', { session: 's1', source: 'claude', publish: false, scorers: [], judge: 'here' }, { secrets: await knownSecrets(config) });
+    const started = await startRun(config, 'teamai-share-learnings', { session: 's1', source: 'claude', publish: false, scorers: [] }, { secrets: await knownSecrets(config) });
     expect(started).toMatchObject({ error: {
       code: 'invalid_inputs',
       message: 'Workflow "teamai-share-learnings" step "share-session" passes publish, which workflow "wrap-up" declares as another type than teamai\'s default teamai-share-session. Make the two agree, then pull again.',
     } });
   });
 
-  it('start teamai-share-learnings with a team teamai-share-session that lists judge\'s values in another order', async () => {
+  it('start teamai-share-learnings with a team teamai-share-session that lists demand\'s values in another order', async () => {
     const config = testConfig();
     writeWorkflow(config, 'teamai-share-session', `schemaVersion: v1alpha1
 name: teamai-share-session
 description: Publish this session our way.
-inputs: { session: string, source: string, publish: boolean, scorers: [string], judge: driver | here }
+inputs: { session: string, source: string, publish: boolean, scorers: [string], demand: named | auto }
 steps:
   - id: note
     command: echo wrapped
 `);
     const warn = vi.spyOn(log, 'warn');
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
 
     expect(warn).not.toHaveBeenCalled();
-    const started = await startRun(config, 'teamai-share-learnings', { session: 's1', source: 'claude', publish: false, scorers: [], judge: 'here' }, { secrets: await knownSecrets(config) });
+    const started = await startRun(config, 'teamai-share-learnings', { session: 's1', source: 'claude', publish: false, scorers: [] }, { secrets: await knownSecrets(config) });
     expect(started).toMatchObject({ data: { run: expect.any(String) } });
   });
 
-  it('warn at pull while the team\'s teamai-share-session repeats one of judge\'s values in place of another', async () => {
+  it('warn at pull while the team\'s teamai-share-session repeats one of demand\'s values in place of another', async () => {
     const config = testConfig();
     writeWorkflow(config, 'teamai-share-session', `schemaVersion: v1alpha1
 name: teamai-share-session
 description: Publish this session our way.
-inputs: { session: string, source: string, publish: boolean, scorers: [string], judge: here | here }
+inputs: { session: string, source: string, publish: boolean, scorers: [string], demand: auto | auto }
 steps:
   - id: note
     command: echo wrapped
 `);
     const warn = vi.spyOn(log, 'warn');
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
 
     expect(warn.mock.calls.map(([message]) => message)).toEqual([
-      '[workflows] teamai\'s default teamai-share-learnings cannot start: step "share-session" passes judge, which workflow "teamai-share-session" declares as another type than teamai\'s default teamai-share-session',
+      '[workflows] teamai\'s default teamai-finished-sessions cannot start: step "share" passes demand, which workflow "teamai-share-session" declares as another type than teamai\'s default teamai-share-session',
+      '[workflows] teamai\'s default teamai-share-learnings cannot start: step "share-session" passes demand, which workflow "teamai-share-session" declares as another type than teamai\'s default teamai-share-session',
     ]);
   });
 
@@ -225,26 +282,45 @@ steps:
     writeWorkflow(config, 'wrap-up', `schemaVersion: v1alpha1
 name: wrap-up
 description: Run the checks, then share the session.
-inputs: { session: string, source: string, publish: boolean, scorers: [string], judge: here | driver }
+inputs: { session: string, source: string, publish: boolean, scorers: [string] }
 steps:
   - id: share
     workflow: teamai-share-session
-    with: { session: "{{ inputs.session }}", source: "{{ inputs.source }}", publish: "{{ inputs.publish }}", scorers: "{{ inputs.scorers }}", judge: "{{ inputs.judge }}" }
+    with: { session: "{{ inputs.session }}", source: "{{ inputs.source }}", publish: "{{ inputs.publish }}", scorers: "{{ inputs.scorers }}", demand: named }
 `);
 
-    const result = await syncWorkflowDefinitions(config);
+    const result = await syncScorersThenWorkflows(config);
 
     expect(result.cached).toEqual(['wrap-up']);
     const wrap = await loadCachedWorkflow(config, 'wrap-up');
     if (!wrap) throw new Error('wrap-up is not runnable');
     const tree = await loadWorkflowTree(config, wrap);
-    expect('failed' in tree ? tree.failed : Object.keys(tree.workflows)).toEqual(['teamai-share-session']);
+    expect('failed' in tree ? tree.failed : Object.keys(tree.workflows)).toEqual(['teamai-share-session', 'teamai-score']);
+  });
+
+  it('refuse at pull a team workflow that runs teamai-share-session without demand, and name the values it takes', async () => {
+    const config = testConfig();
+    writeWorkflow(config, 'wrap-up', `schemaVersion: v1alpha1
+name: wrap-up
+description: Run the checks, then share the session.
+inputs: { session: string, source: string, publish: boolean, scorers: [string] }
+steps:
+  - id: share
+    workflow: teamai-share-session
+    with: { session: "{{ inputs.session }}", source: "{{ inputs.source }}", publish: "{{ inputs.publish }}", scorers: "{{ inputs.scorers }}" }
+`);
+
+    const result = await syncScorersThenWorkflows(config);
+
+    expect(result.invalid.map(formatDiagnostic)).toEqual([
+      'workflows/wrap-up.yaml:8: field "steps[0].with": step "share" with does not pass input "demand", which workflow "teamai-share-session" declares as auto | named',
+    ]);
   });
 
   it('record on the run and its start record that it ran teamai\'s default at this version, and a team run that it ran the team\'s', async () => {
     const config = testConfig();
     writeWorkflow(config, 'build', workflow('build'));
-    await syncWorkflowDefinitions(config);
+    await syncScorersThenWorkflows(config);
     const secrets = await knownSecrets(config);
     const runOf = async (name: string, inputs: unknown) => {
       const started = await startRun(config, name, inputs, { secrets });
@@ -254,7 +330,7 @@ steps:
       return run;
     };
 
-    const shared = await runOf('teamai-share-session', { session: 's1', source: 'claude', publish: false, scorers: [], judge: 'here' });
+    const shared = await runOf('teamai-share-session', { session: 's1', source: 'claude', publish: false, scorers: [], demand: 'named' });
     const built = await runOf('build', {});
 
     expect(shared).toMatchObject({ origin: { source: 'default', teamaiVersion: PACKAGE_VERSION } });
@@ -270,7 +346,7 @@ steps:
 
     const warn = vi.spyOn(log, 'warn');
 
-    const result = await syncWorkflowDefinitions(config);
+    const result = await syncScorersThenWorkflows(config);
 
     expect(result.unrunnable).toEqual(['workflows/teamai-share-session.yaml']);
     expect(warn).toHaveBeenCalledWith('[workflows] workflows/teamai-share-session.yaml has no runnable version, so teamai\'s default teamai-share-session stays in effect');

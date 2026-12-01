@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { autoDetectInit, loadTeamConfig } from './config.js';
-import { log } from './utils/logger.js';
-import { redactWithEnv } from './utils/redact.js';
+import { log } from '@teamai/shared/log';
+import { redactWithEnv } from '@teamai/shared/redact';
 import { getWebhookSharing, type LocalConfig, type WebhookEndpoint, type WebhookConfig, type WebhookPayload } from './types.js';
 import { formatFeishuMessage, formatWecomMessage, formatGenericJson, type WebhookMessage } from './webhook-formatters.js';
 
@@ -149,7 +149,7 @@ export async function loadWebhookConfig(
   options: { dryRun?: boolean } = {},
 ): Promise<WebhookConfig> {
   if (!localConfig) return getWebhookSharing((await autoDetectInit(undefined, options)).teamConfig);
-  const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+  const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
   if (!teamConfig) throw new Error(`No usable team config (teamai.yaml) in ${localConfig.repo.localPath}.`);
 
@@ -180,8 +180,15 @@ export async function testWebhook(url?: string, options: { dryRun?: boolean } = 
     return;
   }
 
-  if (endpoints.length === 0) {
+  if (config.endpoints.length === 0) {
     log.warn('No webhook endpoints configured.');
+
+    return;
+  }
+
+  if (endpoints.length === 0) {
+    log.error(`No webhook endpoint matches ${url}.`);
+    process.exitCode = 1;
 
     return;
   }
@@ -202,6 +209,7 @@ export async function testWebhook(url?: string, options: { dryRun?: boolean } = 
       log.success(`Webhook test successful: ${endpoint.url}`);
     } else {
       log.error(`Webhook test failed: ${endpoint.url}`);
+      process.exitCode = 1;
     }
   }
 }

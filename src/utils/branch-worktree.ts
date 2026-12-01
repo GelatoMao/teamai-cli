@@ -27,11 +27,12 @@
  */
 import path from 'node:path';
 import fse from 'fs-extra';
+import { readRegularFile } from '@teamai/shared/regular-file';
 import type { SimpleGit, StatusResult } from 'simple-git';
 import { createGitWithBlockTimeout, isGitRepo, commitSkippingHooks, isDedicatedRepoRoot, gitCommonDir, checkoutLocation } from './git.js';
 import { acquireLock, releaseLock } from '../update.js';
-import { ensureDir, writeFile, pathExists } from './fs.js';
-import { isSilent, log } from './logger.js';
+import { ensureDir, writeFile, pathExists, refusedWrite, refusedWriteIn, RefusedWriteError, type RefusedWrite } from './fs.js';
+import { isSilent, log } from '@teamai/shared/log';
 import { projectsRootDir } from './partition.js';
 import {
   WORKTREE_DIRNAMES,
@@ -128,6 +129,24 @@ async function nothingLeftToPush(git: SimpleGit, spec: BranchWorktreeSpec): Prom
   }
 }
 
+/**
+ * Whether the checkout holds a commit origin lacks besides the one that started the branch here: the commit a publish
+ * left behind. A checkout that only started the branch owes origin nothing. Anything unreadable means "push and find out".
+ */
+async function unpushedImpl(spec: BranchWorktreeSpec, localConfig: LocalConfig): Promise<boolean> {
+  const git = createGitWithBlockTimeout(worktreePath(spec, localConfig));
+
+  try {
+    // for-each-ref answers by its output, so a missing ref is not read as an error git printed nothing for.
+    const tracked = (await git.raw(['for-each-ref', '--format=%(refname)', `refs/remotes/origin/${spec.branch}`])).trim() !== '';
+    const subjects = (await git.raw(['log', '--format=%s', tracked ? `origin/${spec.branch}..HEAD` : 'HEAD'])).split('\n').filter(Boolean);
+
+    return subjects.some((subject) => subject !== spec.initCommitMessage);
+  } catch {
+    return true;
+  }
+}
+
 /** Whether origin has the branch; null when git could not ask it. */
 async function remoteBranchExists(spec: BranchWorktreeSpec, repoRoot: string): Promise<boolean | null> {
   const git = createGitWithBlockTimeout(repoRoot);
@@ -158,6 +177,28 @@ async function remoteBranchExists(spec: BranchWorktreeSpec, repoRoot: string): P
  */
 export async function fetchTrackingRef(git: SimpleGit, branch: string): Promise<void> {
   await git.fetch(['--progress', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`]);
+}
+
+/** git begins a message with "fatal: " or "error: " only in English: another language translates both. */
+const SPEAKS_ENGLISH = /^(?:fatal|error): /mu;
+
+/**
+ * The write the filesystem refused a fetch in `dir`, which failed with `cause`: as git's message names it, or, where git
+ * speaks another language, as a write refused in a folder the fetch writes in: its own git folder (FETCH_HEAD), and the
+ * one a linked worktree shares with its checkout, with its objects and refs. A folder deeper than those goes unnamed.
+ */
+export async function refusedFetch(git: SimpleGit, cause: unknown, dir: string): Promise<RefusedWrite | undefined> {
+  const refused = refusedWrite(cause, { gitCwd: dir });
+
+  if (refused || SPEAKS_ENGLISH.test(cause instanceof Error ? cause.message : String(cause))) return refused;
+
+  const [gitDir, sharedDir = gitDir] = await git.revparse(['--path-format=absolute', '--git-dir', '--git-common-dir'])
+    .then((printed) => printed.split('\n').map((line) => line.trim()).filter((line) => line !== ''), () => []);
+
+  if (gitDir === undefined || sharedDir === undefined) return undefined;
+  const probed = await Promise.all([...new Set([gitDir, sharedDir, path.join(sharedDir, 'objects'), path.join(sharedDir, 'refs')])].map(refusedWriteIn));
+
+  return probed.find((found) => found !== undefined);
 }
 
 /**
@@ -193,14 +234,16 @@ async function ensureWorktree(
  * {@link ensureWorktree}, and whether the checkout matches origin already:
  * created just now from a fetch this call made, pushed by it, or created while
  * origin has no such branch. A sync right after would only repeat that fetch.
+ * `isFetched` is true only for the first: the other two leave `origin/<branch>`
+ * as it was, which may be a ref left from a branch origin has since deleted.
  */
 async function openWorktree(
   spec: BranchWorktreeSpec,
   localConfig: LocalConfig,
   options: EnsureWorktreeOptions = {},
-): Promise<{ wt: string; current: boolean }> {
+): Promise<{ wt: string; current: boolean; isFetched: boolean }> {
   if (!usesBranchWorktree(localConfig)) {
-    return { wt: getWorktreeDir(localConfig, spec.worktreeDirname), current: false };
+    return { wt: getWorktreeDir(localConfig, spec.worktreeDirname), current: false, isFetched: false };
   }
 
   const wt = worktreePath(spec, localConfig);
@@ -222,7 +265,7 @@ async function openWorktree(
     if (await gitOpensCheckout(wt)) {
       await refuseForeignCheckout(spec, wt, repoRoot);
 
-      return { wt, current: false };
+      return { wt, current: false, isFetched: false };
     }
 
     await refuseUnprovenCheckout(spec, wt, repoRoot);
@@ -285,7 +328,7 @@ async function openWorktree(
       // so branching off it without tracking is correct in every clone (#706).
       await git.raw(['worktree', 'add', wt, '--no-track', '-b', spec.branch, `origin/${spec.branch}`]);
 
-      return { wt, current: fetched };
+      return { wt, current: fetched, isFetched: fetched };
     }
   } else {
     // Remote branch absent. A read-only cold start (or a failed first push)
@@ -306,21 +349,21 @@ async function openWorktree(
         // `--progress` keeps a slow upload alive under the block timeout, as in fetchTrackingRef.
         await createGitWithBlockTimeout(wt).push(['--progress', '-u', 'origin', spec.branch]);
 
-        return { wt, current: true };
+        return { wt, current: true, isFetched: false };
       } catch (e) {
         log.debug(`[${spec.logTag}] initial push skipped: ${e instanceof Error ? e.message : String(e)}`);
       }
     } else if (onOrigin === false) {
       // Origin said just now it has no such branch: nothing to sync from.
-      return { wt, current: true };
+      return { wt, current: true, isFetched: false };
     }
   }
 
-  return { wt, current: false };
+  return { wt, current: false, isFetched: false };
 }
 
 /**
- * Every scope and every checkout of a single-repo team resolve one side-branch
+ * Every scope and every checkout of a team in self mode resolve one side-branch
  * home now (#1443), so a checkout this repository registered anywhere else is
  * left over from an older layout. Remove it only when it is a path teamai
  * manages: the legacy `<checkout>/.teamai/<dirname>` or a partition under
@@ -696,11 +739,11 @@ async function commonDirFromFiles(dir: string): Promise<string | null> {
 
   try {
     if ((await fse.stat(dotGit)).isDirectory()) return await fse.realpath(dotGit);
-    const pointer = /^gitdir:\s*(.+)$/m.exec(await fse.readFile(dotGit, 'utf-8'));
+    const pointer = /^gitdir:\s*(.+)$/m.exec(await readRegularFile(dotGit, 'utf-8'));
 
     if (!pointer) return null;
     const gitDir = path.resolve(dir, pointer[1].trim());
-    const common = await fse.readFile(path.join(gitDir, 'commondir'), 'utf-8').catch(() => null);
+    const common = await readRegularFile(path.join(gitDir, 'commondir'), 'utf-8').catch(() => null);
 
     if (common !== null) return await fse.realpath(path.resolve(gitDir, common.trim()));
 
@@ -972,6 +1015,14 @@ async function commitAndPushImpl(
  */
 export interface BranchWriteContext {
   /**
+   * Whether this update fetched the branch just before `write`, so
+   * `origin/<branch>` holds what origin held when the lock was taken. False
+   * when origin could not be reached, or had no such branch, and that ref may
+   * be stale.
+   */
+  readonly isOriginFresh: boolean;
+
+  /**
    * Register work that must run only after the publish is DELIVERED (see
    * {@link isDelivered}) and still under the branch lock, before any other
    * writer can enter. The one user today: clearing the local vote deltas a
@@ -1010,17 +1061,24 @@ async function updateImpl(
   }
 
   try {
-    const { wt, current } = await openWorktree(spec, localConfig, options);
+    const { wt, current, isFetched } = await openWorktree(spec, localConfig, options);
+
+    let synced: OriginSync | undefined;
 
     try {
-      if (!current) await syncWorktree(spec, wt);
+      if (!current) synced = await syncWorktree(spec, wt);
     } catch (e) {
       log.debug(`[${spec.logTag}] sync before write failed, writing onto the local copy: ${e instanceof Error ? e.message : String(e)}`);
     }
 
+    // Every write meets the refusal again, in its fetch and its commit alike: say where, and write nothing.
+    if (synced?.origin === 'refused') return { status: 'failed', reason: synced.error.message };
+    const isOriginFresh = synced === undefined ? isFetched : synced.origin === 'fetched';
+
     let delivered: (() => Promise<void>) | undefined;
 
     const change = await write(wt, {
+      isOriginFresh,
       onDelivered: (fn) => {
         if (!delivered) delivered = fn;
       },
@@ -1276,10 +1334,20 @@ async function restageSnapshotIndex(spec: BranchWorktreeSpec, git: SimpleGit, sh
 }
 
 /**
+ * What a sync learned of origin's branch: fetched; absent, as origin answered, so it has nothing to sync from;
+ * unreachable, with why; or refused, when the filesystem refused a write the fetch needs.
+ */
+type OriginSync = { origin: 'fetched' } | { origin: 'absent' } | { origin: 'unreachable'; reason: string } | { origin: 'refused'; error: RefusedWriteError };
+
+const FETCHED: OriginSync = { origin: 'fetched' };
+
+/**
  * Bring the worktree up to date with origin. The caller holds this branch's
  * lock, so no publish runs at the same time.
  *
  *  - fetch fails (offline, or origin has no reports branch yet) → keep the local copy.
+ *  - fetch refused by the filesystem (a sandbox refuses FETCH_HEAD) → refused: every retry fails the same way, so the
+ *    local copy would never refresh.
  *  - no unpushed commits → fast-forward to origin.
  *  - unpushed commits (e.g. a push that failed offline) → rebase them onto origin
  *    so the next push delivers them.
@@ -1292,8 +1360,10 @@ async function restageSnapshotIndex(spec: BranchWorktreeSpec, git: SimpleGit, sh
  *    then re-apply. That object is never stored in `refs/stash`, so a concurrent
  *    `git stash` in another worktree of this repo is left alone. Stash-apply
  *    conflicts restore the original uncommitted files, never conflict markers.
+ *
+ * Answers what the fetch learned of origin's branch.
  */
-async function syncWorktree(spec: BranchWorktreeSpec, wt: string): Promise<void> {
+async function syncWorktree(spec: BranchWorktreeSpec, wt: string): Promise<OriginSync> {
   const git = createGitWithBlockTimeout(wt);
   const upstream = `origin/${spec.branch}`;
 
@@ -1302,9 +1372,13 @@ async function syncWorktree(spec: BranchWorktreeSpec, wt: string): Promise<void>
     // below sees fresh commits even in a --single-branch clone (#706).
     await fetchTrackingRef(git, spec.branch);
   } catch (e) {
+    // A fetch the filesystem refuses, as a sandbox refuses FETCH_HEAD, fails again on every retry: not the connection.
+    const refused = await refusedFetch(git, e, wt);
+
+    if (refused) return { origin: 'refused', error: new RefusedWriteError(refused, { cause: e }) };
     log.debug(`[${spec.logTag}] fetch failed, using the local copy: ${e instanceof Error ? e.message : String(e)}`);
 
-    return;
+    return await remoteBranchExists(spec, wt) === false ? { origin: 'absent' } : { origin: 'unreachable', reason: failureReason(e) };
   }
 
   // Counted while conflicted files are restored, which never moves HEAD; the
@@ -1317,7 +1391,7 @@ async function syncWorktree(spec: BranchWorktreeSpec, wt: string): Promise<void>
   const [behind, ahead] = counts.trim().split(/\s+/).map((count) => Number.parseInt(count, 10));
 
   // Already at origin's commit: nothing to fast-forward or rebase, uncommitted files stay as they are.
-  if (behind === 0 && ahead === 0) return;
+  if (behind === 0 && ahead === 0) return FETCHED;
 
   let carried: string | null = null;
 
@@ -1327,7 +1401,7 @@ async function syncWorktree(spec: BranchWorktreeSpec, wt: string): Promise<void>
     if (!carried) {
       log.debug(`[${spec.logTag}] uncommitted files block the refresh; using the local copy`);
 
-      return;
+      return FETCHED;
     }
 
     try {
@@ -1336,7 +1410,7 @@ async function syncWorktree(spec: BranchWorktreeSpec, wt: string): Promise<void>
       log.debug(`[${spec.logTag}] could not clear the worktree for rebase; using the local copy: ${e instanceof Error ? e.message : String(e)}`);
       await applyDirtySnapshot(spec, git, carried);
 
-      return;
+      return FETCHED;
     }
   }
 
@@ -1359,24 +1433,26 @@ async function syncWorktree(spec: BranchWorktreeSpec, wt: string): Promise<void>
       await applyDirtySnapshot(spec, git, carried);
       log.debug(`[${spec.logTag}] uncommitted files block the refresh; using the local copy: ${e instanceof Error ? e.message : String(e)}`);
 
-      return;
+      return FETCHED;
     }
 
     if (dirty) {
       log.debug(`[${spec.logTag}] uncommitted files block the refresh; using the local copy: ${e instanceof Error ? e.message : String(e)}`);
 
-      return;
+      return FETCHED;
     }
 
     log.debug(`[${spec.logTag}] dropping ${ahead} unpushed commit(s) that conflict with ${upstream}: ${e instanceof Error ? e.message : String(e)}`);
     await git.raw(['reset', '--hard', upstream]);
 
-    return;
+    return FETCHED;
   }
 
   if (carried) {
     await applyDirtySnapshot(spec, git, carried);
   }
+
+  return FETCHED;
 }
 
 /**
@@ -1388,8 +1464,14 @@ async function syncWorktree(spec: BranchWorktreeSpec, wt: string): Promise<void>
  * rewrites the checkout must stop instead: it may be another repository's, or
  * still being created. Failed, with the cause, when the checkout could not be
  * created or synced: a reader uses what is there, and a caller that rewrites
- * it stops, as the checkout may not exist. Throws only CheckoutRefusedError,
- * when teamai will not use the checkout until the member acts. Only ever
+ * it stops, as the checkout may not exist. Failed too, with a RefusedWriteError,
+ * when the filesystem refused a write origin's fetch needs: every retry repeats
+ * it, so the local copy would never refresh, and a reader tells the person
+ * instead. Unfetched, with the cause, when
+ * origin could not be fetched: the checkout is the local copy as it was, which
+ * a reader uses, and a caller that acts on origin's state must not. Throws
+ * only CheckoutRefusedError, when teamai will not use the checkout until the
+ * member acts. Only ever
  * touches the orphan-branch worktree, never the active tree.
  */
 async function refreshImpl(
@@ -1403,6 +1485,7 @@ async function refreshImpl(
 
   const lockPath = lockFilePath(spec, localConfig);
   let locked = false;
+  let synced: OriginSync = FETCHED;
 
   try {
     locked = await acquireLock(lockPath);
@@ -1417,27 +1500,43 @@ async function refreshImpl(
 
     const { wt, current } = await openWorktree(spec, localConfig, options);
 
-    if (!current) await syncWorktree(spec, wt);
+    if (!current) synced = await syncWorktree(spec, wt);
   } catch (e) {
     // A refused checkout throws: the caller's paths are under it, or under the
     // checkout it keeps from being created.
     if (e instanceof CheckoutRefusedError) throw e;
 
-    return { status: 'failed', reason: failureReason(e).trim() };
+    return { status: 'failed', reason: failureReason(e).trim(), cause: e };
   } finally {
     if (locked) {
       await releaseLock(lockPath);
     }
   }
 
-  return { status: 'done' };
+  switch (synced.origin) {
+    case 'fetched':
+    case 'absent':
+      return { status: 'done' };
+    case 'unreachable':
+      return { status: 'unfetched', reason: synced.reason };
+    case 'refused':
+      return { status: 'failed', reason: synced.error.message, cause: synced.error };
+    default: {
+      const unhandled: never = synced;
+      throw new Error(`Unhandled origin sync: ${JSON.stringify(unhandled)}`);
+    }
+  }
 }
 
-/** What a refresh did; busy names the lock it could not take, failed why the checkout is not ready. */
+/**
+ * What a refresh did. Unfetched: the checkout is ready but origin could not be fetched, so it holds the local copy as it
+ * was. Busy names the lock it could not take, failed why the checkout is not ready.
+ */
 export type RefreshResult =
   | { status: 'done' }
+  | { status: 'unfetched'; reason: string }
   | { status: 'busy'; lockPath: string }
-  | { status: 'failed'; reason: string };
+  | { status: 'failed'; reason: string; cause?: unknown };
 
 /** One branch's worth of behaviour, behind one interface. */
 export interface BranchWorktree {
@@ -1469,6 +1568,8 @@ export interface BranchWorktree {
   ownsCheckout(localConfig: LocalConfig): Promise<boolean>;
   /** Whether this repository owns a side checkout with uncommitted changes. */
   isDirty(localConfig: LocalConfig): Promise<boolean>;
+  /** Whether the checkout, which must exist, holds a commit origin lacks besides the one that started the branch here. */
+  hasUnpushed(localConfig: LocalConfig): Promise<boolean>;
   /** Run an action while holding this branch's writer lock. */
   withLock(localConfig: LocalConfig, action: () => Promise<void>): Promise<void>;
   /** Retire this checkout while its writer lock is already held. */
@@ -1506,6 +1607,7 @@ export function createBranchWorktree(spec: BranchWorktreeSpec): BranchWorktree {
     registeredCheckout: (localConfig) => registeredCheckoutImpl(spec, localConfig),
     ownsCheckout: (localConfig) => ownsCheckoutImpl(spec, localConfig),
     isDirty: (localConfig) => dirtyImpl(spec, localConfig),
+    hasUnpushed: (localConfig) => unpushedImpl(spec, localConfig),
     withLock: (localConfig, action) => withLockImpl(spec, localConfig, action),
     retireWhileLocked: (localConfig) => retireWhileLockedImpl(spec, localConfig),
     retire: (localConfig, whileLocked) => retireImpl(spec, localConfig, whileLocked),

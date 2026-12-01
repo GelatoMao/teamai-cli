@@ -2,7 +2,7 @@
  * Skill use (#1221): which skill a hook event shows the agent loaded, credited
  * to the calling tool once per session turn.
  *
- *   post-tool-use  the tool's skill tool (TOOLS[tool].skillLoad.calls) by name,
+ *   post-tool-use  the tool's skill tool (descriptorOf(tool).skillLoad.calls) by name,
  *                  or a read of a SKILL.md under a skill root (classifyToolCall),
  *                  also by any reader a longer shell command names (namedReads)
  *                  when the output shows that skill (showsSkill),
@@ -22,11 +22,12 @@ import { z } from 'zod';
 import { sanitizeSessionId } from './contribute-check.js';
 import { resolveMemberToolRoots } from './config.js';
 import { isRecordedFromTeamSkill, recordedUnchanged, type DeliveredHashes } from './resources/delivered-copies.js';
-import type { SubagentsRead } from './session-flow/adapters/base.js';
-import type { ContentBlock, Message, Session } from './session-flow/ir.js';
-import { typedText } from './session-flow/title.js';
-import { isToolId, TOOLS, type PromptForm, type SkillLoad } from './tools.js';
-import { SKILL_NAME_CHARS, type LocalConfig } from './types.js';
+import type { SubagentsRead } from '@teamai/tool-core/sessions/base';
+import type { ContentBlock, Message, Session } from '@teamai/tool-core/sessions/ir';
+import { typedText } from '@teamai/tool-core/sessions/title';
+import { type PromptForm, type SkillLoad } from '@teamai/tool-core/definition';
+import { baseDescriptorOf } from './tool-registry.js';
+import { getSessionStateDir, SKILL_NAME_CHARS, type LocalConfig } from './types.js';
 import { withFileLock } from './update.js';
 import {
   appendUsageEvent,
@@ -38,12 +39,14 @@ import {
   updateKnownSkills,
 } from './usage-tracker.js';
 import { resolvePath } from './utils/agent-path.js';
+import { GitAnswers } from './utils/git-answers.js';
+import { repositoryStamp } from './utils/git-discovery.js';
 import { listFilesAtRev } from './utils/git.js';
 import { pathExists, readFileSafe, readJson, writeJson } from './utils/fs.js';
 import { splitFrontmatter } from './utils/frontmatter.js';
-import { getUserHome } from './utils/home.js';
+import { getUserHome } from '@teamai/shared/home';
 import { resolveHookCwd } from './utils/hook-cwd.js';
-import { log } from './utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { deriveSessionId } from './utils/session-id.js';
 import { namedReads } from './utils/shell-command.js';
 import { classifyToolCall } from './utils/tool-call.js';
@@ -84,7 +87,7 @@ const ToolEventSchema = z.object({
 const ReadPathSchema = z.object({ path: z.string() });
 
 function skillLoadOf(tool: string): SkillLoad | undefined {
-  return isToolId(tool) ? TOOLS[tool].skillLoad : undefined;
+  return baseDescriptorOf(tool)?.skillLoad;
 }
 
 function isSkillCall(tool: string, hostName: string): boolean {
@@ -195,6 +198,9 @@ function promptCandidates(prompt: string, tool: string): SkillCandidate[] {
         // (#1516). Anchored at the start, so a command URI quoted in the
         // conversation is not a skill use.
         pattern = new RegExp(`^@command://(${NAME})(?=\\s|$)`, 'g');
+        break;
+      case 'markdown-mention':
+        pattern = new RegExp(`\\[@(${NAME})\\]\\(skill://\\1\\)`, 'g');
         break;
       case '/name':
         // A whole token at the start, so a prompt beginning with an absolute path is not a skill use.
@@ -353,9 +359,7 @@ export async function deliveredTeamSkills(config: LocalConfig, cwd: string, deli
   teamSkillInfo: Record<string, DeliveredSkillInfo>;
 }> {
   const repo = config.repo.localPath;
-  // One listing for every name. A revision git cannot read lists nothing, so fall back to the clone's own.
-  const listed = await listFilesAtRev(repo, rev, 'skills');
-  const sources = teamSkillDirs(listed.length > 0 ? listed : await listFilesAtRev(repo, 'HEAD', 'skills'));
+  const sources = await teamSkillDirsAt(repo, rev);
   const toolRoots = config.toolRoots ?? await resolveMemberToolRoots(cwd);
   const copies = new Map<string, string[]>();
   const others = new Set<string>();
@@ -385,6 +389,24 @@ export async function deliveredTeamSkills(config: LocalConfig, cwd: string, deli
   }));
 
   return { teamSkills: Object.fromEntries(kept), teamSkillInfo: Object.fromEntries(teamSkillInfo) };
+}
+
+/** The team skill directories a delivered revision lists, by name. A delivered revision names one tree, so the answer stays. */
+const skillDirsAtRev = GitAnswers.of('teamSkillDirs', z.record(z.string(), z.array(z.string())));
+
+/** {@link teamSkillDirs} at `rev` in the team clone, from one listing. A revision git cannot read lists nothing, so the clone's own `HEAD` is listed instead. */
+async function teamSkillDirsAt(repo: string, rev: string): Promise<Map<string, string[]>> {
+  const [real, stamp] = await Promise.all([fs.realpath(repo).catch(() => null), repositoryStamp(repo)]);
+
+  const read = async (): Promise<Record<string, string[]> | null> => {
+    const listed = await listFilesAtRev(repo, rev, 'skills');
+
+    return listed.length > 0 ? Object.fromEntries(teamSkillDirs(listed)) : null;
+  };
+
+  const atRev = real && stamp ? await skillDirsAtRev.answer(JSON.stringify([real, rev]), stamp.stamp, read) : await read();
+
+  return atRev ? new Map(Object.entries(atRev)) : teamSkillDirs(await listFilesAtRev(repo, 'HEAD', 'skills'));
 }
 
 /**
@@ -511,7 +533,7 @@ type SkillClaims = z.infer<typeof SkillClaimsSchema>;
 
 function claimsPath(sessionId: string): string {
   // Ends in `.json`, so cleanupStaleSessions sweeps it with the session's other files.
-  return path.join(getUserHome(), '.teamai', 'sessions', `${sanitizeSessionId(sessionId)}-skills.json`);
+  return path.join(getSessionStateDir(), `${sanitizeSessionId(sessionId)}-skills.json`);
 }
 
 /** A prompt-submit and the detached post-tool-use hooks of its turn can claim at once. */

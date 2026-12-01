@@ -16,7 +16,7 @@ import path from 'node:path';
 import { pathExists } from './fs.js';
 import { remoteBranchExists, hashObject, blobInHistory, pathAddedSince, pathDeletedSince, getHeadCommit, getFileContentAtRev } from './git.js';
 import { placedResourcePath } from '../push-namespaces.js';
-import { log } from './logger.js';
+import { log } from '@teamai/shared/log';
 import type { PendingPush, PendingPushItem, ResourceItem, State } from '../types.js';
 
 /** Type and name: the identity a record is kept by while anything of that name is still scanned. */
@@ -354,7 +354,7 @@ function sharedRootPaths(root: 'rules' | 'agents', name: string): string[] {
  * anything reads the records. Returns whether `state` changed.
  *
  * `tip` names the default branch as a git ref, for a checkout that is not the
- * default branch itself — a single-repo member's own working tree. Without
+ * default branch itself — a self-mode member's own working tree. Without
  * it, the working tree and HEAD are the default branch as just pulled.
  */
 export async function reconcilePlacementRecords(

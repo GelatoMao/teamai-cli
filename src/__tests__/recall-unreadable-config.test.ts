@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
   log: { info: vi.fn(), success: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), dim: vi.fn(), persist: vi.fn() },
 }));
 vi.mock('../code-knowledge-recall.js', () => ({
@@ -20,7 +20,7 @@ vi.mock('../code-knowledge-recall.js', () => ({
 const { recall } = await import('../recall.js');
 const { resolveProjectDataHome, saveLocalConfigForScope } = await import('../config.js');
 const { readRecallQuality } = await import('../recall-quality.js');
-const { log } = await import('../utils/logger.js');
+const { log } = await import('@teamai/shared/log');
 
 const SESSION = 'recall-unreadable-session';
 const QUERY = 'deployment timeout';
@@ -177,7 +177,7 @@ describe('recall in a project whose config cannot be read (#796)', () => {
     expect(errors()).toEqual([expect.stringMatching(/^Nothing was searched: /)]);
   });
 
-  it('a missing query is rejected before the project is resolved, as before', async () => {
+  it('a missing query is rejected before the project is resolved, with a failing exit code', async () => {
     const root = gitRepo('project-a');
     await brokenPartition(root);
     process.chdir(root);
@@ -185,6 +185,7 @@ describe('recall in a project whose config cannot be read (#796)', () => {
     await recall('', {});
 
     expect(vi.mocked(log.error).mock.calls.map(([msg]) => msg)).toEqual(['Usage: teamai recall <query>']);
+    expect(process.exitCode).toBe(1);
   });
 
   it('searches and records the project scope of a readable project config, as before', async () => {

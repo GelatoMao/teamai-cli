@@ -173,9 +173,10 @@ function localFile(member: Member, name: string, text: string): string {
   return file;
 }
 
-/** Every branch the origin holds besides main, with the paths it changes against main. */
-function proposed(member: Member): Record<string, string[]> {
-  const branches = git(member.origin, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/']).split('\n').filter((branch) => branch !== '' && branch !== 'main');
+/** Every push-proposal branch the origin holds, with the paths it changes against main. Scoped to `teamai/push/` plus any explicit `--branch` a case names: self mode's init leaves its own bookkeeping branch on origin, which is not this command's proposal. */
+function proposed(member: Member, named: string[] = []): Record<string, string[]> {
+  const pushed = git(member.origin, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/teamai/push/']).split('\n').filter(Boolean);
+  const branches = [...pushed, ...named.filter((branch) => git(member.origin, ['rev-parse', '--verify', '--quiet', branch]) !== '')];
   return Object.fromEntries(branches.map((branch) => [branch, git(member.origin, ['diff', '--name-only', 'main', branch]).split('\n').filter(Boolean)]));
 }
 
@@ -241,7 +242,7 @@ describe('teamai push --file --path', () => {
     const pushed = teamai(member, ['push', '--file', file, '--path', 'benchmarks/frontend/tasks/pod-startup.yaml', '--branch', 'tasks/pod-startup']);
 
     expect(pushed.code, pushed.output).toBe(0);
-    expect(proposed(member)).toEqual({ 'tasks/pod-startup': ['benchmarks/frontend/tasks/pod-startup.yaml'] });
+    expect(proposed(member, ['tasks/pod-startup'])).toEqual({ 'tasks/pod-startup': ['benchmarks/frontend/tasks/pod-startup.yaml'] });
   });
 
   it('updates the open pull request of the branch --branch names, rather than opening another', async () => {
@@ -257,7 +258,7 @@ describe('teamai push --file --path', () => {
 
     expect(again.code, again.output).toBe(0);
     expect(again.output).toContain('Updated pull request https://github.com/acme/team/pull/1');
-    expect(proposed(member)).toEqual({ 'tasks/pod-startup': ['benchmarks/frontend/tasks/pod-startup.yaml'] });
+    expect(proposed(member, ['tasks/pod-startup'])).toEqual({ 'tasks/pod-startup': ['benchmarks/frontend/tasks/pod-startup.yaml'] });
     expect(git(member.origin, ['show', 'tasks/pod-startup:benchmarks/frontend/tasks/pod-startup.yaml'])).toBe(reworked.trimEnd());
     expect(member.gh.calls().filter((call) => call.args[1] === 'create')).toHaveLength(1);
   });
@@ -274,6 +275,25 @@ describe('teamai push --file --path', () => {
     expect(pushed.output).toContain('--branch release already exists on origin and teamai found no open pull request of it, so it is not rebuilt. Name a new branch, or the branch of your open pull request.');
     expect(git(member.origin, ['rev-parse', 'release'])).toBe(release);
     expect(member.gh.calls().filter((call) => call.args[1] === 'create')).toEqual([]);
+  });
+
+  it('updates the open pull request of the branch --branch names when the bytes go back to the default branch\'s, so it proposes nothing', async () => {
+    const member = teamMember();
+    const file = localFile(member, 'old-bug.yaml', TASK.replace('Make it start.', 'Make it start within 10 s.'));
+    const args = ['push', '--file', file, '--path', 'benchmarks/frontend/tasks/old-bug.yaml', '--branch', 'tasks/old-bug'];
+    const first = teamai(member, args);
+    expect(first.code, first.output).toBe(0);
+    expect(proposed(member, ['tasks/old-bug'])).toEqual({ 'tasks/old-bug': ['benchmarks/frontend/tasks/old-bug.yaml'] });
+
+    // The member puts the default branch's bytes back. The request still proposes the old bytes, so the
+    // push must say which request is open rather than report that there is nothing to push.
+    fs.writeFileSync(file, TASK);
+    const again = teamai(member, args);
+
+    expect(again.code, again.output).not.toBe(0);
+    expect(again.output).toContain('The open pull request https://github.com/acme/team/pull/1 still proposes other bytes for benchmarks/frontend/tasks/old-bug.yaml');
+    expect(again.output).toContain('Close that request, or push the bytes you want there.');
+    expect(proposed(member, ['tasks/old-bug'])).toEqual({ 'tasks/old-bug': ['benchmarks/frontend/tasks/old-bug.yaml'] });
   });
 
   it('answers no changes when the path already holds the same bytes', async () => {

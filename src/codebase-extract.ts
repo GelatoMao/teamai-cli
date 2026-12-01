@@ -8,7 +8,8 @@
 
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
-import { mkdir, writeFile, readFile, realpath, lstat } from 'node:fs/promises';
+import { mkdir, writeFile, realpath, lstat } from 'node:fs/promises';
+import { readRegularFile } from '@teamai/shared/regular-file';
 import path from 'node:path';
 
 import chalk from 'chalk';
@@ -43,13 +44,12 @@ import {
   mergeInterfaceInventories,
 } from './wiki-engine/code-knowledge/code-incremental.js';
 import { writeIfChanged } from './utils/fs.js';
-import { createGit, redactGitCredentials, repoIdentity, resolveAnchors, type ProjectAnchors } from './utils/git.js';
+import { createGit, redactGitCredentials, repoIdentity, resolveAnchors, type RepoAnchors } from './utils/git.js';
 import { assertSafePath } from './utils/path-safety.js';
 import { repoName } from './utils/repo-attribution.js';
 import type { GraphIndex } from './wiki-engine/core/graph-index.schema.js';
 import { routerTemplate, indexTemplate, HOT_TEMPLATE } from './wiki-engine/adapters/templates.js';
-import type { DomainGroup, IndexStats } from './wiki-engine/adapters/templates.js';
-import { isOverrideInvalid } from './tool-launch/call.js';
+import type { IndexStats } from './wiki-engine/adapters/templates.js';
 
 export interface ExtractCodebaseOptions {
   path?: string;
@@ -626,7 +626,7 @@ export async function defaultProjectSlug(dir: string): Promise<string> {
     }
   }
 
-  return repoName(anchors.projectAnchor);
+  return repoName(anchors.repoAnchor);
 }
 
 /**
@@ -636,11 +636,11 @@ export async function defaultProjectSlug(dir: string): Promise<string> {
 export async function checkoutName(dir: string): Promise<string> {
   const anchors = await checkoutRootAnchors(dir);
 
-  return anchors ? repoName(anchors.projectAnchor) : path.basename(dir);
+  return anchors ? repoName(anchors.repoAnchor) : path.basename(dir);
 }
 
 /** The anchors of `dir` when it is a checkout's root, the main one or a linked worktree. */
-async function checkoutRootAnchors(dir: string): Promise<ProjectAnchors | null> {
+async function checkoutRootAnchors(dir: string): Promise<RepoAnchors | null> {
   if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return null;
   const anchors = await resolveAnchors(dir);
 
@@ -699,7 +699,7 @@ function sanitizeRepoUrl(url: string): string {
 
 async function readStoredSourceManifest(filePath: string): Promise<SourceManifest | null> {
   try {
-    return SourceManifestSchema.safeParse(JSON.parse(await readFile(filePath, 'utf8'))).data ?? null;
+    return SourceManifestSchema.safeParse(JSON.parse(await readRegularFile(filePath, 'utf8'))).data ?? null;
   } catch {
     return null;
   }
@@ -1073,7 +1073,7 @@ export async function extractCodebase(opts: ExtractCodebaseOptions): Promise<boo
     let reused = false;
 
     try {
-      const existing = await readFile(depPathsFile, 'utf-8');
+      const existing = await readRegularFile(depPathsFile, 'utf-8');
 
       if (existing.trim()) {
         reused = true;
@@ -1100,7 +1100,7 @@ export async function extractCodebase(opts: ExtractCodebaseOptions): Promise<boo
   // 增量模式下复用已有 dependency-paths.md
   if (changedFiles && !pages.has('dependency-paths.md')) {
     try {
-      const existing = await readFile(depPathsFile, 'utf-8');
+      const existing = await readRegularFile(depPathsFile, 'utf-8');
       pages.set('dependency-paths.md', existing);
     } catch { /* 无历史文件，跳过 */ }
   }
@@ -1133,15 +1133,12 @@ export async function extractCodebase(opts: ExtractCodebaseOptions): Promise<boo
   // in import-repo.ts after all per-repo graphs are in place (avoids write races).
   await saveGraphIndex(wikiRoot, repoGraph);
 
-  // AI enrichment (optional, non-blocking; skipped with --skip-enrich).
-  // When enrich yields nothing, still write a deterministic _manifest.json so
-  // deep-enrich has components to work with (#508).
-  let aiDomains: DomainGroup[] = [];
-  let manifestSource: 'ai' | 'fallback' | 'none' = 'none';
+  // A deterministic _manifest.json, so deep-enrich has components to work with (#508). The teamai-codebase-enrich
+  // workflow that an import runs next replaces it with the AI tool's analysis; with --skip-enrich it stays.
+  let manifestSource: 'fallback' | 'none' = 'none';
   let manifestComponentCount = 0;
 
   const {
-    enrichWithAI,
     writeManifest,
     buildFallbackManifest,
     groupFactsByModule,
@@ -1150,53 +1147,17 @@ export async function extractCodebase(opts: ExtractCodebaseOptions): Promise<boo
 
   const modules = groupFactsByModule(facts);
 
-  if (opts.skipEnrich) {
-    if (!opts.json) console.log(chalk.dim('  [AI enrich: skipped (--skip-enrich)]'));
-  } else {
-    try {
-      const enrichResult = await enrichWithAI({ project, facts, interfaceInventory, modules });
+  if (opts.skipEnrich && !opts.json) console.log(chalk.dim('  [AI enrich: skipped (--skip-enrich)]'));
+  const fallback = buildFallbackManifest({ project, facts, modules });
 
-      if (enrichResult) {
-        await writeManifest(enrichResult.manifest, evidenceDir);
-        manifestSource = 'ai';
-        manifestComponentCount = enrichResult.manifest.components.length;
-        aiDomains = enrichResult.domains;
-
-        // Persist AI-inferred domain classification for rebuildWikiIndex
-        const domainMeta = {
-          domain: enrichResult.repoDomain || (enrichResult.domains[0]?.name ?? ''),
-          description: enrichResult.repoDescription || '',
-          keywords: enrichResult.repoKeywords || [],
-          components: enrichResult.domains[0]?.components ?? [],
-        };
-
-        await writeFile(path.join(evidenceDir, '_domains.json'), JSON.stringify(domainMeta, null, 2), 'utf-8');
-
-        if (!opts.json) {
-          const domainLabel = domainMeta.domain || 'uncategorized';
-          console.log(`  AI enrich: ${enrichResult.manifest.components.length} modules, domain=${domainLabel}`);
-        }
-      }
-    } catch (e) {
-      if (isOverrideInvalid(e)) throw e;
-
-      if (!opts.json) {
-        console.log(chalk.dim(`  [AI enrich skipped: ${e instanceof Error ? e.message : String(e)}]`));
-      }
-    }
+  if (fallback && fallback.components.length > 0) {
+    await writeManifest(fallback, evidenceDir);
+    manifestSource = 'fallback';
+    manifestComponentCount = fallback.components.length;
   }
 
-  if (manifestSource === 'none') {
-    const fallback = buildFallbackManifest({ project, facts, modules });
-
-    if (fallback && fallback.components.length > 0) {
-      await writeManifest(fallback, evidenceDir);
-      manifestSource = 'fallback';
-      manifestComponentCount = fallback.components.length;
-    }
-  }
-
-  const manifestNote = describeEvidenceManifest(manifestSource, manifestComponentCount);
+  // Without --skip-enrich the enrich workflow says what it wrote.
+  const manifestNote = opts.skipEnrich ? describeEvidenceManifest(manifestSource, manifestComponentCount) : undefined;
 
   // 生成模块级摘要页（按顶层目录聚合）
   const moduleSummaries = buildModuleSummaries(facts, graph, project);
@@ -1230,7 +1191,7 @@ export async function extractCodebase(opts: ExtractCodebaseOptions): Promise<boo
     callChains: callChains.length > 0 ? callChains.length : undefined,
   };
 
-  await writeIfChanged(path.join(wikiRoot, 'router.md'), routerTemplate(proj, aiDomains.length > 0 ? aiDomains : undefined));
+  await writeIfChanged(path.join(wikiRoot, 'router.md'), routerTemplate(proj));
   await writeIfChanged(path.join(wikiRoot, 'hot.md'), HOT_TEMPLATE);
   await writeIfChanged(path.join(wikiRoot, 'index.md'), indexTemplate(proj, indexStats));
 
@@ -1279,7 +1240,7 @@ export async function extractCodebase(opts: ExtractCodebaseOptions): Promise<boo
   if (changedFiles !== undefined && changedFiles.length > 0) {
     // 有变更/新增文件：合并旧 manifest 中未变更的记录 + 新扫描的记录
     try {
-      const oldManifestRaw = await readFile(incrementalManifestPath, 'utf-8');
+      const oldManifestRaw = await readRegularFile(incrementalManifestPath, 'utf-8');
 
       const oldManifest = SourceManifestSchema.parse(JSON.parse(oldManifestRaw));
       const changedSet = new Set([...changedFiles, ...deletedFiles]);

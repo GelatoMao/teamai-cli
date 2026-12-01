@@ -20,6 +20,8 @@ const mockGit = {
   diff: vi.fn().mockResolvedValue('+some real content change\n'),
   pull: vi.fn(),
   fetch: vi.fn(),
+  branchLocal: vi.fn().mockResolvedValue({ all: ['main'], current: 'main', branches: {} }),
+  listRemote: vi.fn().mockResolvedValue(''),
   raw: vi.fn(),
   outputHandler: vi.fn().mockReturnThis(),
 };
@@ -28,8 +30,9 @@ const mockGit = {
 // can assert the hang guards (block timeout + GIT_TERMINAL_PROMPT) are present.
 const simpleGitCalls: unknown[][] = [];
 const mockExecCommand = vi.hoisted(() => vi.fn());
-vi.mock('../utils/exec.js', () => ({ execCommand: mockExecCommand }));
-vi.mock('simple-git', () => ({
+vi.mock('@teamai/shared/exec', () => ({ execCommand: mockExecCommand }));
+vi.mock('simple-git', async (importOriginal) => ({
+  ...await importOriginal<typeof import('simple-git')>(),
   simpleGit: (...args: unknown[]) => {
     simpleGitCalls.push(args);
     return mockGit;
@@ -43,8 +46,10 @@ vi.mock('fs-extra', () => ({
   },
 }));
 
-vi.mock('node:fs', () => ({
+// The real constants stay: a module this one imports opens files with their flags.
+vi.mock('node:fs', async (importOriginal) => ({
   default: {
+    constants: (await importOriginal<typeof import('node:fs')>()).constants,
     existsSync: vi.fn(() => true),
     writeFileSync: vi.fn(),
   },
@@ -61,7 +66,7 @@ vi.mock('../utils/git-discovery.js', () => ({
   repositoryStamp: vi.fn(async () => null),
 }));
 
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
   log: {
     info: vi.fn(),
     success: vi.fn(),
@@ -75,7 +80,7 @@ vi.mock('../utils/logger.js', () => ({
 
 import { generateBranchName, pushRepoBranch, checkoutMaster, pushRepoDirectly, initRepo, configureGitUser, getHeadRev, resetToCleanMaster, isMetadataOnlyDiff, isGitRepo, normalizeRepoUrlForCompare, remotesMatch, redactGitCredentials, pullRepo, pullRepoFastForward, pushLearningToOrigin, gitCommonDir, unusedBranchName } from '../utils/git.js';
 import fse from 'fs-extra';
-import { createGit, createGitWithBlockTimeout, disableGitTerminalPrompt } from '../utils/git.js';
+import { createGit, createGitWithBlockTimeout, disableGitTerminalPrompt, longPathArgs } from '../utils/git.js';
 
 describe('createGit', () => {
   // The init-hang bug: a push with missing credentials opened an invisible
@@ -111,6 +116,9 @@ describe('createGit', () => {
           expect(options.config.includes('core.longpaths=true')).toBe(platform === 'win32');
         }
       }
+      // A clone started without simple-git takes the same override as arguments.
+      expect(longPathArgs(platform as NodeJS.Platform))
+        .toEqual(platform === 'win32' ? ['-c', 'core.longpaths=true'] : []);
     } finally {
       platformSpy.mockRestore();
     }
@@ -275,7 +283,7 @@ describe('pushRepoBranch', () => {
     expect(mockGit.checkoutLocalBranch).toHaveBeenCalledWith('teamai/push/test/123');
     expect(mockGit.add).toHaveBeenCalledWith(['file.txt']);
     expect(mockGit.commit).toHaveBeenCalledWith('commit msg', { '--no-verify': null });
-    expect(mockGit.push).toHaveBeenCalledWith(['-u', 'origin', 'teamai/push/test/123']);
+    expect(mockGit.push).toHaveBeenCalledWith(['--progress', '-u', 'origin', 'teamai/push/test/123']);
     // Should NOT switch back to master — caller does that after gfMrCreate
     expect(mockGit.checkout).not.toHaveBeenCalled();
   });
@@ -292,7 +300,7 @@ describe('pushRepoBranch', () => {
 
     expect(result).toBe(true);
     expect(mockGit.commit).toHaveBeenCalledWith('commit msg', { '--no-verify': null });
-    expect(mockGit.push).toHaveBeenCalledWith(['-u', 'origin', 'teamai/push/test/empty']);
+    expect(mockGit.push).toHaveBeenCalledWith(['--progress', '-u', 'origin', 'teamai/push/test/empty']);
   });
 
   it('should return false and clean up branch when no changes to commit', async () => {
@@ -335,6 +343,36 @@ describe('pushRepoBranch', () => {
     expect(mockGit.reset).toHaveBeenCalledWith(['--hard', 'HEAD']);
     expect(mockGit.clean).toHaveBeenCalledWith('f', ['-d']);
     expect(mockGit.commit).not.toHaveBeenCalled();
+  });
+
+  it('reuses a local branch when an explicit destination already exists', async () => {
+    // `teamai push --branch release/shared` leaves that branch behind; a later
+    // push to the same destination must extend it, not fail `checkout -b`.
+    mockGit.status.mockResolvedValue({ staged: ['b.txt'] });
+    mockGit.diff.mockResolvedValue('+some real content change\n');
+    mockGit.branchLocal.mockResolvedValueOnce({
+      all: ['main', 'release/shared'], current: 'main', branches: {},
+    });
+
+    const result = await pushRepoBranch('/repo', 'msg', ['b.txt'], 'release/shared', { explicitBranch: true });
+
+    expect(result).toBe(true);
+    expect(mockGit.checkout).toHaveBeenCalledWith('release/shared');
+    expect(mockGit.checkoutLocalBranch).not.toHaveBeenCalled();
+  });
+
+  it('creates an explicit destination from origin when only origin has it', async () => {
+    mockGit.status.mockResolvedValue({ staged: ['b.txt'] });
+    mockGit.diff.mockResolvedValue('+some real content change\n');
+    mockGit.branchLocal.mockResolvedValueOnce({ all: ['main'], current: 'main', branches: {} });
+    mockGit.listRemote.mockResolvedValueOnce('abc123\trefs/heads/release/shared\n');
+
+    const result = await pushRepoBranch('/repo', 'msg', ['b.txt'], 'release/shared', { explicitBranch: true });
+
+    expect(result).toBe(true);
+    expect(mockGit.fetch).toHaveBeenCalledWith(['--progress', 'origin', 'release/shared']);
+    expect(mockGit.checkout).toHaveBeenCalledWith(['-b', 'release/shared', 'origin/release/shared']);
+    expect(mockGit.checkoutLocalBranch).not.toHaveBeenCalled();
   });
 
   it('skips the branch delete (no throw) when the default branch is busy in another worktree', async () => {
@@ -386,7 +424,7 @@ describe('checkoutMaster', () => {
     expect(mockGit.checkout).toHaveBeenCalledWith('main');
   });
 
-  it('tolerates the "already used by worktree" conflict (single-repo knowledge worktree)', async () => {
+  it('tolerates the "already used by worktree" conflict (self-mode knowledge worktree)', async () => {
     // In self mode the knowledge worktree shares `main` with the user's active
     // tree; git refuses `checkout main` there. checkoutMaster must swallow it
     // rather than throw, so the knowledge-PR flow completes.
@@ -432,7 +470,7 @@ describe('pushRepoDirectly', () => {
     expect(mockGit.commit).toHaveBeenCalledWith('direct commit', ['file.txt']);
     expect(mockGit.commit.mock.calls[0]).toHaveLength(2);
     expect(mockGit.revparse).toHaveBeenCalledWith(['--abbrev-ref', 'HEAD']);
-    expect(mockGit.push).toHaveBeenCalledWith(['-u', 'origin', 'main']);
+    expect(mockGit.push).toHaveBeenCalledWith(['--progress', '-u', 'origin', 'main']);
   });
 
   it('should skip commit and push when the files hold nothing new and nothing is unpushed', async () => {
@@ -452,7 +490,7 @@ describe('pushRepoDirectly', () => {
     await expect(pushRepoDirectly('/repo', 'msg', ['file.txt'])).resolves.toBe(true);
 
     expect(mockGit.commit).not.toHaveBeenCalled();
-    expect(mockGit.push).toHaveBeenCalledWith(['-u', 'origin', 'main']);
+    expect(mockGit.push).toHaveBeenCalledWith(['--progress', '-u', 'origin', 'main']);
   });
 });
 
@@ -813,7 +851,7 @@ describe('pullRepo', () => {
     mockGit.pull.mockResolvedValue({ summary: { changes: 0, insertions: 0, deletions: 0 } });
     const result = await pullRepo('/tmp/x');
     expect(result).toBe('already up to date');
-    expect(mockGit.pull).toHaveBeenCalledWith(['--ff-only']);
+    expect(mockGit.pull).toHaveBeenCalledWith(['--ff-only', '--progress']);
     expect(mockGit.reset).not.toHaveBeenCalledWith(expect.arrayContaining(['--hard']));
   });
 
@@ -827,7 +865,7 @@ describe('pullRepo', () => {
     mockGit.pull.mockRejectedValue(new Error('Not possible to fast-forward, aborting.'));
     const result = await pullRepo('/tmp/x');
     expect(result).toBe('reset to origin (diverged)');
-    expect(mockGit.fetch).toHaveBeenCalledWith(['origin', 'main']);
+    expect(mockGit.fetch).toHaveBeenCalledWith(['--progress', 'origin', 'main']);
     expect(mockGit.reset).toHaveBeenCalledWith(['--hard', 'origin/main']);
   });
 
@@ -879,7 +917,7 @@ describe('pullRepo', () => {
     mockGit.raw.mockResolvedValue('2\n');
     const result = await pullRepo('/tmp/x');
     expect(result).toBe('reset to origin (diverged)');
-    const { log: testLog } = await import('../utils/logger.js');
+    const { log: testLog } = await import('@teamai/shared/log');
     expect(testLog.warn).toHaveBeenCalled();
   });
 });
@@ -892,7 +930,7 @@ describe('pullRepoFastForward', () => {
   it('returns already up to date on empty ff-only pull', async () => {
     mockGit.pull.mockResolvedValue({ summary: { changes: 0, insertions: 0, deletions: 0 } });
     await expect(pullRepoFastForward('/tmp/x')).resolves.toBe('already up to date');
-    expect(mockGit.pull).toHaveBeenCalledWith(['--ff-only']);
+    expect(mockGit.pull).toHaveBeenCalledWith(['--ff-only', '--progress']);
     expect(mockGit.reset).not.toHaveBeenCalled();
     expect(mockGit.fetch).not.toHaveBeenCalled();
   });

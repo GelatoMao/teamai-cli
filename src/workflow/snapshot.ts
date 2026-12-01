@@ -5,14 +5,17 @@ import { z } from 'zod';
 import { RunOriginSchema } from '../default-workflows.js';
 import { RunModeSchema } from '../launch-context.js';
 import { canonicalJson } from '../utils/canonical-json.js';
-import { redact } from '../utils/redact.js';
-import type { JsonValue } from '../types.js';
+import { redact } from '@teamai/shared/redact';
+import type { JsonValue } from '@teamai/shared/json';
 import { isRecord } from './expression.js';
 import { CommitIdSchema, DeliveryReceiptSchema, UnresolvedCreateSchema } from './delivery-schema.js';
+import { privateSteps } from './scope.js';
 import {
   ArchivedPassSchema, LimitsFromSchema, ReleasedTokensSchema, SessionContinuationSchema, StepCheckpointSchema, type ArchivedPass, type HitlAnswer, type StepPass, type StepState,
 } from './step-state.js';
-import type { Finalizing, RunState, StepLease, WorkflowDefinition, WorkflowFailure } from './types.js';
+import { TeamPinSchema } from './store.js';
+import { DriverNameSchema } from './driver-name.js';
+import { STARTED_BY, type Finalizing, type RunState, type StepLease, type WorkflowDefinition, type WorkflowFailure } from './types.js';
 
 /**
  * The run state one install hands to another, at `workflows/runs/<id>/state.json` on `teamai-reports`. It carries what
@@ -57,8 +60,12 @@ const BodySchema = z.object({
   sourceHash: z.string(),
   definitionHash: z.string(),
   teamRevision: CommitIdSchema.optional(),
+  /** The team pin as the run started it. Its patch stays on the machine that started the run, so a pin with one is read nowhere else. */
+  teamPin: TeamPinSchema.optional(),
   runMode: RunModeSchema.optional(),
   origin: RunOriginSchema.optional(),
+  startedBy: z.enum(STARTED_BY).optional(),
+  awaits: z.object({ driver: DriverNameSchema }).optional(),
   settledCount: z.number().int(),
   cancelledAttempts: z.array(z.string()),
   archive: z.array(withCommitIds(ArchivedPassSchema)),
@@ -71,15 +78,33 @@ const BodySchema = z.object({
   creating: z.array(UnresolvedCreateSchema).optional(),
   sessionContinuations: z.array(SessionContinuationSchema).optional(),
   releasedTokens: z.array(ReleasedTokensSchema).optional(),
-  /** The scorers the run pinned, by hash only: the machine that claims the run uses its own copy when the hash matches. */
-  scorers: z.record(z.string(), z.object({ sourceHash: z.string() })).optional(),
   createdAt: z.string(),
   limitsFrom: LimitsFromSchema.optional(),
   updatedAt: z.string(),
+  retainedUntil: z.string().optional(),
   steps: z.array(withCommitIds(StepCheckpointSchema)),
 });
 
 export type SnapshotBody = z.infer<typeof BodySchema>;
+
+/**
+ * Which definitions a run executes, as another install finds them (`definitionsOf`): the run's workflow, a hash of its
+ * parsed definitions, and the team commit or teamai release that holds them. Never the definitions themselves.
+ */
+export const RunDefinitionSchema = BodySchema.pick({ name: true, sourceHash: true, definitionHash: true, teamRevision: true, origin: true });
+
+export type RunDefinition = z.infer<typeof RunDefinitionSchema>;
+
+/** Which definitions `run` executes, as a published run names them. */
+export function runDefinition(run: Pick<RunState, 'name' | 'sourceHash' | 'teamRevision' | 'origin' | 'definition' | 'workflows'>): RunDefinition {
+  const named: RunDefinition = { name: run.name, sourceHash: run.sourceHash, definitionHash: definitionHash(run.definition, run.workflows) };
+
+  if (run.teamRevision !== undefined) named.teamRevision = run.teamRevision;
+
+  if (run.origin !== undefined) named.origin = run.origin;
+
+  return named;
+}
 
 /**
  * What a publish says of the run beside its state: the business repository it works in, as `host/owner/repo`, and, while
@@ -243,41 +268,52 @@ type FieldRules<T> = { readonly [K in KeysOfUnion<T>]-?: 'publish' | 'drop' | 'r
 type Rewrites<T, R> = { readonly [K in keyof R as R[K] extends 'rewrite' ? K : never]: (value: T) => Partial<Record<string, JsonValue>> };
 
 const RUN_RULES = {
-  schemaVersion: 'publish', id: 'rewrite', name: 'publish', alias: 'publish', revision: 'publish', status: 'publish', driver: 'drop',
-  end: 'publish', failure: 'rewrite', finalizing: 'rewrite', timeout: 'publish', inputs: 'publish', sourceHash: 'publish', teamRevision: 'publish', runMode: 'publish', origin: 'publish',
-  definition: 'rewrite', workflows: 'rewrite', scorers: 'rewrite', admitted: 'drop', verdicts: 'drop', steps: 'rewrite', settledAttempts: 'rewrite', settledCount: 'rewrite',
+  schemaVersion: 'publish', id: 'rewrite', name: 'publish', alias: 'publish', revision: 'publish', status: 'publish', driver: 'drop', takesWhole: 'drop', isLeasedUnderLock: 'drop',
+  end: 'publish', failure: 'rewrite', finalizing: 'rewrite', timeout: 'publish', inputs: 'publish', sourceHash: 'publish', teamRevision: 'publish', teamPin: 'publish', runMode: 'publish', origin: 'publish',
+  startedBy: 'publish', awaits: 'publish', nestedIn: 'drop', partOf: 'drop', definition: 'rewrite', workflows: 'rewrite', folder: 'drop', folders: 'drop', admitted: 'drop', steps: 'rewrite', settledAttempts: 'rewrite', settledCount: 'rewrite',
   endRecordQueued: 'drop', cancelledAttempts: 'rewrite', archive: 'rewrite', round: 'publish', base: 'publish',
-  checkout: 'drop', copies: 'rewrite', deliveries: 'publish', creating: 'publish', sessionContinuations: 'publish', releasedTokens: 'publish',
-  stoppedAttempts: 'drop', publication: 'drop', createdAt: 'publish', limitsFrom: 'publish', updatedAt: 'publish',
+  checkout: 'drop', driveOptions: 'drop', copies: 'rewrite', deliveries: 'publish', creating: 'publish', sessionContinuations: 'publish', releasedTokens: 'publish',
+  stoppedAttempts: 'drop', publication: 'drop', leftovers: 'drop', createdAt: 'publish', limitsFrom: 'publish', updatedAt: 'publish', retainedUntil: 'publish',
 } satisfies FieldRules<RunState>;
 
 const STEP_RULES = {
   id: 'publish', pass: 'publish', passes: 'rewrite', answer: 'rewrite', item: 'publish', inputs: 'publish',
   iteration: 'publish', round: 'publish', status: 'publish', attempt: 'publish', lease: 'rewrite', outcome: 'publish',
-  outputs: 'publish', end: 'publish', results: 'publish', settledAt: 'publish', exitCode: 'publish', message: 'drop',
-  tool: 'publish', model: 'publish', session: 'publish', tokens: 'publish', changes: 'publish', read: 'publish',
+  outputs: 'publish', end: 'publish', results: 'publish', pr: 'publish', settledAt: 'publish', exitCode: 'publish', message: 'drop',
+  tool: 'publish', model: 'publish', session: 'publish', resumed: 'publish', tokens: 'publish', changes: 'publish', read: 'publish',
   agent: 'publish', used: 'publish', installId: 'publish', loopFinal: 'publish', failure: 'rewrite', delivery: 'publish', unenforced: 'publish',
-  runMode: 'publish', expiresAt: 'publish', limitsFrom: 'publish', allowanceSpent: 'publish', outcomes: 'publish', limit: 'publish', durationMs: 'publish', cost: 'publish',
+  runMode: 'publish', runtime: 'publish', expiresAt: 'publish', limitsFrom: 'publish', allowanceSpent: 'publish', outcomes: 'publish', limit: 'publish', durationMs: 'publish', cost: 'publish',
+  confined: 'publish', progress: 'drop',
 } satisfies FieldRules<StepState>;
 
 const PASS_RULES = {
-  pass: 'publish', attempt: 'publish', outcome: 'publish', outputs: 'publish', end: 'publish', results: 'publish',
-  failure: 'rewrite', exitCode: 'publish', message: 'drop', tool: 'publish', model: 'publish', session: 'publish',
+  pass: 'publish', attempt: 'publish', outcome: 'publish', outputs: 'publish', end: 'publish', results: 'publish', pr: 'publish',
+  failure: 'rewrite', exitCode: 'publish', message: 'drop', tool: 'publish', model: 'publish', session: 'publish', resumed: 'publish',
   tokens: 'publish', changes: 'publish', read: 'publish', agent: 'publish', used: 'publish', installId: 'publish', answer: 'rewrite',
-  delivery: 'publish', unenforced: 'publish', runMode: 'publish', outcomes: 'publish', limit: 'publish', durationMs: 'publish', cost: 'publish',
+  delivery: 'publish', unenforced: 'publish', runMode: 'publish', runtime: 'publish', outcomes: 'publish', limit: 'publish', durationMs: 'publish', cost: 'publish',
+  confined: 'publish', progress: 'drop',
 } satisfies FieldRules<StepPass>;
 
-const ARCHIVED_RULES = { ...PASS_RULES, step: 'publish', within: 'publish' } satisfies FieldRules<ArchivedPass>;
+const ARCHIVED_RULES = { ...PASS_RULES, step: 'publish', within: 'publish', item: 'publish' } satisfies FieldRules<ArchivedPass>;
+
+// What a step of a private workflow produced stays on the machine that ran it, with the item and inputs built from it;
+// the step that runs that workflow publishes only the outputs the workflow declares.
+const PRIVATE_STEP_RULES = { ...STEP_RULES, item: 'drop', inputs: 'drop', outputs: 'drop', results: 'drop' } satisfies FieldRules<StepState>;
+const PRIVATE_PASS_RULES = { ...PASS_RULES, outputs: 'drop', results: 'drop' } satisfies FieldRules<StepPass>;
+const PRIVATE_ARCHIVED_RULES = { ...ARCHIVED_RULES, item: 'drop', outputs: 'drop', results: 'drop' } satisfies FieldRules<ArchivedPass>;
 
 const ANSWER_RULES = {
   choice: 'publish', note: 'publish', at: 'publish', channel: 'publish', agent: 'publish', driver: 'drop',
 } satisfies FieldRules<HitlAnswer>;
 
+// A person's note on a private step may say what the step keeps on this machine.
+const PRIVATE_ANSWER_RULES = { ...ANSWER_RULES, note: 'drop' } satisfies FieldRules<HitlAnswer>;
+
 // Quoted so the records test that collects every failure code literal in src/workflow does not read this rule as one.
 const FAILURE_RULES = { 'code': 'publish', message: 'rewrite' } satisfies FieldRules<WorkflowFailure>;
 
 // A lease another machine held is released when the run is handed over, so the session it offered stays here.
-const LEASE_RULES = { attempt: 'publish', revision: 'publish', driver: 'rewrite', session: 'drop', unenforced: 'drop', expiresAt: 'drop', leasedAt: 'drop', runMode: 'drop', limits: 'drop' } satisfies FieldRules<StepLease>;
+const LEASE_RULES = { attempt: 'publish', revision: 'publish', driver: 'rewrite', session: 'drop', unenforced: 'drop', expiresAt: 'drop', leasedAt: 'drop', runMode: 'drop', runtime: 'drop', limits: 'drop', confined: 'drop' } satisfies FieldRules<StepLease>;
 
 // An isolated run, the only one with a clone, is never published. A team copy is delivered only where it ran: another
 // machine reads its branch as a run branch, which the project's origin does not have, so its delivery fails.
@@ -302,6 +338,11 @@ const PASS_REWRITES = {
   answer: (pass) => (pass.answer ? { answer: handed(pass.answer, ANSWER_RULES, {}) } : {}),
 } satisfies Rewrites<StepPass, typeof PASS_RULES>;
 
+const PRIVATE_PASS_REWRITES = {
+  ...PASS_REWRITES,
+  answer: (pass) => (pass.answer ? { answer: handed(pass.answer, PRIVATE_ANSWER_RULES, {}) } : {}),
+} satisfies Rewrites<StepPass, typeof PRIVATE_PASS_RULES>;
+
 const STEP_REWRITES = {
   passes: (step) => (step.passes ? { passes: step.passes.map((pass) => handed(pass, PASS_RULES, PASS_REWRITES)) } : {}),
   answer: (step) => (step.answer ? { answer: handed(step.answer, ANSWER_RULES, {}) } : {}),
@@ -309,22 +350,33 @@ const STEP_REWRITES = {
   failure: (step) => ('failure' in step && step.failure ? { failure: handed(step.failure, FAILURE_RULES, FAILURE_REWRITES) } : {}),
 } satisfies Rewrites<StepState, typeof STEP_RULES>;
 
+const PRIVATE_STEP_REWRITES = {
+  ...STEP_REWRITES,
+  passes: (step) => (step.passes ? { passes: step.passes.map((pass) => handed(pass, PRIVATE_PASS_RULES, PRIVATE_PASS_REWRITES)) } : {}),
+  answer: (step) => (step.answer ? { answer: handed(step.answer, PRIVATE_ANSWER_RULES, {}) } : {}),
+} satisfies Rewrites<StepState, typeof PRIVATE_STEP_RULES>;
+
 const RUN_REWRITES = {
   // The snapshot header names the run.
   id: () => ({}),
   definition: (run) => ({ definitionHash: definitionHash(run.definition, run.workflows) }),
   workflows: () => ({}),
-  scorers: (run) => (run.scorers
-    ? { scorers: Object.fromEntries(Object.entries(run.scorers).map(([name, pin]) => [name, { sourceHash: pin.sourceHash }])) }
-    : {}),
   failure: (run) => (run.failure ? { failure: handed(run.failure, FAILURE_RULES, FAILURE_REWRITES) } : {}),
   finalizing: (run) => (run.finalizing ? { finalizing: handed(run.finalizing, FINALIZING_RULES, FINALIZING_REWRITES) } : {}),
-  steps: (run) => ({ steps: run.steps.map((step) => handed(step, STEP_RULES, STEP_REWRITES)) }),
+  steps: (run) => {
+    const isPrivate = privateSteps(run);
+
+    return { steps: run.steps.map((step) => (isPrivate(step.id) ? handed(step, PRIVATE_STEP_RULES, PRIVATE_STEP_REWRITES) : handed(step, STEP_RULES, STEP_REWRITES))) };
+  },
   // settledAttempts only dedups reports on this machine; the engine counts from it when settledCount is absent.
   settledAttempts: () => ({}),
   settledCount: (run) => ({ settledCount: run.settledCount ?? run.settledAttempts.length }),
   cancelledAttempts: (run) => ({ cancelledAttempts: run.cancelledAttempts ?? [] }),
-  archive: (run) => ({ archive: (run.archive ?? []).map((pass) => handed(pass, ARCHIVED_RULES, PASS_REWRITES)) }),
+  archive: (run) => {
+    const isPrivate = privateSteps(run);
+
+    return { archive: (run.archive ?? []).map((pass) => (isPrivate(pass.step) ? handed(pass, PRIVATE_ARCHIVED_RULES, PRIVATE_PASS_REWRITES) : handed(pass, ARCHIVED_RULES, PASS_REWRITES))) };
+  },
   copies: (run) => ({ copies: Object.fromEntries(Object.entries(run.copies ?? {}).map(([branch, copy]) => [branch, handed(copy, COPY_RULES, {})])) }),
 } satisfies Rewrites<RunState, typeof RUN_RULES>;
 
@@ -391,22 +443,60 @@ function holdsLocalPath(text: string): boolean {
 
 type Unfit = { kind: 'secret'; label: string } | { kind: 'path' };
 
-function firstUnpublishable(runId: string, body: Record<string, JsonValue>, envSecrets: Record<string, string>): SnapshotError | undefined {
-  const labelOf = (text: string): string | undefined => {
-    const redacted = redact(text, { envSecrets });
+/** The secret label `redact` gives `text`, or undefined when it finds none. */
+function secretLabelOf(text: string, envSecrets: Record<string, string>): string | undefined {
+  const redacted = redact(text, { envSecrets });
 
-    return redacted === text ? undefined : PLACEHOLDER.exec(redacted)?.[1] ?? 'secret';
-  };
+  return redacted === text ? undefined : PLACEHOLDER.exec(redacted)?.[1] ?? 'secret';
+}
 
+/**
+ * The first string or key in `value` that may not leave this machine, with where it is under `value`: what looks like a
+ * secret (the secret patterns, or a value of `envSecrets`), or an absolute path of this machine.
+ */
+export function firstUnfit(value: JsonValue | undefined, envSecrets: Record<string, string>, at: Array<string | number> = []): { at: Array<string | number>; unfit: Unfit } | undefined {
   const unfitOf = (text: string): Unfit | undefined => {
-    const label = labelOf(text);
+    const label = secretLabelOf(text, envSecrets);
 
     if (label !== undefined) return { kind: 'secret', label };
 
     return holdsLocalPath(text) ? { kind: 'path' } : undefined;
   };
 
-  const found = (step: string | undefined, at: ReadonlyArray<string | number>, unfit: Unfit): SnapshotError => {
+  if (value === null || value === undefined) return undefined;
+
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const hit = firstUnfit(item, envSecrets, [...at, index]);
+
+      if (hit) return hit;
+    }
+
+    return undefined;
+  }
+
+  if (!isRecord(value)) {
+    const unfit = unfitOf(String(value));
+
+    return unfit === undefined ? undefined : { at, unfit };
+  }
+
+  for (const [key, item] of Object.entries(value)) {
+    const unfit = unfitOf(key);
+
+    if (unfit !== undefined) return { at, unfit };
+    const hit = firstUnfit(item, envSecrets, [...at, key]);
+
+    if (hit) return hit;
+  }
+
+  return undefined;
+}
+
+function firstUnpublishable(runId: string, body: Record<string, JsonValue>, envSecrets: Record<string, string>): SnapshotError | undefined {
+  const found = (step: string | undefined, hit: { at: ReadonlyArray<string | number>; unfit: Unfit } | undefined): SnapshotError | undefined => {
+    if (hit === undefined) return undefined;
+    const { at, unfit } = hit;
     const field = fieldPath(at);
     const where = step === undefined ? `field "${field}"` : `step "${step}" field "${field}"`;
     const named: { step?: string; field: string } = step === undefined ? { field } : { step, field };
@@ -433,42 +523,11 @@ function firstUnpublishable(runId: string, body: Record<string, JsonValue>, envS
     }
   };
 
-  const search = (value: JsonValue | undefined, step: string | undefined, at: Array<string | number>): SnapshotError | undefined => {
-    if (value === null || value === undefined) return undefined;
-
-    if (Array.isArray(value)) {
-      for (const [index, item] of value.entries()) {
-        const hit = search(item, step, [...at, index]);
-
-        if (hit) return hit;
-      }
-
-      return undefined;
-    }
-
-    if (!isRecord(value)) {
-      const unfit = unfitOf(String(value));
-
-      return unfit === undefined ? undefined : found(step, at, unfit);
-    }
-
-    for (const [key, item] of Object.entries(value)) {
-      const unfit = unfitOf(key);
-
-      if (unfit !== undefined) return found(step, at, unfit);
-      const hit = search(item, step, [...at, key]);
-
-      if (hit) return hit;
-    }
-
-    return undefined;
-  };
-
   for (const [key, value] of Object.entries(body)) {
     const items = key === 'steps' || key === 'archive' ? value : undefined;
 
     if (!Array.isArray(items)) {
-      const hit = search(value, undefined, [key]);
+      const hit = found(undefined, firstUnfit(value, envSecrets, [key]));
 
       if (hit) return hit;
       continue;
@@ -477,7 +536,7 @@ function firstUnpublishable(runId: string, body: Record<string, JsonValue>, envS
     for (const [index, item] of items.entries()) {
       const step = isRecord(item) ? String(key === 'steps' ? item.id : item.step) : undefined;
       // A step whose id itself looks like a secret is named by its place in the list instead.
-      const hit = step !== undefined && labelOf(step) === undefined ? search(item, step, []) : search(item, undefined, [key, index]);
+      const hit = step !== undefined && secretLabelOf(step, envSecrets) === undefined ? found(step, firstUnfit(item, envSecrets)) : found(undefined, firstUnfit(item, envSecrets, [key, index]));
 
       if (hit) return hit;
     }

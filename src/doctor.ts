@@ -3,7 +3,6 @@ import { hookToolPathsForConfig } from './types.js';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { detectProjectConfig, loadLocalConfig, loadTeamConfig, ownMemberSettings } from './config.js';
-import { AgentSession } from './session-flow/agent-session.js';
 import { SessionPolicy, type SessionPolicy as Policy } from './session-flow/session-policy.js';
 import { explainRunMode, RUN_MODES, type ExplainedRunMode } from './launch-context.js';
 import { scoringUnavailable } from './scorers/home.js';
@@ -11,16 +10,22 @@ import { scopeScoring } from './scorers/settings.js';
 import { readWorkspaceChildren } from './workspace-children.js';
 import { machineUnreadKeys, memberSettingLines, memberSettingsReport, type MemberSettingsReport } from './member-settings-report.js';
 import { pathExists, readFileSafe } from './utils/fs.js';
-import { getUserHome } from './utils/home.js';
-import { log, setStderrOnly } from './utils/logger.js';
+import { installationNotes } from './installations.js';
+import { hookSourceMatches } from './utils/hook-source.js';
+import { resolveCliEntry, teamaiWrapperPath, teamaiWrapperSource } from './builtin-hooks.js';
+import { LOGIN_DEFERRED_ENV } from './hook-fast-path.js';
+import { getUserHome } from '@teamai/shared/home';
+import { log } from '@teamai/shared/log';
 import type { GlobalOptions } from './types.js';
 import {
   COPILOT_TOOL_ID,
   RELOCATABLE_TOOLS,
   applyToolRoots,
   detectToolRoot,
+  recordedToolRootDir,
   resolveToolRootDir,
   toolRootRejection,
+  toolRootRejectionText,
   resolveHookScope,
   legacyManagedHooksPath,
   resolveBaseDir,
@@ -36,10 +41,10 @@ import {
 } from './types.js';
 import { hookSettingsFile, installOf, isInstalledFor, locate, ownOf, writable, type Gate, type Install } from './locate.js';
 import { samePlace } from './resources/places.js';
-import { describeInvalidToolHomes, envToolHome, ompProfile, realHost, reloadToolHomes, toolHomesPath } from './tool-home.js';
-import { hookFormatOf, isToolId } from './tools.js';
+import { describeInvalidToolHomes, envInstanceHome, envToolHome, ompProfile, realHost, reloadToolHomes, toolHomesPath } from './tool-home.js';
+import { hookFormatOf, hookSyntaxOf, toolOf, toolsWithoutSessions } from './tool-registry.js';
 import { isCodexTool } from './utils/tool-names.js';
-import { TEAMAI_HOOK_SUBCOMMANDS, isCodexTrustGatedTool, codexTrustReminder, keptTeamHookEntries, readCodexHookTrustForScope, readHookFile } from './hooks.js';
+import { TEAMAI_HOOK_SUBCOMMANDS, isCodexTrustGatedTool, codexTrustReminder, keptTeamHookEntries, readCodexHookTrustForScope, readHookFile, releaseRemovedCheckoutHooks } from './hooks.js';
 import { codexBuildSkewMessage } from './codex-trust.js';
 import {
   buildDeliveryChecks,
@@ -66,6 +71,7 @@ import {
   buildEntryResolutionChecks,
   buildSecretValuesCheck,
   buildEntryScopeKeyCheck,
+  retiredBuiltinOverrideNotes,
   entryNamespaceNotes,
   buildDocsCheck,
   keptDocNotes,
@@ -144,7 +150,7 @@ export interface DoctorContext {
 export interface DoctorOptions extends GlobalOptions {
   /** Emit the report as JSON on stdout instead of the human rendering. */
   json?: boolean;
-  /** Remove the lock files left behind by dead processes (#1027). */
+  /** Remove the lock files left behind by dead processes (#1027), and what settled workflow runs left behind (#1689). */
   fix?: boolean;
 }
 
@@ -263,13 +269,13 @@ async function installProbeOf(
 const GATED_SURFACES = [['rules', 'rules'], ['blocks', 'team instructions'], ['agents', 'agents'], ['mcp', 'MCP servers']] as const;
 
 /**
- * A tool can take its skills while its other surfaces wait for a root that is
- * not there: on WorkBuddy 5.7+, skills land under `.workbuddy-ai/`, while
- * everything else still needs `.workbuddy/` (#1273). Pull writes none of those,
- * and the delivery checks skip a tool whose gate is unmet, so with
- * `<tool> is installed` passing on the skills root doctor would stay green.
- * Hooks count when the hook writer finds none of its install roots and one of
- * them is a root the other surfaces wait for.
+ * A tool can take its skills while another of its surfaces waits for a root
+ * that is not there. Skills, rules, agents and MCP all follow the live
+ * WorkBuddy root (#1273), but hooks still write the default one until their
+ * half lands, so a member on WorkBuddy AI gets skills delivered and hooks
+ * held. Pull writes none of the held ones, and the delivery checks skip a tool
+ * whose gate is unmet, so with `<tool> is installed` passing on the skills
+ * root doctor would otherwise stay green — the exact report #1273 opened with.
  */
 async function buildHeldSurfaceChecks(ctx: DoctorContext): Promise<Check[]> {
   const { localConfig, toolPaths, hookToolPaths, baseDir } = ctx;
@@ -302,9 +308,16 @@ async function buildHeldSurfaceChecks(ctx: DoctorContext): Promise<Check[]> {
       const hookRoots = [hookSettingsFile(tool, baseDir, gateRoot)];
 
       if (localConfig.scope === 'project') hookRoots.push(path.join(localConfig.projectRoot ?? baseDir, gateRoot));
-      const root = hookRoots.find((candidate) => held.has(candidate));
 
-      if (root !== undefined && !(await Promise.all(hookRoots.map((dir) => pathExists(dir)))).includes(true)) held.get(root)?.push('hooks');
+      const present = (await Promise.all(hookRoots.map((dir) => pathExists(dir)))).includes(true);
+
+      if (!present) {
+        const root = hookRoots[0];
+        const surfaces = held.get(root) ?? [];
+
+        surfaces.push('hooks');
+        held.set(root, surfaces);
+      }
     }
 
     for (const [root, surfaces] of held) {
@@ -343,6 +356,19 @@ function buildToolRootChecks(localConfig: LocalConfig, teamConfig: TeamaiConfig 
     const declared = teamConfig?.toolPaths[tool];
 
     if (!declared || isAgentExcluded(localConfig, tool)) continue;
+    const recordedRoot = recordedToolRootDir(tool, localConfig.toolRoots);
+
+    // Whether or not the shell sets the variable: the record wins, and delivery and launch skip the tool while it is gone.
+    if (recordedRoot !== null) {
+      checks.push({
+        name: `${label} root exists`,
+        source: 'local',
+        check: async () => pathExists(recordedRoot),
+        fix: `The ${label} root recorded on this machine, ${recordedRoot}, does not exist, so teamai skips ${label}. `
+          + `Point ${envVar} at the root ${label} uses and re-run \`teamai init\`, or clear the record with \`${envVar}= teamai init\`.`,
+      });
+    }
+
     const detected = detectToolRoot(tool);
 
     if (!detected) continue;
@@ -366,7 +392,7 @@ function buildToolRootChecks(localConfig: LocalConfig, teamConfig: TeamaiConfig 
         applyToolRoots({ [tool]: declared }, localConfig.toolRoots)[tool],
       ),
       fix: rejection
-        ? `${envVar} is ${detected}, which teamai cannot sync to (${rejection}); `
+        ? `${envVar} is ${detected}, which teamai cannot sync to (${toolRootRejectionText(rejection)}); `
           + `this config syncs ${label} to ${effective}. Point ${envVar} at a directory `
           + 'in your home, or anywhere under a `~/.config/<name>`, and re-run `teamai init`.'
         : `${envVar} is ${detected}; this config syncs ${label} to ${effective}`
@@ -398,6 +424,7 @@ function buildOhMyPiPiHomeCheck(localConfig: LocalConfig, teamConfig: TeamaiConf
     check: async () => false,
     fix: `PI_CODING_AGENT_DIR is ${piHome}; Oh My Pi also reads that directory for its default profile, but it belongs to Pi. `
       + 'teamai keeps Oh My Pi files under its own OMP home to avoid overwriting Pi files. '
+      // oxlint-disable-next-line teamai/tool-home-env -- names the variable the member sets, in a fix message
       + `Set ${selector ?? 'OMP_PROFILE'} to a named profile, or run \`teamai uninstall --agent omp\` to stop syncing Oh My Pi in this install.`,
   }];
 }
@@ -429,7 +456,15 @@ function buildToolHomeChecks(localConfig: LocalConfig): Check[] {
   const checks: Check[] = [];
 
   for (const [tool, recorded] of Object.entries(read.homes)) {
-    if (!isToolId(tool) || isAgentExcluded(localConfig, tool)) continue;
+    const resolved = toolOf(tool);
+    const own = resolved?.instance?.home;
+
+    // A shipped tool's variables, or an instance's own, which its record follows (`instanceHomeDir`).
+    const liveHome = resolved === undefined ? undefined
+      : resolved.instance?.kind !== 'instance' ? () => envToolHome(resolved.base, host)
+        : own?.env === undefined ? undefined : () => envInstanceHome(own, host);
+
+    if (liveHome === undefined || isAgentExcluded(localConfig, tool)) continue;
     checks.push({
       name: `${tool} home exists`,
       source: 'local',
@@ -437,7 +472,7 @@ function buildToolHomeChecks(localConfig: LocalConfig): Check[] {
       fix: `The ${tool} home recorded on this machine, ${recorded}, does not exist, so teamai skips ${tool}. `
         + `Re-run \`teamai init\` from a shell that sets the home ${tool} uses, or remove "${tool}" from ${file}.`,
     });
-    const live = envToolHome(tool, host);
+    const live = liveHome();
 
     if (live === null) continue;
     checks.push({
@@ -463,6 +498,7 @@ async function buildHookChecks(
   install: Install,
 ): Promise<Check[]> {
   const checks: Check[] = [];
+  const loginDeferredIn: string[] = [];
 
   for (const tool of Object.keys(toolPaths)) {
     if (tool === 'kiro') {
@@ -531,7 +567,7 @@ async function buildHookChecks(
     if (!installed) continue;
 
     // `hooks inject` leaves a hook file teamai cannot read as it is, as pull does: the fix is the file.
-    const unreadable = await readHookFile(settingsPath, {}, hookFormatOf(tool))
+    const unreadable = await readHookFile(settingsPath, {}, hookFormatOf(tool), hookSyntaxOf(tool))
       .then(() => undefined, (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)));
 
     checks.push({
@@ -558,9 +594,26 @@ async function buildHookChecks(
     // too, checked with the rules (`buildProjectRulesHookChecks`); only Codex
     // has the SubagentStart entry and the context limit this check is about.
     if (isCodexTool(tool)) checks.push(sessionHookRulesCheck(tool, settingsPath));
+
+    if ((await readFileSafe(settingsPath))?.includes(`${LOGIN_DEFERRED_ENV}=deferred`)) loginDeferredIn.push(settingsPath);
   }
 
+  if (loginDeferredIn.length > 0) checks.push(loginDeferredWrapperCheck(loginDeferredIn));
+
   return checks;
+}
+
+/** A login-deferred hook starts teamai through the wrapper; with its paths gone, it waits for a login shell again. */
+function loginDeferredWrapperCheck(hookFiles: string[]): Check {
+  const wrapper = teamaiWrapperPath();
+
+  return {
+    name: 'The teamai wrapper that login-deferred hooks start is current',
+    source: 'local',
+    check: async () => hookSourceMatches(await readFileSafe(wrapper), teamaiWrapperSource({ node: process.execPath, entry: resolveCliEntry() ?? '' })),
+    fix: `${wrapper} is missing, out of date, or names a Node or a teamai that is gone, so each hook in ${hookFiles.join(', ')} `
+      + 'that starts teamai through it waits for a login shell first. Run `teamai pull` to rewrite it.',
+  };
 }
 
 /**
@@ -666,7 +719,7 @@ async function machineUnreadKeyNotes(): Promise<string[]> {
  * (#1385): such a tool's sessions are never captured, so they are neither published nor judged.
  */
 async function unreadSessionToolNotes({ localConfig, teamConfig, toolPaths }: DoctorContext): Promise<string[]> {
-  const tools = AgentSession.toolsWithoutSessions(Object.keys(toolPaths));
+  const tools = toolsWithoutSessions(Object.keys(toolPaths));
 
   if (tools.length === 0) return [];
   const publish = SessionPolicy.publish(localConfig, teamConfig).policies;
@@ -705,7 +758,7 @@ async function codexHookTrust(ctx: DoctorContext): Promise<{ checks: Check[]; no
     : [];
 
   if (report.kind !== 'listed') {
-    const reason = report.kind === 'failed' ? ` (could not ask Codex: ${report.reason})` : '';
+    const reason = report.kind === 'failed' ? ` (could not ask Codex: ${report.reason})` : ` (${report.reason})`;
 
     return { checks: builds, notes: [`${codexTrustReminder()}${reason}`] };
   }
@@ -739,7 +792,7 @@ export async function resolveDoctorContext(options: { gitContext?: GitContext } 
 
   if (!localConfig) return null;
 
-  const teamConfig = await loadTeamConfig(localConfig.repo.localPath);
+  const teamConfig = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
   const toolPaths: TeamaiConfig['toolPaths'] = teamConfig
     ? Object.fromEntries(
@@ -862,6 +915,16 @@ export async function buildChecks(ctx: DoctorContext, stage: CheckStage = 'docto
       fix: 'Export GITCODE_TOKEN (a GitCode Personal Access Token), or run `teamai init` '
         + 'to paste one interactively. GC_TOKEN is accepted as an alias.',
     });
+  } else if (providerName === 'codeup') {
+    // Codeup needs no CLI — only a Personal Access Token (env or ~/.netrc).
+    const { codeupIsAuthenticated } = await import('./providers/codeup/index.js');
+    checks.push({
+      name: 'Codeup token is configured',
+      source: 'provider',
+      check: async () => codeupIsAuthenticated(),
+      fix: 'Export CODEUP_TOKEN (a Yunxiao/Codeup Personal Access Token), or run `teamai init` '
+        + 'to paste one interactively. YUNXIAO_TOKEN is accepted as an alias.',
+    });
   }
 
   checks.push(
@@ -875,7 +938,7 @@ export async function buildChecks(ctx: DoctorContext, stage: CheckStage = 'docto
       name: 'Team config (teamai.yaml) is valid',
       source: 'local',
       check: async () => {
-        const config = await loadTeamConfig(localConfig.repo.localPath);
+        const config = await loadTeamConfig(localConfig.repo.localPath, localConfig);
 
         return config !== null;
       },
@@ -943,6 +1006,7 @@ export async function buildChecks(ctx: DoctorContext, stage: CheckStage = 'docto
     ...(stage === 'doctor' ? await buildRulesDeliveryChecks(ctx) : []),
     ...(stage === 'doctor' ? await buildAgentsDeliveryChecks(ctx) : []),
     ...(stage === 'doctor' ? await buildInstructionDeliveryChecks(ctx) : []),
+    ...(stage === 'doctor' ? await (await import('./doctor-sandboxes.js')).buildSandboxProfileChecks(ctx, process.cwd()) : []),
     ...await buildAgentModelChecks(ctx, stage),
     ...await buildMcpDeliveryChecks(ctx),
     ...await buildMcpReadFileChecks(ctx),
@@ -1079,6 +1143,27 @@ export async function runChecks(
   return results;
 }
 
+/** `doctor --fix` for workflow runs: what it removed of each settled run, under the retention it names with its source. */
+async function sweepRunLeftovers({ localConfig, teamConfig }: DoctorContext): Promise<void> {
+  const { sweepLeftovers, warnNotDeleted } = await import('./workflow/leftovers.js');
+  const checkout = localConfig.repo.businessRepoRoot ?? localConfig.projectRoot ?? process.cwd();
+  const { retention, swept } = await sweepLeftovers(localConfig, teamConfig, { now: Date.now(), checkout });
+  const from = retention.file === undefined ? 'the default' : retention.file;
+
+  if (swept.length === 0) return;
+  log.info(`Removed what ${swept.length} workflow run(s) left behind (workflows.retention ${retention.text}, from ${from}):`);
+
+  for (const run of swept) {
+    const removed = [...run.branches, ...run.worktrees.map((dir) => `worktree ${dir}`), ...run.refs];
+
+    log.info(`  ${run.run} (settled ${run.settledAt}${run.from === 'teamai-reports' ? ', from teamai-reports' : ''}): ${removed.length > 0 ? removed.join(', ') : 'nothing'}`);
+
+    warnNotDeleted(run.run, run.failed);
+  }
+
+  log.info('');
+}
+
 /** The only writer of the JSON channel. */
 function emitReport(report: DoctorReport): void {
   console.log(JSON.stringify(report, null, 2));
@@ -1111,10 +1196,6 @@ function renderResult(result: CheckResult): void {
 
 export async function doctor(options: DoctorOptions): Promise<boolean> {
   const jsonMode = options.json === true;
-
-  // In JSON mode stdout is a data channel: route every log line to stderr so a
-  // consumer can parse stdout whole (same trick as hook-dispatch commands).
-  if (jsonMode) setStderrOnly(true);
 
   log.info('Running diagnostics...\n');
   // Information, not a check: an unknown TEAMAI_MODE fails nothing.
@@ -1161,6 +1242,16 @@ export async function doctor(options: DoctorOptions): Promise<boolean> {
 
       for (const p of removed) log.info(`  ${p}`);
       log.info('');
+    }
+
+    await sweepRunLeftovers(ctx);
+
+    if (ctx.teamConfig) {
+      try {
+        await releaseRemovedCheckoutHooks(ctx.teamConfig, localConfig);
+      } catch (e) {
+        log.warn(`Could not remove the team hooks a removed checkout left in HOME: ${e instanceof Error ? e.message : String(e)}. Run teamai doctor --fix again.`);
+      }
     }
   }
 
@@ -1212,6 +1303,11 @@ export async function doctor(options: DoctorOptions): Promise<boolean> {
     ...await skillReadNotes(ctx),
     ...await recordedPlaceNotes(ctx, 'rules'),
     ...await recordedPlaceNotes(ctx, 'blocks'),
+    // A team timeout for the TodoWrite entry teamai no longer installs (#1788).
+    ...await retiredBuiltinOverrideNotes(ctx),
+    // Which copies of teamai this machine has run, and how to update the
+    // layouts npm must not touch (#1753).
+    ...installationNotes(),
   ];
 
   const memberSettings = await memberSettingsReport(ctx);

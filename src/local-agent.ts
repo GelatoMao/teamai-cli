@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { promisify } from 'node:util';
 import fse from 'fs-extra';
+import { copyRegularFile, copyRegularTree, openRegularFile, readRegularFile, readRegularFileSync } from '@teamai/shared/regular-file';
 import { z } from 'zod';
-import { log } from './utils/logger.js';
-import { detachChild } from './utils/exec.js';
+import { log } from '@teamai/shared/log';
+import { detachChild, probeBinary } from '@teamai/shared/exec';
 import { parseFrontmatter } from './utils/frontmatter.js';
 import {
   ensureDir,
@@ -21,6 +24,7 @@ import {
   readJson,
   remove,
   writeFile,
+  writeFileAtomic,
   writeJson,
   writeJsonAtomic,
 } from './utils/fs.js';
@@ -31,10 +35,10 @@ import { parseHookEvent } from './dashboard-collector.js';
 import { resolveHookCwd } from './utils/hook-cwd.js';
 import { isInteractive } from './utils/prompt.js';
 import { getAgentVersion } from './agent-version.js';
-import { getMachineId, deriveLocalAgentId } from './machine-id.js';
+import { getMachineId, deriveInstanceId, deriveLocalAgentId } from './machine-id.js';
 import { EXCLUDED_RULE_NAMES } from './builtin-rules.js';
-import { ruleStemFromFilename } from './resources/rule-format.js';
-import { unreadableConfigOf } from './resources/rules.js';
+import { getsRulesFromExtension, getsRulesFromSessionHook, ruleStemFromFilename } from './resources/rule-format.js';
+import { inlineRulesLocationOf, unreadableConfigOf } from './resources/rules.js';
 import { resolveTeamaiEntryScript } from './builtin-hooks.js';
 import { assertSafeResourceName } from './utils/path-safety.js';
 import {
@@ -43,6 +47,7 @@ import {
   renderCodexBlock,
   entryHash,
   museEntryHash,
+  serverNameProblem,
   type McpJsonEntry,
 } from './resources/mcp-format.js';
 import {
@@ -50,17 +55,21 @@ import {
   isTeamaiBareCopy,
   ownsJsonMcpEntry,
   writeJsonDoc,
-  writeMcpJson,
+  withMcpLock,
+  restoreMcpDoc,
   writeCodexAtomic,
   spliceCodexBlock,
   codexServerNames,
+  codexBlockIn,
   recordedFileOf,
   sameMcpFile,
   claimedByOtherTools,
+  adoptMcpEntriesForOwners,
   deleteEmptiedMcpFile,
   describeMcpLocation,
   loadMcpManifest,
   mcpKeyOf,
+  mcpOwnersOf,
   recordedMcpTarget,
   sameMcpPlace,
   logLeftMcpFiles,
@@ -70,6 +79,7 @@ import {
   resolveMcpTargets,
   saveMcpManifest,
   type McpKey,
+  type McpOwners,
   type McpTarget,
 } from './mcp-reconcile.js';
 import { normalizeAgentType } from './utils/tool-names.js';
@@ -80,7 +90,7 @@ import {
   retiredFilesOfReached, nativeProjectInstructions,
 } from './instruction-targets.js';
 import { opencodeV1ClaudeFile } from './resources/opencode-config.js';
-import { reconcilePlugins, teardownAllPlugins, parseGetConfig, substituteVars, unresolvedPlaceholders, type ReconcileDeps, type PluginState } from './plugin-lifecycle.js';
+import { commandFingerprint, reconcilePlugins, teardownAllPlugins, parseGetConfig, substituteVars, unresolvedPlaceholders, type ReconcileDeps, type PluginState } from './plugin-lifecycle.js';
 import {
   resolveBaseDir,
   scopedToolPaths,
@@ -95,14 +105,16 @@ import {
   getTokenPath,
   TEAMAI_CLAUDEMD_START,
   TEAMAI_CLAUDEMD_END,
+  TEAMAI_RULES_START,
+  TEAMAI_RULES_END,
+  TEAMAI_TEAM_RULES_START,
+  TEAMAI_TEAM_RULES_END,
   TeamaiConfigSchema,
   managedMcpManifestPath,
   managedMcpManifestKey,
   managedMcpWorkspaceId,
   type DashboardEvent,
   type DeliveryTarget,
-  JsonValueSchema,
-  type JsonValue,
   type LocalConfig,
   type ManagedMcpManifest,
   type ManagedMcpRecord,
@@ -111,8 +123,8 @@ import {
   type ResourceItem,
   type TeamaiConfig,
 } from './types.js';
-import { getUserHome } from './utils/home.js';
-import { checkoutForProjectAnchor, gitCommonDir, isLiveCheckout, listWorktrees, resolveAnchors } from './utils/git.js';
+import { getUserHome } from '@teamai/shared/home';
+import { checkoutForRepoAnchor, gitCommonDir, isLiveCheckout, listWorktrees, resolveAnchors } from './utils/git.js';
 import {
   ensure as ensureGitExclude, gitExcludeFile, gitTracks, gitUntracked, remove as removeGitExclude, report as reportGitExclude, stateHomeRecord,
   sync as syncGitExclude, type GitExcludeOwner,
@@ -122,11 +134,17 @@ import {
 } from './git-exclude-notices.js';
 import { blockingEntries, contentHash, deliveredSkillFiles, describeMembersDirLeft, isLink, keepsTrackedCopy, ownsSkillDir } from './resources/delivered-copies.js';
 import { skillOrigin, withSkillFrontmatter } from './resources/skills.js';
-import { hookSettingsFile, installOf, locate, ownOf, writable, type FilePlace } from './locate.js';
-import { mcpFormatOf } from './tools.js';
+import { hookSettingsFile, installOf, locate, ownOf, writable, type FilePlace, type Install } from './locate.js';
+import { DELIVERED_MODEL_TOOLS, mcpFormatOf, mcpScopeFor, type DeliveredModelTool } from './tool-registry.js';
 import { acquireLock, releaseLock } from './update.js';
-import { isJsonObject, type JsonObject } from './types.js';
-import { parseJson } from './utils/json.js';
+import { parseJson, JsonValueSchema, type JsonValue, isJsonObject, JsonObjectSchema, type JsonObject } from '@teamai/shared/json';
+import { editJsonText, parseJsonAs } from './utils/json.js';
+import { parseYaml } from '@teamai/shared/yaml';
+import { getHermesConfigPath } from './hermes-config.js';
+import { resolveOpenclawConfigPath } from './openclaw-home.js';
+import { realHost, toolHome } from './tool-home.js';
+import YAML from 'yaml';
+import { signalChild } from '@teamai/shared/process-group';
 
 const execFileAsync = promisify(execFile);
 
@@ -314,7 +332,70 @@ interface LocalAgentCommand {
   };
 }
 
-interface DeliveredModel {
+type ModelConfigTool = DeliveredModelTool;
+
+// SAFETY: DELIVERED_MODEL_TOOLS holds exactly the DeliveredModelTool ids; zod only needs the non-empty tuple type.
+const ModelConfigToolSchema = z.enum(DELIVERED_MODEL_TOOLS as [ModelConfigTool, ...ModelConfigTool[]]);
+
+/** The provider container every delivered candidate shares, checked before use. */
+const MANAGED_PROVIDER = 'teamai';
+
+/** The DSH credential-store reference the managed provider names. */
+const DSH_CREDENTIAL_REF = 'TEAMAI_MODEL_API_KEY';
+
+export type ModelDeliveryCommit = (record: ModelDeliveryRecord) => Promise<void>;
+
+type FileRecord = ModelDeliveryRecord['files'][string];
+
+type EntryRecord = FileRecord['entries'];
+
+type CredentialRecord = NonNullable<ModelDeliveryRecord['credentials']>[string];
+
+const DSH_LLM_ROW_ID = 'llm-pi-ai';
+const DSH_LLM_ROW_NAME = '@deepseek-ai/dsh-llm-pi-ai';
+const DSH_BASE_BUNDLE = '@deepseek-ai/dsh-base';
+
+/** The provider fields teamai authors; any other provider key is the member's. */
+const OPENCLAW_CONTAINER_KEYS = ['api', 'apiKey', 'baseUrl'];
+const HERMES_CONTAINER_KEYS = ['api', 'api_key', 'discover_models', 'transport'];
+const DSH_CONTAINER_KEYS = ['api', 'apiKeyEnv', 'baseURL'];
+
+const ModelDeliveryEntryRecordSchema = z.object({
+  provider: z.string().min(1),
+  name: z.string().optional(),
+  hash: z.string().min(1),
+}).catchall(JsonValueSchema);
+
+const ModelDeliveryFileRecordSchema = z.object({
+  agent: ModelConfigToolSchema,
+  provider: z.string().min(1),
+  entries: z.record(z.string(), ModelDeliveryEntryRecordSchema),
+  /** Hash of the provider fields teamai authored, excluding models; absence means unproven ownership. */
+  containerHash: z.string().min(1).optional(),
+  /** The DSH llm-pi-ai row did not exist before teamai wrote it. */
+  rowCreated: z.boolean().optional(),
+  /** The DSH llm-pi-ai row already carried a config before teamai wrote it. */
+  rowHadConfig: z.boolean().optional(),
+}).catchall(JsonValueSchema);
+
+const ModelDeliveryCredentialRecordSchema = z.object({
+  ref: z.string().min(1),
+  hash: z.string().min(1),
+  created: z.boolean().optional(),
+  /** False when the same-named reference already existed, so cleanup leaves it alone. */
+  refOwned: z.boolean().optional(),
+}).catchall(JsonValueSchema);
+
+/** teamai's record of the delivered model files it wrote; no secret is stored here. */
+export const ModelDeliveryRecordSchema = z.object({
+  version: z.literal(1),
+  files: z.record(z.string(), ModelDeliveryFileRecordSchema),
+  credentials: z.record(z.string(), ModelDeliveryCredentialRecordSchema).optional(),
+}).catchall(JsonValueSchema);
+
+export type ModelDeliveryRecord = z.infer<typeof ModelDeliveryRecordSchema>;
+
+export interface DeliveredModel {
   provider: string;
   model_id: string;
   name: string;
@@ -322,6 +403,7 @@ interface DeliveredModel {
   api_key: string;
   max_tokens?: number;
   context_window?: number;
+  input_types?: string[];
 }
 
 interface BuddyModelManifest {
@@ -341,6 +423,7 @@ interface ModelConfigManifest extends BuddyModelManifest {
    */
   providers?: Record<string, string>;
   workspaceModels?: Record<string, BuddyModelManifest>;
+  deliveredModels?: Partial<Record<ModelConfigTool, ModelDeliveryRecord>>;
 }
 
 const ManagedModelIdsSchema = z.record(z.string(), z.string());
@@ -357,9 +440,10 @@ const ModelConfigManifestSchema = BuddyModelManifestSchema.extend({
   claudeEnv: ManagedModelIdsSchema.optional(),
   providers: ManagedModelIdsSchema.optional(),
   workspaceModels: z.record(z.string(), BuddyModelManifestSchema).optional(),
+  deliveredModels: z.partialRecord(ModelConfigToolSchema, ModelDeliveryRecordSchema).optional(),
 }) satisfies z.ZodType<ModelConfigManifest>;
 
-type ModelAgentKind = 'codebuddy' | 'workbuddy' | 'claude';
+type ModelAgentKind = 'codebuddy' | 'workbuddy' | 'claude' | ModelConfigTool;
 
 type BuddyAgentKind = 'codebuddy' | 'workbuddy';
 
@@ -390,6 +474,8 @@ function modelAgentKind(tool: string | undefined): ModelAgentKind | undefined {
   if (normalized === 'workbuddy') return 'workbuddy';
 
   if (normalized === 'claude') return 'claude';
+
+  if (normalized === 'openclaw' || normalized === 'hermes' || normalized === 'dsh') return normalized;
 
   return undefined;
 }
@@ -456,6 +542,10 @@ function getConfigPath(): string {
   return path.join(getLocalAgentHome(), CONFIG_FILE);
 }
 
+function getHermesA2aOwnerPath(): string {
+  return path.join(getLocalAgentHome(), 'hermes-a2a-owner.json');
+}
+
 function getManifestPath(): string {
   return path.join(getLocalAgentHome(), MANIFEST_FILE);
 }
@@ -491,6 +581,24 @@ function normalizeEndpoint(endpoint: string): string {
   return endpoint.trim().replace(/\/+$/, '');
 }
 
+/**
+ * Only an http(s) URL can be a teamai endpoint. Anything else would be stored
+ * and reported as configured, then fail on every report and sync.
+ */
+export function assertHttpEndpoint(endpoint: string): void {
+  let parsed: URL;
+
+  try {
+    parsed = new URL(endpoint.trim());
+  } catch {
+    throw new Error(`Endpoint must be an http(s) URL: ${endpoint}`);
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Endpoint must be an http(s) URL: ${endpoint}`);
+  }
+}
+
 /** Normalize a route override so it is a leading-slash path (endpoint has no trailing slash). */
 function normalizeRoute(route: string): string {
   const trimmed = route.trim();
@@ -513,7 +621,7 @@ export function resolveRoute(config: Pick<LocalAgentConfig, 'routes'>, name: Rou
 /**
  * Resolve the per-tool install directory that seeds the local_agent_id hash.
  *
- * This must match the historical status-report口径 — `~/.<tool>` — so that a
+ * This must match the historical status-report convention — `~/.<tool>` — so that a
  * machine upgrading from the status-report era keeps the same id instead of
  * drifting. It is derived from the same toolPaths map buildReportPayload uses:
  * `~/<dirname(skills)>` (e.g. `.codebuddy/skills` → `~/.codebuddy`). Unknown
@@ -760,8 +868,10 @@ function getPluginStatePath(): string {
   return path.join(getLocalAgentHome(), 'plugins.json');
 }
 
-async function readPluginState(): Promise<Record<string, PluginState>> {
-  return (await readJson<Record<string, PluginState>>(getPluginStatePath())) ?? {};
+type LocalAgentPluginState = PluginState & { a2a?: A2aPluginRuntime };
+
+async function readPluginState(): Promise<Record<string, LocalAgentPluginState>> {
+  return (await readJson<Record<string, LocalAgentPluginState>>(getPluginStatePath())) ?? {};
 }
 
 /**
@@ -769,7 +879,7 @@ async function readPluginState(): Promise<Record<string, PluginState>> {
  * cannot be acquired within the timeout, throws (the caller skips this cycle
  * rather than writing without the lock — reconcile is throttled, so skipping is safe).
  */
-async function withPluginStateLock(mutate: (m: Record<string, PluginState>) => void): Promise<void> {
+async function withPluginStateLock(mutate: (m: Record<string, LocalAgentPluginState>) => void): Promise<void> {
   const statePath = getPluginStatePath();
   const lockPath = `${statePath}.lock`;
   await ensureDir(path.dirname(lockPath));
@@ -796,7 +906,7 @@ async function withPluginStateLock(mutate: (m: Record<string, PluginState>) => v
   try {
     const m = await readPluginState();
     mutate(m);
-    await writeJson(statePath, m);
+    await writeJsonAtomic(statePath, m);
   } finally {
     await fs.promises.rm(lockPath, { force: true });
   }
@@ -1052,7 +1162,7 @@ async function gitExcludeEnabledFor(workspacePath: string): Promise<boolean | { 
   if (unreadable) return unreadable;
 
   if (!config) return false;
-  const enabled = resolveGitExclude(config, await loadTeamConfig(config.repo.localPath));
+  const enabled = resolveGitExclude(config, await loadTeamConfig(config.repo.localPath, config));
 
   if (enabled !== undefined) return enabled;
   const override = isUnmigratedDataHome(config) ? '' : `, or set \`gitExcludeEnabled\` in ${path.join(getDataHome(config), 'config.yaml')}`;
@@ -1228,7 +1338,7 @@ export async function localAgentCopyFiles(
     const expected = new Map<string, string>();
 
     for (const rel of await pathExists(sourcePath) ? await listFilesRecursive(sourcePath) : []) {
-      const bytes = await fse.readFile(path.join(sourcePath, rel));
+      const bytes = await readRegularFile(path.join(sourcePath, rel));
       const text = bytes.toString('utf-8');
       const written = rel === 'SKILL.md' ? withSkillFrontmatter(text, name) : text;
       expected.set(rel.split(path.sep).join('/'), contentHash(written === text ? bytes : written));
@@ -1342,6 +1452,82 @@ export function tokenForAgent(config: Pick<LocalAgentConfig, 'token' | 'agentTok
   if (tool) return config.agentTokens?.[normalizeAgentType(tool)] ?? config.token;
 
   return config.token ?? Object.values(config.agentTokens ?? {})[0];
+}
+
+function a2aEndpointScheme(endpoint: string): 'http' | 'https' | undefined {
+  if (endpoint.startsWith('http://')) return 'http';
+
+  if (endpoint.startsWith('https://')) return 'https';
+
+  return undefined;
+}
+
+type A2aTool = 'openclaw' | 'hermes';
+
+function a2aToken(config: LocalAgentConfig, tool: A2aTool): string | undefined {
+  if (tool === 'hermes' && !config.agentTokens?.hermes && legacyTokenAgent(config) !== 'hermes') return undefined;
+
+  const token = tokenForAgent(config, tool);
+
+  return token?.startsWith('sk-') ? token : undefined;
+}
+
+function canRunA2aControl(config: LocalAgentConfig, tool: A2aTool): boolean {
+  return os.platform() === 'linux' && a2aEndpointScheme(config.endpoint) !== undefined
+    && a2aToken(config, tool) !== undefined
+    && (!isCloudStudioSandbox() || process.env.TEAMAI_ALLOW_SANDBOX_REPORT === '1');
+}
+
+export function canRunOpenClawA2aControl(config: LocalAgentConfig): boolean {
+  return canRunA2aControl(config, 'openclaw');
+}
+
+/** Serialize OpenClaw service registration with HTTP source shutdown. */
+export async function withOpenClawA2aControlLock(install: () => Promise<void>): Promise<void> {
+  if (!await acquireLocalAgentLock(5_000)) return;
+
+  try {
+    await install();
+  } finally {
+    await releaseLock(localAgentLockPath());
+  }
+}
+
+export function canRunHermesA2aControl(config: LocalAgentConfig): boolean {
+  return process.env.HERMES_SAFE_MODE !== '1' && canRunA2aControl(config, 'hermes');
+}
+
+/** The first qualifying Gateway hook pins the profile without rotating its device identity. */
+export async function claimHermesA2aProfile(home: string, install?: () => Promise<boolean>): Promise<boolean> {
+  const config = await loadLocalAgentConfig({ dryRun: true, envFallback: false });
+
+  if (!config || !canRunHermesA2aControl(config)) return false;
+  const profile = await canonicalHermesA2aProfile(home);
+
+  if (!profile || !await acquireLocalAgentLock(5_000)) return false;
+
+  try {
+    const current = await loadLocalAgentConfig({ envFallback: false });
+
+    if (!current || !canRunHermesA2aControl(current)) return false;
+    const owner = await readHermesA2aOwner();
+
+    if (owner?.endpoint === current.endpoint && owner.profile !== profile) return false;
+
+    if (await canonicalHermesA2aProfile(home) !== profile) return false;
+
+    if (owner && owner.profile !== profile && await removeHermesA2aProfileHook(owner.profile)) return false;
+
+    if (install && !await install()) return false;
+
+    if (owner?.endpoint !== current.endpoint) {
+      await writeJsonAtomic(getHermesA2aOwnerPath(), { endpoint: current.endpoint, profile });
+    }
+
+    return true;
+  } finally {
+    await releaseLock(localAgentLockPath());
+  }
 }
 
 /** Request headers by name. */
@@ -1460,12 +1646,36 @@ function redactSecrets(s: string): string {
  * emit 'close', producing a false timeout even though the command itself finished.
  * Rejects on non-zero exit, termination by signal, or timeout.
  */
-export async function execPluginCommand(cmd: string, timeoutMs: number): Promise<void> {
+export async function execPluginCommand(
+  cmd: string,
+  timeoutMs: number,
+  a2a?: { deviceToken?: string; hermesRuntime?: HermesA2aRuntime },
+): Promise<void> {
   const { spawn } = await import('node:child_process');
+  const hermesRuntime = a2a?.hermesRuntime;
+  let hermesEnv: NodeJS.ProcessEnv | undefined;
+
+  if (hermesRuntime) {
+    const { toolCommandEnv } = await import('./launch-registry.js');
+    hermesEnv = toolCommandEnv('hermes', { kind: 'at', dir: hermesRuntime.profile });
+  }
+
   await new Promise<void>((resolve, reject) => {
+    const env = a2a ? {
+      ...process.env,
+      TEAMAI_CLAWPRO_A2A_DEVICE_TOKEN: a2a.deviceToken,
+      ...(hermesRuntime && {
+        ...hermesEnv,
+        TERMINAL_ENV: 'local',
+        TERMINAL_CWD: hermesRuntime.workspace,
+      }),
+    } : undefined;
+
+    const stdio = ['ignore', 'ignore', a2a ? 'ignore' : 'pipe'] as const;
+
     const child = process.platform === 'win32'
-      ? spawn('cmd', ['/c', cmd], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
-      : spawn('bash', ['-lc', cmd], { stdio: ['ignore', 'ignore', 'pipe'] });
+      ? spawn('cmd', ['/c', cmd], { windowsHide: true, stdio: [...stdio], env })
+      : spawn('bash', ['-lc', cmd], { stdio: [...stdio], env });
 
     let stderr = '';
     let settled = false;
@@ -1485,7 +1695,7 @@ export async function execPluginCommand(cmd: string, timeoutMs: number): Promise
     };
 
     timer = setTimeout(() => {
-      child.kill('SIGKILL');
+      signalChild(child, 'SIGKILL');
       finish(() => reject(new Error(`command timed out after ${timeoutMs}ms`)));
     }, timeoutMs);
     child.on('error', (e) => finish(() => reject(e)));
@@ -1517,7 +1727,7 @@ function getPluginPullStatePath(): string {
   return path.join(getLocalAgentHome(), 'plugin-pull.json');
 }
 
-function buildReconcileDeps(config: LocalAgentConfig, tag: string): ReconcileDeps {
+function buildReconcileDeps(tag: string): ReconcileDeps {
   return {
     readPlugins: () => readPluginState(),
     mutatePlugins: (fn) => withPluginStateLock(fn),
@@ -1535,6 +1745,226 @@ function buildReconcileDeps(config: LocalAgentConfig, tag: string): ReconcileDep
   };
 }
 
+const A2A_PLUGIN_PREFIX = 'clawpro-a2a-';
+const A2A_PLUGIN_RETRY_MS = 60_000;
+const A2A_PLUGIN_RUN_TIMEOUT_MS = 180_000;
+const A2aPluginRevisionSchema = z.string().min(1).max(256);
+const A2aRuntimePathSchema = z.string().max(512).refine((value) => path.isAbsolute(value) && !/[\0\r\n]/.test(value));
+const HermesA2aRuntimeSchema = z.strictObject({ profile: A2aRuntimePathSchema, workspace: A2aRuntimePathSchema });
+const HermesA2aOwnerSchema = z.strictObject({ endpoint: z.string(), profile: A2aRuntimePathSchema });
+
+type HermesA2aRuntime = z.infer<typeof HermesA2aRuntimeSchema>;
+
+/** Only source enrollment and hook installation write this record, while holding the lifecycle lock. */
+async function readHermesA2aOwner() {
+  return HermesA2aOwnerSchema.safeParse(await readJson<JsonValue>(getHermesA2aOwnerPath())).data;
+}
+
+async function isHermesA2aOwner(endpoint: string, profile: string): Promise<boolean> {
+  const owner = await readHermesA2aOwner();
+
+  return owner?.endpoint === endpoint && owner.profile === profile;
+}
+
+const A2aPluginRuntimeFields = {
+  instanceId: z.string().regex(/^local-(?:openclaw|hermes)-[a-f0-9]{6}$/),
+  hermesRuntime: HermesA2aRuntimeSchema.optional(),
+};
+
+function matchesA2aRuntime({ instanceId, hermesRuntime }: { instanceId: string; hermesRuntime?: HermesA2aRuntime }): boolean {
+  return instanceId.startsWith('local-hermes-') === Boolean(hermesRuntime);
+}
+
+const A2aPluginRuntimeSchema = z.strictObject(A2aPluginRuntimeFields).refine(matchesA2aRuntime);
+
+const A2aPluginRequestSchema = z.strictObject({
+  ...A2aPluginRuntimeFields,
+  scope: z.string().regex(/^[a-f0-9]{64}$/),
+  revision: A2aPluginRevisionSchema,
+}).refine(matchesA2aRuntime);
+
+type A2aPluginRuntime = z.infer<typeof A2aPluginRuntimeSchema>;
+
+type A2aPluginRequest = z.infer<typeof A2aPluginRequestSchema>;
+
+type A2aPullState = { observedRevision: string; nextCheckAt: number; hermesRuntime?: HermesA2aRuntime };
+
+function sameHermesA2aRuntime(a?: HermesA2aRuntime, b?: HermesA2aRuntime): boolean {
+  return a?.profile === b?.profile && a?.workspace === b?.workspace;
+}
+
+function localA2aInstanceId(tool: A2aTool): string {
+  return deriveInstanceId(tool, resolveLocalAgentId({ tool }).toLowerCase());
+}
+
+function a2aPluginScope(endpoint: string, instanceId: string): string {
+  return createHash('sha256').update(endpoint + '\0' + instanceId).digest('hex');
+}
+
+function a2aPullStatePath(scope: string): string {
+  return path.join(getLocalAgentHome(), `plugin-pull-a2a-${scope}.json`);
+}
+
+async function a2aPullDue(request: A2aPluginRequest): Promise<boolean> {
+  const state = await readJson<A2aPullState>(a2aPullStatePath(request.scope));
+
+  return state?.observedRevision !== request.revision || !sameHermesA2aRuntime(state.hermesRuntime, request.hermesRuntime)
+    || state.nextCheckAt <= Date.now();
+}
+
+async function scheduleA2aPlugins(
+  config: LocalAgentConfig,
+  identity: AgentIdentityPayload,
+  revision: string,
+  reportedInstanceId?: string,
+  hermesRuntime?: HermesA2aRuntime,
+): Promise<void> {
+  const tool = hermesRuntime ? 'hermes' : 'openclaw';
+
+  if (identity.agent_type !== tool || !a2aEndpointScheme(config.endpoint) || !a2aToken(config, tool)) return;
+  const instanceId = deriveInstanceId(tool, identity.local_agent_id.toLowerCase());
+
+  if (reportedInstanceId !== undefined && reportedInstanceId !== instanceId) return;
+  const request = A2aPluginRequestSchema.safeParse({ scope: a2aPluginScope(config.endpoint, instanceId), instanceId, revision, hermesRuntime });
+
+  if (!request.success) return;
+
+  try {
+    if (!await a2aPullDue(request.data)) return;
+    await spawnPluginReconcile({ TEAMAI_PLUGIN_A2A_REQUEST: JSON.stringify(request.data) });
+  } catch (error) {
+    log.debug(`[local-agent] A2A plugin reconcile spawn skipped: ${messageOf(error)}`);
+  }
+}
+
+async function spawnPluginReconcile(env: Record<string, string>): Promise<void> {
+  if (!process.argv[1]) return;
+  const { spawn } = await import('node:child_process');
+
+  const child = spawn(process.execPath, [process.argv[1], 'source', 'reconcile-plugins'], {
+    detached: process.platform !== 'win32',
+    windowsHide: true,
+    stdio: 'ignore',
+    env: { ...process.env, ...env },
+  });
+
+  child.on('error', (error) => log.debug(`[local-agent] plugin worker failed to start: ${messageOf(error)}`));
+  child.unref();
+}
+
+async function reconcileA2aPlugins(config: LocalAgentConfig, tag: string, request: A2aPluginRequest): Promise<void> {
+  const tool = request.hermesRuntime ? 'hermes' : 'openclaw';
+  const token = a2aToken(config, tool);
+  const scheme = a2aEndpointScheme(config.endpoint);
+
+  if (!token || !scheme || request.scope !== a2aPluginScope(config.endpoint, request.instanceId) || !await a2aPullDue(request)) return;
+
+  if (request.hermesRuntime) {
+    const profile = await canonicalHermesA2aProfile();
+
+    if (!canRunHermesA2aControl(config) || !profile || !await isHermesA2aOwner(config.endpoint, profile)) return;
+    const current = await resolveHermesA2aRuntime(profile, config.workspaceBindings);
+
+    if (current?.profile !== request.hermesRuntime.profile || current.workspace !== request.hermesRuntime.workspace
+      || request.instanceId !== localA2aInstanceId(tool)) return;
+  }
+
+  const slug = A2A_PLUGIN_PREFIX + request.scope;
+  const statePath = a2aPullStatePath(request.scope);
+  const deps = buildReconcileDeps(tag);
+  const runtime: A2aPluginRuntime = { instanceId: request.instanceId, hermesRuntime: request.hermesRuntime };
+
+  const scopedDeps: ReconcileDeps = {
+    ...deps,
+    readPlugins: async () => {
+      const state = (await readPluginState())[slug];
+
+      // The instance pull stamp controls retries, including after a new revision.
+      return state ? { [slug]: { ...state, lastAttemptAt: undefined } } : {};
+    },
+    mutatePlugins: (mutate) => withPluginStateLock((states) => {
+      mutate(states);
+      const state = states[slug];
+
+      if (state && !state.a2a) state.a2a = runtime;
+    }),
+    execCommand: (command, timeout) => execPluginCommand(command, timeout, { deviceToken: token, hermesRuntime: request.hermesRuntime }),
+    runTimeoutMs: A2A_PLUGIN_RUN_TIMEOUT_MS,
+  };
+
+  try {
+    const route = resolveRoute(config, 'getConfig');
+    const query = new URLSearchParams({ config_type: 'a2a', instance_id: request.instanceId });
+
+    if (scheme === 'http') query.set('scheme', scheme);
+    const getConfig = route + (route.includes('?') ? '&' : '?') + query.toString();
+
+    const response = await localAgentFetch({ ...config, routes: { ...config.routes, getConfig } }, tag, 'getConfig',
+      { method: 'GET', redirect: 'error' }, { redactResponseLog: true, tool });
+
+    if (!isJsonObject(response)) throw new Error('Invalid A2A plugin configuration');
+    const keys = Object.keys(response);
+    const desired = parseGetConfig(response).plugins.map((p) => ({ ...p, slug }));
+
+    if (keys.length > 1 || desired.length !== keys.length || keys.some((key) => !/^a2a-[1-9][0-9]*$/.test(key))) {
+      throw new Error('Invalid A2A plugin configuration');
+    }
+
+    const plugin = desired[0];
+    let previous: LocalAgentPluginState | undefined = (await readPluginState())[slug];
+
+    const isCurrent = (state: PluginState | undefined) =>
+      plugin && state?.ready && state.version === plugin.version && state.cmdFingerprint === commandFingerprint(plugin);
+
+    if (plugin) {
+      const commands = [plugin.installCmd, plugin.updateCmd, plugin.runCmd, plugin.uninstallCmd];
+
+      if (plugin.version?.includes(token) || commands.some((command) => command !== undefined && (command.trim() === '' || command.includes(token)))) {
+        throw new Error('Invalid A2A lifecycle command');
+      }
+    }
+
+    const installedRuntime = A2aPluginRuntimeSchema.safeParse(previous?.a2a).data?.hermesRuntime;
+
+    if (installedRuntime && !sameHermesA2aRuntime(installedRuntime, request.hermesRuntime)) {
+      await removeA2aPluginsBeforeHandoff(config, slug);
+      previous = undefined;
+    }
+
+    // Keep the cleanup command even if the worker is interrupted during first install.
+    if (plugin && !previous) {
+      await scopedDeps.mutatePlugins((states) => {
+        states[slug] = { slug, ready: false, uninstallCmd: plugin.uninstallCmd };
+      });
+    }
+
+    await reconcilePlugins(desired, scopedDeps);
+    const current = (await readPluginState())[slug];
+
+    if (plugin ? !isCurrent(current) : current !== undefined) throw new Error('A2A plugin did not converge');
+
+    if (plugin && isCurrent(previous)) {
+      if (current && !current.a2a) {
+        await withPluginStateLock((states) => { if (states[slug]) states[slug].a2a ??= runtime; });
+      }
+
+      await scopedDeps.execCommand(plugin.runCmd, A2A_PLUGIN_RUN_TIMEOUT_MS, slug);
+    }
+
+    await writeJsonAtomic<A2aPullState>(statePath, {
+      observedRevision: request.revision,
+      nextCheckAt: Date.now() + (plugin ? A2A_PLUGIN_RETRY_MS : PLUGIN_PULL_INTERVAL_MS),
+      hermesRuntime: request.hermesRuntime,
+    });
+  } catch {
+    // Responses and process errors may contain sensitive data.
+    deps.log.warn('A2A plugin reconciliation failed and will retry');
+    await writeJsonAtomic<A2aPullState>(statePath, {
+      observedRevision: request.revision, nextCheckAt: Date.now() + A2A_PLUGIN_RETRY_MS, hermesRuntime: request.hermesRuntime,
+    });
+  }
+}
+
 /** On session start, throttle-check and spawn a detached worker for plugin reconcile. Never blocks. */
 async function maybeReconcilePlugins(context: LocalAgentContext): Promise<void> {
   try {
@@ -1546,18 +1976,7 @@ async function maybeReconcilePlugins(context: LocalAgentContext): Promise<void> 
     if (state.lastFailAt && now - state.lastFailAt < PLUGIN_FAIL_BACKOFF_MS) return;
     const tool = context.tool ?? 'workbuddy';
     const localAgentId = `${tool}-${resolveLocalAgentId(context)}`;
-    const { spawn } = await import('node:child_process');
-
-    if (!process.argv[1]) {
-      log.debug('[local-agent] plugin reconcile: no CLI entrypoint (argv[1]), skipping');
-
-      return;
-    }
-
-    const child = spawn(process.execPath, [process.argv[1], 'source', 'reconcile-plugins'],
-      { detached: true, windowsHide: true, stdio: 'ignore', env: { ...process.env, TEAMAI_PLUGIN_LOCAL_AGENT_ID: localAgentId, TEAMAI_PLUGIN_TOOL: tool } });
-
-    child.unref();
+    await spawnPluginReconcile({ TEAMAI_PLUGIN_LOCAL_AGENT_ID: localAgentId, TEAMAI_PLUGIN_TOOL: tool });
   } catch (e) { log.debug(`[local-agent] plugin reconcile spawn skipped: ${messageOf(e)}`); }
 }
 
@@ -1573,6 +1992,20 @@ export async function runPluginReconcileWorker(): Promise<void> {
 
     if (!config) return;
     const tag = '[local-agent] [plugin-reconcile]';
+    const a2aRequest = process.env.TEAMAI_PLUGIN_A2A_REQUEST;
+
+    if (a2aRequest) {
+      try {
+        const request = A2aPluginRequestSchema.safeParse(parseJson(a2aRequest));
+
+        if (request.success) await reconcileA2aPlugins(config, tag, request.data);
+      } catch {
+        log.debug(`${tag} A2A plugin worker failed`);
+      }
+
+      return;
+    }
+
     const statePath = getPluginPullStatePath();
 
     try {
@@ -1611,7 +2044,12 @@ export async function runPluginReconcileWorker(): Promise<void> {
         resolved.push(rp);
       }
 
-      await reconcilePlugins(resolved, buildReconcileDeps(config, tag));
+      const deps = buildReconcileDeps(tag);
+      const legacy = (slug: string) => !slug.startsWith(A2A_PLUGIN_PREFIX);
+      await reconcilePlugins(resolved.filter((p) => legacy(p.slug)), {
+        ...deps,
+        readPlugins: async () => Object.fromEntries(Object.entries(await readPluginState()).filter(([slug]) => legacy(slug))),
+      });
       log.debug(`${tag} reconcile complete (${resolved.length} plugin(s) processed)`);
       await writeJson(statePath, { lastPullAt: Date.now() });
     } catch (e) {
@@ -1650,7 +2088,7 @@ async function promptForProjectBinding(
   // hook): no answer is possible, so list the projects before giving up —
   // hiding them made the caller believe the account had none.
   if (!isInteractive()) {
-    log.info('可用项目:');
+    log.info('Available projects:');
     projects.forEach((project, index) => {
       const desc = project.description ? ` - ${project.description}` : '';
       log.info(`  ${index + 1}. ${project.name}${desc} [id=${project.id}]`);
@@ -1660,19 +2098,19 @@ async function promptForProjectBinding(
   }
 
   log.debug(`local-agent: workspace not bound: ${workspacePath}`);
-  const answer = await askViaTty('是否绑定到一个项目？[y/N] ');
+  const answer = await askViaTty('Bind to a project? [y/N] ');
 
   if (!answer || answer.toLowerCase() !== 'y') return null;
 
   if (projects.length === 1) return projects[0];
 
-  log.info('可用项目:');
+  log.info('Available projects:');
   projects.forEach((project, index) => {
     const desc = project.description ? ` - ${project.description}` : '';
     log.info(`  ${index + 1}. ${project.name}${desc} [id=${project.id}]`);
   });
 
-  const selection = await askViaTty(`选择项目编号（1-${projects.length}，0 跳过）: `);
+  const selection = await askViaTty(`Select a project number (1-${projects.length}, 0 to skip): `);
 
   if (selection === null || selection === '0') return null;
   const index = selection ? Number.parseInt(selection, 10) : 0;
@@ -1685,7 +2123,7 @@ async function promptForProjectBinding(
 /**
  * Persist a ClawPro binding decision for the current checkout.
  *
- * Binding is a per-project decision, so it is recorded on the `projectAnchor`
+ * Binding is a per-project decision, so it is recorded on the `repoAnchor`
  * (the repository identity, shared by a repo and all of its git worktrees — issue
  * #374 / #387). It is ALSO stamped on the current `workspaceRoot` so this
  * checkout is reported with the project_id immediately and its resources land
@@ -1707,7 +2145,7 @@ async function persistWorkspaceBinding(
   const keys = new Set<string>([resolvedPath]);
 
   if (anchors) {
-    keys.add(anchors.projectAnchor);
+    keys.add(anchors.repoAnchor);
     keys.add(anchors.workspaceRoot);
   }
 
@@ -1727,7 +2165,7 @@ async function persistWorkspaceBinding(
 
 /**
  * If the current checkout is unbound and its project identity
- * (`projectAnchor`) is already bound or skipped, copy that decision onto the
+ * (`repoAnchor`) is already bound or skipped, copy that decision onto the
  * current `workspaceRoot` and report success — so a repo is never re-prompted
  * for binding once per new worktree (a `--skip` on the main checkout silences
  * all of them too). Returns true when the worktree inherited a binding.
@@ -1739,8 +2177,8 @@ async function inheritWorktreeBinding(
 ): Promise<boolean> {
   const anchors = await resolveAnchors(cwd);
 
-  if (!anchors || anchors.projectAnchor === anchors.workspaceRoot) return false;
-  const anchorBinding = config.workspaceBindings[anchors.projectAnchor];
+  if (!anchors || anchors.repoAnchor === anchors.workspaceRoot) return false;
+  const anchorBinding = config.workspaceBindings[anchors.repoAnchor];
 
   if (!anchorBinding) return false;
   config.workspaceBindings[resolvedPath] = {
@@ -1808,10 +2246,10 @@ export async function bindWorkspaceToProject(
     boundAt: new Date().toISOString(),
   };
 
-  // Record on the projectAnchor (shared across the repo's worktrees) and the
+  // Record on the repoAnchor (shared across the repo's worktrees) and the
   // current workspaceRoot; workspacePath is already the resolved checkout root.
   await persistWorkspaceBinding(config, workspacePath, workspacePath, project.id, project.name);
-  log.success(`已将工作区绑定到项目：${project.name} [id=${project.id}]`);
+  log.success(`Workspace bound to project: ${project.name} [id=${project.id}]`);
 
   return binding;
 }
@@ -1843,7 +2281,7 @@ function hintMarkerPath(prefix: string, key: string): string {
 /** Whether the marker still suppresses the hint (written within the TTL). */
 function bindingHintMarkerFresh(marker: string): boolean {
   try {
-    const stamp = Number(fs.readFileSync(marker, 'utf8'));
+    const stamp = Number(readRegularFileSync(marker, 'utf8'));
 
     return Number.isFinite(stamp) && Date.now() - stamp < BINDING_MARKER_TTL_MS;
   } catch {
@@ -1891,10 +2329,10 @@ async function ensureWorkspaceBinding(
   const projectList = projects.map((p) => `${p.name} (id=${p.id})`).join(', ');
 
   const context = [
-    '[teamai] 当前工作区尚未绑定项目，无法接收项目下发的 skills/rules/claudemd 资源。',
-    `可用项目: ${projectList}`,
-    `请提示用户运行: teamai bind-project`,
-    `或指定项目: teamai bind-project --project-id <id>`,
+    '[teamai] This workspace is not bound to a project and cannot receive project skills/rules/claudemd resources.',
+    `Available projects: ${projectList}`,
+    `Ask the user to run: teamai bind-project`,
+    `Or specify a project: teamai bind-project --project-id <id>`,
   ].join('\n');
 
   const hookOutput = JSON.stringify({
@@ -1964,22 +2402,22 @@ async function emitBindingHint(
   if (projects.length === 0) return;
 
   const skipNum = projects.length + 1;
-  const choices = projects.map((p, i) => `${i + 1}. 绑定到「${p.name}」项目`);
-  const actions = projects.map((p, i) => `- 用户回复 ${i + 1} → 执行 \`teamai bind-project --project-id ${p.id}\`，完成后回复"绑定完成，请开新会话生效"`);
+  const choices = projects.map((p, i) => `${i + 1}. Bind to the "${p.name}" project`);
+  const actions = projects.map((p, i) => `- User replies ${i + 1} → run \`teamai bind-project --project-id ${p.id}\`, then reply "Bound. Start a new session for it to take effect."`);
 
   const context = [
-    '[ClawPro项目 绑定提示] 你必须原样展示下面的选项列表，不得修改编号或内容。等用户回复数字后执行对应命令。',
+    '[ClawPro project binding] Show the list below to the user exactly as written; do not change the numbers or the text. Wait for the user to reply with a number, then run the matching command.',
     '',
     '---',
-    '当前工作区未绑定ClawPro项目。绑定后可同步团队 skills/rules。请回复数字选择：',
+    "This workspace is not bound to a ClawPro project. Binding it syncs the team's skills and rules. Reply with a number:",
     '',
     ...choices,
-    `${skipNum}. 不绑定，以后也不再提示`,
+    `${skipNum}. Do not bind, and do not ask again`,
     '---',
     '',
-    '执行规则（不要展示给用户）：',
+    'Rules (do not show to the user):',
     ...actions,
-    `- 用户回复 ${skipNum} → 执行 \`teamai bind-project --skip\`，完成后回复"已跳过，以后不再提示"`,
+    `- User replies ${skipNum} → run \`teamai bind-project --skip\`, then reply "Skipped. You will not be asked again."`,
   ].join('\n');
 
   const hookOutput = JSON.stringify({
@@ -2064,11 +2502,29 @@ async function resolveWorkspacePath(cwd?: string): Promise<string | undefined> {
   return await canonicalizeWorkspacePath(absolute);
 }
 
+async function resolveAgentWorkspacePath(config: LocalAgentConfig, tool?: string, cwd?: string): Promise<string | undefined> {
+  if ((tool === 'openclaw' || tool === 'hermes') && cwd) {
+    const exact = await canonicalizeWorkspacePath(path.resolve(cwd));
+
+    if (config.workspaceBindings[exact]?.ideType === tool) return exact;
+  }
+
+  return resolveWorkspacePath(cwd);
+}
+
 interface ReportedResource {
   slug: string;
   version?: string;
   display_name?: string;
   source: string;
+}
+
+/** The rule kinds the backend stores: a rules file, an inlined prompt, a runtime hook. */
+type ReportedRuleType = 'rule' | 'prompt' | 'hook';
+
+/** A rule as the report sends it: its inventory entry plus the delivery kind. */
+interface ReportedRule extends ReportedResource {
+  rule_type: ReportedRuleType;
 }
 
 /**
@@ -2088,22 +2544,31 @@ function resolveSource(slug: string, manifestSlugs: Set<string>): string {
 async function scanSkillsFromDisk(
   skillsDir: string,
   manifestSlugs: Set<string>,
+  workspaceOnly = false,
 ): Promise<ReportedResource[]> {
   if (!(await pathExists(skillsDir))) return [];
+
+  if (workspaceOnly && await fs.promises.realpath(skillsDir) !== skillsDir) return [];
+
   const dirs = (await listDirs(skillsDir)).filter((name) => !name.startsWith('.') && !name.startsWith('_'));
   const results: ReportedResource[] = [];
 
   for (const dir of dirs) {
     const skillMd = path.join(skillsDir, dir, 'SKILL.md');
 
-    if (!(await pathExists(skillMd))) continue;
+    const exists = workspaceOnly
+      ? await fs.promises.lstat(skillMd).then((stat) => stat.isFile(), () => false)
+      : await pathExists(skillMd);
+
+    if (!exists) continue;
     const fm = await readFrontmatter(skillMd);
-    const slug = fm.name || dir;
+    const displayName = fm.name || dir;
+    const slug = workspaceOnly ? dir : displayName;
     const version = fm.version != null ? String(fm.version) : undefined;
     results.push({
       slug,
       version,
-      display_name: slug,
+      display_name: displayName,
       source: resolveSource(slug, manifestSlugs),
     });
   }
@@ -2116,15 +2581,12 @@ async function scanSkillsFromDisk(
  * installed rule; the slug is its path relative to the rules dir without the
  * `.md` extension.
  */
-async function scanRulesFromDisk(
-  rulesDir: string,
-  manifestSlugs: Set<string>,
-): Promise<ReportedResource[]> {
+async function scanRulesFromDisk(rulesDir: string): Promise<ReportedRule[]> {
   if (!(await pathExists(rulesDir))) return [];
   // Cursor stores rules as `.mdc`, every other tool as `.md`; match by stem so
   // a Cursor agent still reports its installed rules.
   const files = await listFilesRecursive(rulesDir);
-  const results: ReportedResource[] = [];
+  const results: ReportedRule[] = [];
   const seen = new Set<string>();
 
   for (const file of files) {
@@ -2141,27 +2603,20 @@ async function scanRulesFromDisk(
     results.push({
       slug,
       display_name: slug,
-      source: resolveSource(slug, manifestSlugs),
+      source: 'local',
+      rule_type: 'rule',
     });
   }
 
   return results.sort((a, b) => a.slug.localeCompare(b.slug));
 }
 
-/** Collect every skill/rule slug recorded across all manifest scopes.
- * For skills, also includes dir_name (the on-disk SKILL.md name) so that
- * scanSkillsFromDisk — which uses SKILL.md name as the reported slug —
- * correctly resolves source as 'enterprise' even when dir_name ≠ slug.
+/** Collect every skill slug recorded across all manifest scopes, dir_name included.
+ * scanSkillsFromDisk uses the SKILL.md name as the reported slug, so the
+ * on-disk dir_name also has to resolve as 'enterprise' when it differs.
  */
-/** The skill and rule slugs a manifest records, skill dir names included. */
-interface ManifestSlugs {
-  skills: Set<string>;
-  rules: Set<string>;
-}
-
-function collectManifestSlugs(manifest: LocalAgentManifest): ManifestSlugs {
+function collectManifestSkillSlugs(manifest: LocalAgentManifest): Set<string> {
   const skills = new Set<string>();
-  const rules = new Set<string>();
 
   for (const scope of Object.values(manifest.scopes)) {
     for (const [slug, entry] of Object.entries(scope.skills ?? {})) {
@@ -2169,11 +2624,124 @@ function collectManifestSlugs(manifest: LocalAgentManifest): ManifestSlugs {
 
       if (entry.dir_name) skills.add(entry.dir_name);
     }
-
-    for (const slug of Object.keys(scope.rules ?? {})) rules.add(slug);
   }
 
-  return { skills, rules };
+  return skills;
+}
+
+/** The manifest scopes whose entries own a report scope; `instance` is the pre-2 user key. */
+function reportManifestScopes(
+  manifest: LocalAgentManifest,
+  scope: LocalAgentScope,
+  workspacePath?: string,
+): ManifestScope[] {
+  const keys = scope === 'project' ? [scopeKey('project', workspacePath)] : ['user', 'instance'];
+
+  return keys.flatMap((key) => manifest.scopes[key] ? [manifest.scopes[key]] : []);
+}
+
+/** Whether a manifest entry names this tool; an older entry records no tools, so its copy on disk decides. */
+function manifestEntryReachesTool(entry: ManifestResource, tool: string): boolean {
+  return entry.tools === undefined || entry.tools.length === 0
+    || entry.tools.some((name) => normalizeAgentType(name) === normalizeAgentType(tool));
+}
+
+async function fileHoldsBlock(file: string | null | undefined, start: string, end: string): Promise<boolean> {
+  if (!file) return false;
+  const content = await readFileSafe(file);
+
+  return content !== null && content.includes(start) && content.includes(end);
+}
+
+/** Whether this tool's user-scope file now holds the team-rules block the rules sync writes. */
+async function holdsInlineRulesBlock(tool: string, install: Install): Promise<boolean> {
+  const location = await inlineRulesLocationOf(tool, install);
+  const own = location === null ? null : ownOf(location);
+  const file = own?.kind === 'file' ? own.path : null;
+
+  // Hermes keeps its block under the legacy `rules` markers; every other
+  // inline tool uses the team-rules pair.
+  return await fileHoldsBlock(file, TEAMAI_TEAM_RULES_START, TEAMAI_TEAM_RULES_END)
+    || await fileHoldsBlock(file, TEAMAI_RULES_START, TEAMAI_RULES_END);
+}
+
+/** Whether this tool's instruction file now holds the claudemd block the prompt sync writes. */
+async function holdsPromptBlock(tool: string, install: Install): Promise<boolean> {
+  const own = ownOf(await locate(tool, 'blocks', install));
+
+  return await fileHoldsBlock(own?.kind === 'file' ? own.path : null, TEAMAI_CLAUDEMD_START, TEAMAI_CLAUDEMD_END);
+}
+
+async function collectReportedRules(input: {
+  manifest: LocalAgentManifest;
+  scope: LocalAgentScope;
+  workspacePath?: string;
+  tool: string;
+  install: Install;
+  diskRules: ReportedRule[];
+}): Promise<ReportedRule[]> {
+  const scopes = reportManifestScopes(input.manifest, input.scope, input.workspacePath);
+  const entries = new Map<string, ManifestResource>();
+
+  for (const scope of scopes) {
+    for (const [slug, entry] of Object.entries(scope.rules ?? {})) if (!entries.has(slug)) entries.set(slug, entry);
+  }
+
+  const rules = new Map<string, ReportedRule>();
+
+  for (const disk of input.diskRules) {
+    const entry = entries.get(disk.slug);
+    const owned = entry !== undefined && manifestEntryReachesTool(entry, input.tool);
+    rules.set(disk.slug, owned
+      ? { ...disk, version: entry.version, display_name: entry.display_name ?? disk.display_name, source: 'enterprise' }
+      : disk);
+  }
+
+  const inline = input.scope === 'user' && await holdsInlineRulesBlock(input.tool, input.install);
+
+  const runtime = input.scope === 'project'
+    && (getsRulesFromSessionHook(input.tool) || getsRulesFromExtension(input.tool));
+
+  if (inline || runtime) {
+    for (const [slug, entry] of entries) {
+      if (!manifestEntryReachesTool(entry, input.tool)) continue;
+
+      if (rules.has(slug)) continue;
+      rules.set(slug, {
+        slug,
+        version: entry.version,
+        display_name: entry.display_name ?? slug,
+        source: 'enterprise',
+        rule_type: 'rule',
+      });
+    }
+  }
+
+  let promptsHeld: boolean | undefined;
+  const holdsPrompt = async (): Promise<boolean> => (promptsHeld ??= await holdsPromptBlock(input.tool, input.install));
+
+  for (const scope of scopes) {
+    for (const [slug, entry] of Object.entries(scope.claudemd ?? {})) {
+      // A manifest rules entry names this slug's delivery as a rule; a disk file
+      // alone is the leftover a prompt replaces.
+      if (rules.get(slug)?.source === 'enterprise') continue;
+
+      const reached = entry.tools === undefined || entry.tools.length === 0
+        ? await holdsPrompt()
+        : manifestEntryReachesTool(entry, input.tool);
+
+      if (!reached) continue;
+      rules.set(slug, {
+        slug,
+        version: entry.version,
+        display_name: entry.display_name ?? slug,
+        source: 'enterprise',
+        rule_type: 'prompt',
+      });
+    }
+  }
+
+  return [...rules.values()].sort((a, b) => a.slug.localeCompare(b.slug));
 }
 
 /**
@@ -2183,8 +2751,10 @@ function collectManifestSlugs(manifest: LocalAgentManifest): ManifestSlugs {
  *
  * Results are scoped to the current `tool` so a report never leaks another
  * tool's MCP inventory. The manifest is keyed by the same key the installer
- * writes under (see `installMcpServer`): `tool` at user scope, `${tool}:project`
- * at project scope. `tool` is the raw hook-context value (not run through
+ * writes under (see `installMcpServer`): the key of the file the server lands
+ * in, `${tool}:project` for a tool with a project MCP file and `tool` for a tool
+ * that keeps every scope's servers in its user config (`mcpScopeFor`), as a pull
+ * keys it. `tool` is the raw hook-context value (not run through
  * normalizeAgentType), matching how the installer keys the manifest.
  */
 async function scanMcpFromManifest(
@@ -2208,10 +2778,15 @@ async function scanMcpFromManifest(
     manifest = (await readJson<ManagedMcpManifest>(managedMcpManifestPath(dataHome))) ?? {};
   }
 
-  const manifestKey = `${tool}${scope === 'project' ? ':project' : ''}`;
-  const records = manifest[manifestKey];
+  // The installer keys a record by where it writes, which for a tool with no project MCP file is the user config.
+  const manifestScope = mcpScopeFor(tool, scope);
+  const keys = [managedMcpManifestKey(tool, manifestScope === 'project')];
 
-  if (!Array.isArray(records)) return [];
+  // A workspace record written before that key followed the place is still this workspace's server.
+  if (manifestScope !== scope) keys.push(managedMcpManifestKey(tool, scope === 'project'));
+  const records = keys.flatMap((key) => manifest[key] ?? []);
+
+  if (records.length === 0) return [];
 
   const seen = new Set<string>();
   const results: ReportedResource[] = [];
@@ -2275,6 +2850,13 @@ const ClaudeCustomModelSettingsSchema = z.object({
 async function scanModelsFromDisk(tool: string, workspacePath?: string): Promise<ReportedModel[]> {
   const manifest = (await readJson<ModelConfigManifest>(getModelManifestPath())) ?? {};
   const agentKind = modelAgentKind(tool);
+
+  if (agentKind !== undefined && (agentKind === 'openclaw' || agentKind === 'hermes' || agentKind === 'dsh')) {
+    if (workspacePath) return [];
+    const record = manifest.deliveredModels?.[agentKind];
+
+    return record ? scanDeliveredModels(agentKind, record) : [];
+  }
 
   if (agentKind === 'codebuddy' || agentKind === 'workbuddy') {
     const scopeManifest = workspacePath ? manifest.workspaceModels?.[workspacePath] : manifest;
@@ -2439,7 +3021,7 @@ export type AgentIdentityPayload = { agent_type: string; local_agent_id: string;
  */
 type ReportedScopeResources = {
   skills?: ReportedResource[];
-  rules?: ReportedResource[];
+  rules?: ReportedRule[];
   mcps?: ReportedResource[];
   models?: ReportedModel[];
 };
@@ -2452,6 +3034,9 @@ export type ReportPayload = AgentIdentityPayload & {
   agent_version: string;
   host_name: string;
   os: string;
+  default_workspace?: string;
+  runtime_type?: 'hermes';
+  runtime_profile?: string;
   started_at?: string;
   last_status: string;
   user_level: { group_id: number | undefined } & ReportedScopeResources;
@@ -2476,9 +3061,275 @@ export function buildAgentIdentityPayload(
   };
 }
 
+const OpenclawAgentListSchema = z.array(z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+  workspace: z.string(),
+  isDefault: z.boolean().optional(),
+}));
+
+async function openclawDefaultWorkspace(): Promise<string> {
+  try {
+    // oxlint-disable-next-line teamai/launch-through-workflows -- This command reads the native roster without running an agent.
+    const listing = await probeBinary('openclaw', ['agents', 'list', '--json']);
+    const agents = OpenclawAgentListSchema.parse(parseJson(listing));
+    const defaults = agents.filter((agent) => agent.isDefault === true);
+    const main = agents[0];
+    const legacyMain = agents.length === 1 && main?.id === 'main' && main.isDefault === undefined ? main : undefined;
+    const selected = defaults.length === 1 ? defaults[0] : legacyMain;
+
+    if (!selected || !path.isAbsolute(selected.workspace)) return '';
+
+    // Match the recorded workspace identity without promoting an agent inside a checkout to its Git root.
+    const canonical = await fs.promises.realpath(selected.workspace);
+
+    return (await fs.promises.stat(canonical)).isDirectory() ? canonical : '';
+  } catch {
+    return '';
+  }
+}
+
+const HermesTerminalConfigSchema = z.object({
+  terminal: z.object({ backend: z.string().optional(), cwd: z.string().optional() }).optional(),
+});
+
+const IMATE_HERMES_WORKSPACE = '/data/projects';
+
+async function canonicalHermesA2aProfile(home = process.env.HERMES_HOME?.trim() || toolHome('hermes')): Promise<string | undefined> {
+  if (!A2aRuntimePathSchema.safeParse(home).success) return undefined;
+
+  try {
+    const profile = await fs.promises.realpath(home);
+
+    return A2aRuntimePathSchema.safeParse(profile).success && (await fs.promises.stat(profile)).isDirectory() ? profile : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveHermesA2aRuntime(
+  profile: string, bindings: LocalAgentConfig['workspaceBindings'], env = process.env,
+): Promise<HermesA2aRuntime | null | undefined> {
+  try {
+    const raw = await readFileSafe(getHermesConfigPath(profile));
+
+    if (raw === null) return undefined;
+    const { terminal } = HermesTerminalConfigSchema.parse(parseYaml(raw) ?? {});
+    const backend = env.TERMINAL_ENV?.trim() || terminal?.backend?.trim() || 'local';
+
+    if (backend !== 'local') return null;
+    const configuredCwd = terminal?.cwd?.trim();
+    const gatewayCwd = env.TERMINAL_CWD?.trim();
+    const binding = bindings[IMATE_HERMES_WORKSPACE];
+
+    // Hermes substitutes the Gateway user's home for an implicit terminal cwd.
+    const useImateWorkspace = profile === path.join(IMATE_HERMES_WORKSPACE, '.hermes')
+      && (!configuredCwd || terminal?.cwd === '.') && binding?.ideType === 'hermes' && binding.projectId > 0
+      && (!gatewayCwd || (path.isAbsolute(gatewayCwd) && await isUserHomeDir(gatewayCwd)));
+
+    const cwd = useImateWorkspace ? IMATE_HERMES_WORKSPACE : gatewayCwd || configuredCwd;
+
+    if (!cwd || !A2aRuntimePathSchema.safeParse(cwd).success) return null;
+
+    const workspace = await fs.promises.realpath(cwd).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+
+      throw error;
+    });
+
+    if (!workspace || (useImateWorkspace && workspace !== IMATE_HERMES_WORKSPACE)
+      || !(await fs.promises.stat(workspace)).isDirectory()) return null;
+
+    return HermesA2aRuntimeSchema.safeParse({ profile, workspace }).data ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
+const A2aWorkspaceBindingSchema = z.object({
+  id: z.number().int().positive(),
+  project_id: z.number().int().positive(),
+  workspace: z.string().min(1).max(512),
+  runtime_profile: A2aRuntimePathSchema.optional(),
+});
+
+async function reportA2aWorkspace(
+  config: LocalAgentConfig,
+  tag: string,
+  context: LocalAgentContext & { tool: A2aTool },
+  workspace: string,
+  instanceId: string,
+  bindingTaskId?: number,
+  hermesRuntime?: HermesA2aRuntime,
+): Promise<void> {
+  const body = await buildReportPayload(config, context, workspace || undefined);
+
+  if (context.tool === 'hermes') {
+    body.runtime_type = 'hermes';
+    body.default_workspace = workspace;
+    body.runtime_profile = hermesRuntime?.profile ?? '';
+  }
+
+  const response = await localAgentFetch<{ instance_id?: string }>(config, tag, 'report', {
+    method: 'POST', body: JSON.stringify({ ...body, a2a_binding_task_id: bindingTaskId }), redirect: 'error',
+  }, { tool: context.tool });
+
+  if (response?.instance_id !== instanceId) throw new Error(`${context.tool === 'openclaw' ? 'OpenClaw' : 'Hermes'} A2A report returned a different instance`);
+}
+
+async function readA2aControl(config: LocalAgentConfig, tag: string, identity: AgentIdentityPayload, tool: A2aTool) {
+  return localAgentFetch<{
+    ok?: boolean;
+    plugin_config_revision?: unknown;
+    a2a_workspace_binding?: unknown;
+  }>(config, tag, 'sync', {
+    method: 'POST',
+    body: JSON.stringify({ ...identity, status: 'running', a2a_control: true }),
+    redirect: 'error',
+  }, { redactResponseLog: true, tool });
+}
+
+/** One Gateway tick, independent of per-workspace/session enrollment. */
+async function runA2aControl(tool: A2aTool, refreshReport: boolean): Promise<boolean> {
+  const eligible = tool === 'openclaw' ? canRunOpenClawA2aControl : canRunHermesA2aControl;
+  const stored = await loadLocalAgentConfig({ dryRun: true, envFallback: false });
+
+  if (!stored || !eligible(stored)) return true;
+
+  if (!await acquireLocalAgentLock()) return false;
+
+  try {
+    const config = await loadLocalAgentConfig({ envFallback: false });
+
+    if (!config || !eligible(config)) return true;
+
+    const context = { tool };
+    const tag = localAgentTag(context);
+    const identity = buildAgentIdentityPayload(context);
+    const instanceId = deriveInstanceId(tool, identity.local_agent_id.toLowerCase());
+    let resolvedHermes: HermesA2aRuntime | null | undefined;
+
+    if (tool === 'hermes') {
+      const profile = await canonicalHermesA2aProfile();
+
+      if (!profile || !await isHermesA2aOwner(config.endpoint, profile)) return true;
+      resolvedHermes = await resolveHermesA2aRuntime(profile, config.workspaceBindings);
+    }
+
+    if (tool === 'hermes' && !resolvedHermes) {
+      if (resolvedHermes === undefined) return false;
+
+      try {
+        if (refreshReport) await reportA2aWorkspace(config, tag, context, '', instanceId);
+      } finally {
+        const slug = A2A_PLUGIN_PREFIX + a2aPluginScope(config.endpoint, instanceId);
+
+        await removeA2aPluginsBeforeHandoff(config, slug);
+      }
+
+      return true;
+    }
+
+    const hermesRuntime = resolvedHermes ?? undefined;
+    let workspace = hermesRuntime?.workspace ?? (refreshReport ? await openclawDefaultWorkspace() : undefined);
+
+    if (refreshReport && workspace) await reportA2aWorkspace(config, tag, context, workspace, instanceId, undefined, hermesRuntime);
+
+    let response = await readA2aControl(config, tag, identity, tool);
+
+    if (response?.ok !== true) return false;
+
+    const binding = A2aWorkspaceBindingSchema.safeParse(response.a2a_workspace_binding).data;
+
+    if (binding) {
+      workspace ??= await openclawDefaultWorkspace();
+
+      // Native discovery can transiently fail while the Gateway is changing.
+      if (!workspace) return false;
+
+      const { projected, error } = await prepareA2aWorkspaceBinding(config, binding, workspace, tool, hermesRuntime);
+
+      if (projected) {
+        // Let the server verify the intent is still current before changing
+        // local state. The acknowledgement attests that it reached disk.
+        await reportA2aWorkspace(projected, tag, context, workspace, instanceId, binding.id, hermesRuntime);
+
+        if (projected !== config) await saveLocalAgentConfig(projected);
+      }
+
+      await localAgentFetch(config, tag, 'ack', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: binding.id, type: 'bind_a2a_workspace', local_agent_id: identity.local_agent_id,
+          status: error ? 'failed' : 'success', error,
+        }),
+        redirect: 'error',
+      }, { tool });
+
+      // Read the revision created by a successful acknowledgement, since
+      // the previous revision could still be 'absent'.
+      if (!error) response = await readA2aControl(config, tag, identity, tool);
+    }
+
+    const revision = A2aPluginRevisionSchema.safeParse(response?.plugin_config_revision).data;
+
+    if (response?.ok === true && revision) await scheduleA2aPlugins(config, identity, revision, instanceId, hermesRuntime);
+
+    return response?.ok === true && (!refreshReport || Boolean(workspace));
+  } catch (error) {
+    const name = tool === 'openclaw' ? 'OpenClaw' : 'Hermes';
+    log.debug(`[local-agent] ${name} A2A control tick failed: ${messageOf(error)}`);
+
+    return false;
+  } finally {
+    await releaseLock(localAgentLockPath());
+  }
+}
+
+export async function runOpenClawA2aControl(refreshReport: boolean): Promise<boolean> {
+  return runA2aControl('openclaw', refreshReport);
+}
+
+export async function runHermesA2aControl(refreshReport: boolean): Promise<boolean> {
+  return runA2aControl('hermes', refreshReport);
+}
+
+async function prepareA2aWorkspaceBinding(
+  config: LocalAgentConfig,
+  binding: z.infer<typeof A2aWorkspaceBindingSchema>,
+  workspace: string,
+  tool: A2aTool,
+  hermesRuntime?: HermesA2aRuntime,
+): Promise<
+  { projected: LocalAgentConfig; error?: undefined }
+  | { projected?: undefined; error: 'default_workspace_changed' | 'workspace_binding_conflict' }
+> {
+  if (binding.workspace !== workspace || (hermesRuntime && binding.runtime_profile !== hermesRuntime.profile)) {
+    return { error: 'default_workspace_changed' };
+  }
+
+  const existing = config.workspaceBindings[workspace];
+  const checkout = await resolveWorkspacePath(workspace);
+  const checkoutBinding = checkout ? config.workspaceBindings[checkout] : undefined;
+  const conflictingProject = [existing, checkoutBinding].some((row) => row && row.projectId > 0 && row.projectId !== binding.project_id);
+
+  if (conflictingProject || (existing?.ideType && existing.ideType !== tool)) return { error: 'workspace_binding_conflict' };
+
+  if (existing?.projectId === binding.project_id && existing.ideType === tool) return { projected: config };
+
+  // The default agent executes in this physical directory even when it sits
+  // inside a checkout. Leave the checkout's general TeamAI binding as written.
+  const workspaceBinding: WorkspaceBinding = {
+    projectId: binding.project_id, ideType: tool, boundAt: new Date().toISOString(),
+    projectName: existing?.projectId === binding.project_id ? existing.projectName : undefined,
+  };
+
+  return { projected: { ...config, workspaceBindings: { ...config.workspaceBindings, [workspace]: workspaceBinding } } };
+}
+
 export async function buildReportPayload(
   config: LocalAgentConfig,
   context: LocalAgentContext,
+  a2aDefaultWorkspace?: string,
 ): Promise<ReportPayload> {
   const manifest = await loadManifest();
 
@@ -2488,7 +3339,7 @@ export async function buildReportPayload(
   // there are `enterprise`, the rest `local`.
   const tool = context.tool ?? 'workbuddy';
   const teamConfig = createLocalAgentTeamConfig(config.endpoint);
-  const manifestSlugs = collectManifestSlugs(manifest);
+  const manifestSkillSlugs = collectManifestSkillSlugs(manifest);
 
   // Resolve paths through the same user-scope seam the installers use: tools
   // that relocate their user customization root (copilot via $COPILOT_HOME) or
@@ -2496,28 +3347,66 @@ export async function buildReportPayload(
   // block. Reading the raw toolPaths map against $HOME would scan the project
   // layout under the wrong base — e.g. ~/.github/skills for copilot, a path
   // teamai never writes to — and silently report nothing.
-  const scanScope = async (workspacePath?: string): Promise<{ skills: ReportedResource[]; rules: ReportedResource[] }> => {
+  const scanScope = async (workspacePath?: string): Promise<{ skills: ReportedResource[]; rules: ReportedRule[] }> => {
     const scope: LocalAgentScope = workspacePath ? 'project' : 'user';
     const localConfig = await createResourceLocalConfig(config, scope, workspacePath ?? getUserHome(), workspacePath);
     const toolPath = scopedToolPaths(teamConfig, localConfig)[tool];
 
     if (!toolPath) return { skills: [], rules: [] };
     const install = installOf(teamConfig, localConfig);
-    const skillsDir = ownOf(await locate(tool, 'skills', install))?.path ?? null;
-    const skills = skillsDir === null ? [] : await scanSkillsFromDisk(skillsDir, manifestSlugs.skills);
+
+    const hermesA2aWorkspace = tool === 'hermes' && workspacePath !== undefined && workspacePath === a2aDefaultWorkspace;
+
+    // OpenClaw's default workspace may belong to a different native agent.
+    const skillsDir = tool === 'openclaw' && workspacePath
+      ? path.join(workspacePath, 'skills')
+      : hermesA2aWorkspace
+        ? path.join(workspacePath, '.agents', 'skills')
+        : ownOf(await locate(tool, 'skills', install))?.path ?? null;
+
+    const skills = skillsDir === null ? [] : await scanSkillsFromDisk(skillsDir, manifestSkillSlugs, hermesA2aWorkspace);
     const rulesDir = ownOf(await locate(tool, 'rules', install));
-    const rules = rulesDir?.kind === 'dir' ? await scanRulesFromDisk(rulesDir.path, manifestSlugs.rules) : [];
+    const diskRules = rulesDir?.kind === 'dir' ? await scanRulesFromDisk(rulesDir.path) : [];
+
+    const rules = await collectReportedRules({
+      manifest,
+      scope,
+      workspacePath,
+      tool,
+      install,
+      diskRules,
+    });
 
     return { skills, rules };
   };
 
-  const userScope = await scanScope();
+  const [userScope, defaultWorkspace, agentVersion] = await Promise.all([
+    scanScope(),
+    tool === 'openclaw' ? a2aDefaultWorkspace ?? openclawDefaultWorkspace() : a2aDefaultWorkspace,
+    getAgentVersion(tool),
+  ]);
 
   const userLevel: ReportPayload['user_level'] = { group_id: config.userGroupId };
 
   if (userScope.skills.length > 0) userLevel.skills = userScope.skills;
 
-  if (userScope.rules.length > 0) userLevel.rules = userScope.rules;
+  // Agent hooks live in the tool's user settings, so only the user scope
+  // reports them. The hook record tracks no version, so none is sent.
+  const userRules = new Map(userScope.rules.map((rule) => [rule.slug, rule]));
+
+  for (const [slug, record] of Object.entries(await loadAgentHookManifest())) {
+    // A manifest rule or prompt already names this slug's delivery; the hook
+    // record only replaces a disk file of that name.
+    if (userRules.get(slug)?.source === 'enterprise') continue;
+
+    if (normalizeAgentType(record.tool) !== normalizeAgentType(tool)) continue;
+    userRules.set(slug, { slug, display_name: slug, source: 'enterprise', rule_type: 'hook' });
+  }
+
+  if (userRules.size > 0) {
+    userLevel.rules = [...userRules.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+
   const userMcps = await scanMcpFromManifest('user', tool);
 
   if (userMcps.length > 0) userLevel.mcps = userMcps;
@@ -2529,25 +3418,28 @@ export async function buildReportPayload(
 
   const payload: ReportPayload = {
     ...buildAgentIdentityPayload(context, tool),
-    agent_version: await getAgentVersion(tool),
+    agent_version: agentVersion,
     host_name: os.hostname(),
     os: os.platform(),
     started_at: config.createdAt,
     last_status: context.status ?? 'running',
     // Instance-level skills/rules are a phase-1 legacy concept. They are
     // deliberately omitted (not sent as []): the server treats present arrays
-    // as a full-sync snapshot ("消失即删"), so an empty array would wipe any
+    // as a full-sync snapshot ("delete when absent"), so an empty array would wipe any
     // instance-level resources. Omitting the field leaves them untouched.
     user_level: userLevel,
   };
 
-  const currentPath = await resolveWorkspacePath(context.cwd);
+  if (defaultWorkspace !== undefined) payload.default_workspace = defaultWorkspace;
+  const currentPath = a2aDefaultWorkspace ?? await resolveAgentWorkspacePath(config, tool, context.cwd);
   const currentTool = normalizeAgentType(tool);
-  const targetPaths = selectToolWorkspaces(config, currentPath, currentTool);
+  const targetPaths = new Set(selectToolWorkspaces(config, currentPath, currentTool));
 
-  if (targetPaths.length > 0) {
+  if (defaultWorkspace && (a2aDefaultWorkspace || canRunOpenClawA2aControl(config))) targetPaths.add(defaultWorkspace);
+
+  if (targetPaths.size > 0) {
     const workspaceResults = await Promise.all(
-      targetPaths.map(async (wsPath) => {
+      Array.from(targetPaths, async (wsPath) => {
         const wsScope = await scanScope(wsPath);
         const wsBinding = config.workspaceBindings[wsPath];
 
@@ -2555,10 +3447,12 @@ export async function buildReportPayload(
           path: wsPath,
           name: path.basename(wsPath),
           ide_type: currentTool,
-          project_id: wsBinding?.projectId,
+          project_id: !wsBinding?.ideType || wsBinding.ideType === currentTool ? wsBinding?.projectId : undefined,
         };
 
-        if (wsScope.skills.length > 0) workspace.skills = wsScope.skills;
+        if (wsScope.skills.length > 0 || currentTool === 'openclaw' || (currentTool === 'hermes' && wsPath === a2aDefaultWorkspace)) {
+          workspace.skills = wsScope.skills;
+        }
 
         if (wsScope.rules.length > 0) workspace.rules = wsScope.rules;
         const wsMcps = await scanMcpFromManifest('project', tool, wsPath);
@@ -2587,7 +3481,7 @@ export async function buildSyncPayload(
     status: context.status ?? 'running',
   };
 
-  const currentPath = await resolveWorkspacePath(context.cwd);
+  const currentPath = await resolveAgentWorkspacePath(config, context.tool, context.cwd);
   const currentTool = normalizeAgentType(context.tool ?? 'workbuddy');
   const targetPaths = selectToolWorkspaces(config, currentPath, currentTool);
 
@@ -2772,7 +3666,7 @@ async function downloadResource(downloadUrl: string): Promise<string> {
 const ZIP_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
 
 async function isZipFile(filePath: string): Promise<boolean> {
-  const fd = await fs.promises.open(filePath, 'r');
+  const fd = await openRegularFile(filePath);
 
   try {
     const buf = Buffer.alloc(4);
@@ -2986,7 +3880,7 @@ async function installDownloadedResource(input: {
         : []);
 
       await remove(dest);
-      await fse.copy(skillRoot, dest, { overwrite: true });
+      await copyRegularTree(skillRoot, dest);
       const fm = await readFrontmatter(path.join(dest, 'SKILL.md'));
       displayName = fm.name ?? displayName;
       await handler.pullItem(item, teamConfig, localConfig);
@@ -3008,7 +3902,7 @@ async function installDownloadedResource(input: {
         : []);
 
       await fse.ensureDir(path.dirname(dest));
-      await fse.copyFile(ruleFile, dest);
+      await copyRegularFile(ruleFile, dest);
       // Every rule in the cache reaches this tool; one whose copy here is the
       // member's is left out, as the installed one would be (#915).
       const scope = getManifestScope(await loadManifest(), input.scope, input.workspacePath);
@@ -3030,7 +3924,7 @@ async function installDownloadedResource(input: {
       const dest = path.join(repoPath, 'claudemd', `${input.slug}.md`);
       await fse.ensureDir(path.dirname(dest));
       const previous = await readFileSafe(dest);
-      await fse.copyFile(mdFile, dest);
+      await copyRegularFile(mdFile, dest);
 
       try {
         reachedPrompts = await syncClaudemd(teamConfig, localConfig, repoPath, input.workspacePath, fullTeamConfig);
@@ -3532,7 +4426,7 @@ export async function localAgentInstructionText(cwd: string, tool = ''): Promise
   if (!config.workspaceBindings[workspacePath]) {
     const anchors = await resolveAnchors(cwd);
 
-    if (!(anchors && config.workspaceBindings[anchors.projectAnchor]) && !await deliveredToWorkspace(workspacePath)) return '';
+    if (!(anchors && config.workspaceBindings[anchors.repoAnchor]) && !await deliveredToWorkspace(workspacePath)) return '';
   }
 
   const native = await nativeProjectInstructions(tool, workspacePath);
@@ -3596,8 +4490,8 @@ async function syncClaudemd(
     const unreadable = sentWorkspace === null ? unreadableConfigOf(location) : undefined;
 
     if (unreadable !== undefined) {
-      const problem = `teamai cannot read ${unreadable.file} as plain JSON, so it cannot tell which workspace ${tool} reads, `
-        + 'and writes no instructions there. Make that file plain JSON (no comments or trailing commas), then retry.';
+      const problem = `${unreadable.file} does not parse as JSON or JSON5, so teamai cannot tell which workspace ${tool} reads, `
+        + 'and writes no instructions there. Fix that file, then retry.';
 
       log.warn(problem);
       skipped.push(problem);
@@ -3749,7 +4643,7 @@ async function hookDeliveryProblem(
   const parts = [block ? instructionHookText({ claudemd: block }, false) : ''];
   const { loadTeamConfig, resolveConfigForDir } = await import('./config.js');
   const memberConfig = localConfig.projectRoot ? await resolveConfigForDir(localConfig.projectRoot) : null;
-  const memberTeam = memberConfig ? await loadTeamConfig(memberConfig.repo.localPath) : null;
+  const memberTeam = memberConfig ? await loadTeamConfig(memberConfig.repo.localPath, memberConfig) : null;
 
   if (memberConfig && memberTeam) parts.unshift(await instructionHookTextFor(memberTeam, memberConfig, tool));
   const length = parts.filter(Boolean).join('\n\n').length;
@@ -3855,9 +4749,13 @@ function parseDeliveredModels(raw: string | undefined): DeliveredModels {
       name: requireModelString(input.name, 'name'),
       base_url: requireModelString(input.base_url, 'base_url'),
       api_key: requireModelString(input.api_key, 'api_key'),
-      max_tokens: optionalPositiveInteger(input.max_tokens, 'max_tokens') ?? DEFAULT_MAX_TOKENS,
+      max_tokens: optionalPositiveInteger(input.max_tokens, 'max_tokens'),
       context_window: optionalPositiveInteger(input.context_window, 'context_window'),
     };
+
+    if (input.input_types !== undefined) {
+      model.input_types = z.array(z.string()).parse(input.input_types);
+    }
 
     let parsedUrl: URL;
 
@@ -3901,7 +4799,7 @@ function buddyModelEntry(model: DeliveredModel): BuddyModelEntry {
 
   if (model.context_window !== undefined) limits.maxInputTokens = model.context_window;
 
-  if (model.max_tokens !== undefined) limits.maxOutputTokens = model.max_tokens;
+  limits.maxOutputTokens = model.max_tokens ?? DEFAULT_MAX_TOKENS;
 
   return {
     id: model.model_id,
@@ -4047,7 +4945,7 @@ export async function localAgentCheckouts(): Promise<string[]> {
 
   for (const workspace of workspaces) {
     const checkout = await pathExists(path.join(workspace, '.git')) ? workspace
-      : await checkoutForProjectAnchor(workspace);
+      : await checkoutForRepoAnchor(workspace);
 
     if (!checkout) {
       if (!await gitCommonDir(workspace)) roots.add(workspace);
@@ -4475,10 +5373,14 @@ async function applyModelConfig(
     throw new Error(`apply_model_config: unsupported agent "${context.tool ?? ''}"`);
   }
 
-  const scope = normalizeScope(command.scope);
+  // OpenClaw, Hermes and DSH read delivered models only in their home config,
+  // so a workspace command writes that file, as their skills already land where
+  // the tool reads them. No project scope to honour, nothing to refuse.
+  const scope = agentKind === 'openclaw' || agentKind === 'hermes' || agentKind === 'dsh'
+    ? 'user' : normalizeScope(command.scope);
 
   const workspacePath = scope === 'project'
-    ? await resolveWorkspacePath(command.workspace_path ?? context.cwd)
+    ? await resolveAgentWorkspacePath(config, context.tool, command.workspace_path ?? context.cwd)
     : undefined;
 
   if (scope === 'project' && !workspacePath) {
@@ -4493,6 +5395,33 @@ async function applyModelConfig(
 
   if (agentKind === 'claude' && workspacePath) {
     throw new Error('apply_model_config: workspace scope is unsupported for claude');
+  }
+
+  // The record is saved through `commit`, after the writes land: a failed record write rolls the files back instead
+  // of leaving the member with models the manifest does not know teamai delivered.
+  const saveDelivered = (kind: 'openclaw' | 'hermes' | 'dsh') => async (record: ModelDeliveryRecord): Promise<void> => {
+    await writeJsonAtomic(getModelManifestPath(), {
+      ...manifest,
+      deliveredModels: { ...manifest.deliveredModels, [kind]: record },
+    });
+  };
+
+  if (agentKind === 'openclaw') {
+    await reconcileOpenclawModels(models, fullSnapshot, manifest.deliveredModels?.openclaw, toolHome('openclaw'), saveDelivered('openclaw'));
+
+    return;
+  }
+
+  if (agentKind === 'hermes') {
+    await reconcileHermesModels(models, fullSnapshot, manifest.deliveredModels?.hermes, toolHome('hermes'), saveDelivered('hermes'));
+
+    return;
+  }
+
+  if (agentKind === 'dsh') {
+    await reconcileDshModels(models, fullSnapshot, manifest.deliveredModels?.dsh, toolHome('dsh'), saveDelivered('dsh'));
+
+    return;
   }
 
   if (!workspacePath) {
@@ -4712,6 +5641,8 @@ async function runHookRuleCommand(
   if (!slug) {
     throw new Error(`${command.type}: missing slug`);
   }
+
+  assertSafeResourceName(slug);
 
   const manifest = await loadAgentHookManifest();
 
@@ -4948,6 +5879,10 @@ async function installMcpServer(
     throw new Error(`install_mcp: tool "${tool}" has no known MCP format`);
   }
 
+  const nameProblem = serverNameProblem(format, slug);
+
+  if (nameProblem) throw new Error(`install_mcp: ${nameProblem}`);
+
   if (!supportsTransport(format, def.transport)) {
     throw new Error(`install_mcp: tool "${tool}" does not support ${def.transport} transport`);
   }
@@ -4969,26 +5904,54 @@ async function installMcpServer(
   const { resolveDataHomeForScope } = await import('./config.js');
   const dataHome = await resolveDataHomeForScope(projectScope ? 'project' : 'user', projectScope ? workspacePath : undefined);
   const { manifestPath, manifest, save } = await loadLocalAgentMcpManifest(localConfig, dataHome);
-  const manifestKey = active ? mcpManifestKey(active) : managedMcpManifestKey(tool, projectScope);
+  // The key of the place the server lands in, as a pull records it (`mcpManifestKey`): a tool with no project MCP file
+  // writes into its user config, so its record is the user key in this workspace's manifest, and every reader of that
+  // record (`uninstall --force`, the report) looks under the same key.
+  const manifestKey = mcpManifestKey(active ?? place);
+
+  // A tool with no project MCP file writes a workspace's server into its user config (`mcpScopeFor`): that one file
+  // holds every scope's entry, so a record of any scope or workspace owns it. Read them all, so re-delivering a
+  // server another workspace pulled finds its owner instead of refusing teamai's own entry.
+  const fallbackTool = mcpScopeFor(tool, 'project') === 'user';
+
   // Only records of this file: a server an earlier install left in a file CodeBuddy no longer reads moves below.
-  // By real path, as reconciliation compares them: a lookup file linked to another is that file.
-  const records = manifest[manifestKey] ?? [];
+  // By real path, as reconciliation compares them: a lookup file linked to another is that file. A workspace pull
+  // records the same server under the plain key, so that key owns it too.
+  const plainKey = managedMcpManifestKey(tool, false);
+  // A shared-home workspace record keyed `tool:project` can name this user config: the key this command wrote before it
+  // followed the place. Read it too, so its server is recognised as teamai's own.
+  const legacyProjectKey = managedMcpManifestKey(tool, true);
+  const keys = new Set([manifestKey, plainKey, ...(fallbackTool && projectScope ? [legacyProjectKey] : [])]);
+  const records = [...keys].flatMap((key) => manifest[key] ?? []);
+
+  // Every other scope's record for this file counts too, even under a name this scope also records: after an entry
+  // changed in one scope, the other scope's record may be the one that matches what is installed.
+  const elsewhere = fallbackTool
+    ? await mcpOwnersOf({ ...place, tool, file: targetFile, mappedFile }, new Set([manifestPath]))
+    : { owners: [], unreadable: [] };
+
+  const candidates = [...records, ...elsewhere.owners.map(({ record: owned }) => owned)];
   // A local scope's record that notes no file is in that scope, not in a file the project's place names.
   const recordedIn = active?.projectKey === undefined ? place : active;
-  const recordedTargets = new Map(await Promise.all(records.map(async (record) => [record, await recordedMcpTarget(recordedIn, record)] as const)));
+  const recordedTargets = new Map(await Promise.all(candidates.map(async (record) => [record, await recordedMcpTarget(recordedIn, record)] as const)));
 
-  const inTarget = await Promise.all(records.map(async (r: ManagedMcpRecord) => {
+  const inTarget = await Promise.all(candidates.map(async (r: ManagedMcpRecord) => {
     const recorded = recordedTargets.get(r);
 
     return recorded === undefined ? sameMcpFile(fileOf(r), targetFile) : sameMcpPlace(recorded, { ...recordedIn, file: targetFile });
   }));
 
-  const owned = records.filter((_, i) => inTarget[i]);
+  const owned = candidates.filter((_, i) => inTarget[i]);
   const ownedNames = new Set(owned.map((r: ManagedMcpRecord) => r.name));
   const otherKey = other ? mcpManifestKey(other) : undefined;
 
-  const movedFrom = records.find((r: ManagedMcpRecord, i) => r.name === slug && !inTarget[i])
+  const movedFrom = candidates.find((r: ManagedMcpRecord, i) => r.name === slug && !inTarget[i])
     ?? (otherKey ? manifest[otherKey]?.find((r) => r.name === slug) : undefined);
+
+  // A record that does not parse may name the entry already there: incomplete ownership never makes it teamai's to
+  // overwrite (`mcpOwnersOf`).
+  const unreadableRecord = elsewhere.unreadable.length === 0 ? ''
+    : '; an ownership record could not be read, so repair it if that server is teamai\'s';
 
   if (format === 'codex') {
     const block = renderCodexBlock(def);
@@ -4997,7 +5960,7 @@ async function installMcpServer(
     const present = new Set(codexServerNames(source));
 
     if (present.has(slug) && !ownedNames.has(slug)) {
-      throw new Error(`install_mcp: server "${slug}" exists in ${tool} config and is not managed by teamai`);
+      throw new Error(`install_mcp: server "${slug}" exists in ${tool} config and is not managed by teamai${unreadableRecord}`);
     }
 
     updateManifestRecord(manifest, manifestKey, { name: slug, hash, file: targetFile });
@@ -5010,14 +5973,14 @@ async function installMcpServer(
     const hash = entryHash(entry);
     const valueHash = format === 'muse' ? museEntryHash(entry) : undefined;
     const allowBare = format === 'copilot' && projectScope;
-    const doc = await readJsonDoc(targetFile, serverKey, allowBare, active?.projectKey);
+    const doc = await readJsonDoc(targetFile, serverKey, { allowBare, projectKey: active?.projectKey, syntax: (active ?? place).syntax, format });
 
     if (!doc) {
       throw new Error(`install_mcp: cannot parse ${targetFile}`);
     }
 
     if (doc.servers[slug] !== undefined && !ownsJsonMcpEntry(doc, slug, owned, allowBare)) {
-      throw new Error(`install_mcp: server "${slug}" exists in ${tool} config${active?.projectKey ? ` (${target})` : ''} and is not managed by teamai`);
+      throw new Error(`install_mcp: server "${slug}" exists in ${tool} config${active?.projectKey ? ` (${target})` : ''} and is not managed by teamai${unreadableRecord}`);
     }
 
     // The copy a bare install left before another tool added the key would keep the old value beside this one (#882).
@@ -5028,7 +5991,6 @@ async function installMcpServer(
     const credential = projectScope && !active?.projectKey && await keepCredentialOutOfGit({ ...localConfig, dataHome }, tool, slug, targetFile, entry, true);
     // A record of this server in the file CodeBuddy no longer reads is existing ownership too (#993).
     const previousRecord = owned.find((record) => record.name === slug) ?? movedFrom;
-    const previousData = previousRecord ? structuredClone(doc.data) : undefined;
 
     const ownership = (bare?: boolean): ManagedMcpRecord => {
       const record: ManagedMcpRecord = { name: slug, hash };
@@ -5070,9 +6032,9 @@ async function installMcpServer(
       try {
         await save();
       } catch (error) {
-        if (previousData) {
+        if (previousRecord) {
           try {
-            await writeMcpJson(targetFile, previousData);
+            await restoreMcpDoc(targetFile, doc);
           } catch (restoreError) {
             throw new Error(
               `install_mcp: ownership write failed (${error instanceof Error ? error.message : String(error)}), and restoring ${targetFile} failed `
@@ -5117,12 +6079,12 @@ async function installMcpServer(
  * where. Whether it took it out.
  */
 async function removeMovedMcpEntry(
-  from: Pick<McpTarget, 'file' | 'projectKey'>, serverKey: McpKey, slug: string, target: string, recordedHash: string,
+  from: Pick<McpTarget, 'file' | 'projectKey' | 'syntax' | 'format'>, serverKey: McpKey, slug: string, target: string, recordedHash: string,
 ): Promise<boolean> {
   const file = describeMcpLocation(from);
 
   try {
-    const doc = await readJsonDoc(from.file, serverKey, false, from.projectKey);
+    const doc = await readJsonDoc(from.file, serverKey, { projectKey: from.projectKey, syntax: from.syntax, format: from.format });
 
     if (!doc) throw new Error('it does not parse');
 
@@ -5188,6 +6150,20 @@ async function keepCredentialOutOfGit(
   return true;
 }
 
+/**
+ * The records a scope other than the one uninstalling still gives `slug` in `file`, and the records that could not
+ * be read. The three tools keep every scope's servers in one config, so a user-scope uninstall must leave an entry a
+ * workspace still delivers, and the other way round; only the uninstalling scope's record goes.
+ */
+async function ownersInOtherScopes(
+  tool: string, file: string, slug: string, ownManifestPath: string,
+): Promise<McpOwners> {
+  // No unmoved file here: a record that names none is for the file this uninstall names.
+  const { owners, unreadable } = await mcpOwnersOf({ tool, file }, new Set([ownManifestPath]));
+
+  return { owners: owners.filter(({ record }) => record.name === slug), unreadable };
+}
+
 async function uninstallMcpServer(
   config: LocalAgentConfig,
   tool: string,
@@ -5206,31 +6182,65 @@ async function uninstallMcpServer(
   const format = mcpFormatOf(tool);
 
   if (!format) return;
+  // OpenClaw, Hermes and DSH keep every scope's servers in one user config (`mcpScopeFor`).
+  const sharedHome = mcpScopeFor(tool, 'project') === 'user';
 
   const { resolveDataHomeForScope } = await import('./config.js');
   const dataHome = await resolveDataHomeForScope(projectScope ? 'project' : 'user', projectScope ? workspacePath : undefined);
   const { manifestPath, manifest, save } = await loadLocalAgentMcpManifest(localConfig, dataHome);
+
   // Claude's and CodeBuddy's may be in the tool's local scope or in the project's file, whichever the git exclude
   // flag picked when it was installed (#915): taken out wherever a record places it.
   const places = projectScope && workspacePath ? await workspaceMcpLocations(config, localConfig, tool, workspacePath) : null;
+  const here = { manifest, save, manifestPath };
 
-  const locations: Array<{ manifestKey: string; file?: string; projectKey?: string }> = places
-    ? [places.local, places.tree].map((loc) => ({ manifestKey: mcpManifestKey(loc), file: loc.file, projectKey: loc.projectKey }))
-    : [{ manifestKey: managedMcpManifestKey(tool, projectScope) }];
+  // Only this scope's records go: the other scope's are consulted for ownership, never removed here. The key is the
+  // place's own, as the installer writes it; a workspace record written before it followed the place is read too.
+  const locations: Array<{ manifestKey: string; file?: string; projectKey?: string; source: typeof here }> = places
+    ? [places.local, places.tree].map((loc) => ({ manifestKey: mcpManifestKey(loc), file: loc.file, projectKey: loc.projectKey, source: here }))
+    : [
+      { manifestKey: mcpManifestKey(place), source: here },
+      ...(projectScope && mcpManifestKey(place) !== managedMcpManifestKey(tool, true)
+        ? [{ manifestKey: managedMcpManifestKey(tool, true), source: here }] : []),
+    ];
 
-  for (const { manifestKey, file, projectKey } of locations) {
-    const owned = manifest[manifestKey] ?? [];
+  for (const { manifestKey, file, projectKey, source: owner } of locations) {
+    const owned = owner.manifest[manifestKey] ?? [];
 
     if (!owned.some((r: ManagedMcpRecord) => r.name === slug)) continue;
     // A server is in the file its record names (#993), even one a home move left; an older record names none.
-    const record = owned.find((r) => r.name === slug);
-    const recorded = record ? await recordedMcpTarget(place, record) : place;
-    const targetFile = record?.file ?? file ?? recorded.file;
+    const held = owned.find((r) => r.name === slug);
+    const recorded = held ? await recordedMcpTarget(place, held) : place;
+    const targetFile = held?.file ?? file ?? recorded.file;
     const where = describeMcpLocation({ file: targetFile, projectKey });
 
     let restoreConfig: (() => Promise<void>) | undefined;
+    // Another live scope still delivers this server: its entry stays, and only this scope's record goes.
+    const other = await ownersInOtherScopes(tool, targetFile, slug, manifestPath);
+    // A record that could not be read may own it too: the entry stays, and so does this scope's record.
+    const shared = other.unreadable.length > 0 || other.owners.length > 0;
+    // The entry the other owner keeps, as it now is: their record must not read it as a change a member made later.
+    let keptHash: string | undefined;
 
-    if (format === 'codex') {
+    if (shared && other.owners.length === 0) {
+      throw new Error(`uninstall_mcp: kept "${slug}" in ${where}: the MCP ownership record ${other.unreadable.join(', ')} `
+        + 'could not be read, so another scope may still deliver it; fix or remove it, then run this again.');
+    }
+
+    if (shared) {
+      // Nothing to write: the record below is all this scope gives up. The entry stays for its other owner.
+      if (format === 'codex') {
+        const block = codexBlockIn((await readFileIfExists(targetFile)) ?? '', slug);
+
+        if (block !== null) keptHash = entryHash(block);
+      } else {
+        const doc = await readJsonDoc(targetFile, mcpKeyOf(recorded), {
+          allowBare: format === 'copilot' && projectScope, projectKey, syntax: recorded.syntax, format,
+        });
+
+        if (doc?.servers[slug] !== undefined) keptHash = entryHash(doc.servers[slug]);
+      }
+    } else if (format === 'codex') {
       const source = (await readFileIfExists(targetFile)) ?? '';
       const next = spliceCodexBlock(source, slug, null);
 
@@ -5241,30 +6251,56 @@ async function uninstallMcpServer(
     } else {
       const serverKey = mcpKeyOf(recorded);
       const allowBare = format === 'copilot' && projectScope;
-      const doc = await readJsonDoc(targetFile, serverKey, allowBare, projectKey);
+      const doc = await readJsonDoc(targetFile, serverKey, { allowBare, projectKey, syntax: recorded.syntax, format });
 
       if (!doc) throw new Error(`uninstall_mcp: cannot parse ${targetFile}. Ownership was kept; repair the config and uninstall the server again.`);
       // Also a bare entry another tool's mcpServers now sits beside (#882).
       const bareCopy = isTeamaiBareCopy(doc, slug, owned);
       const ownsEntry = ownsJsonMcpEntry(doc, slug, owned, allowBare);
+      // The three shared-home tools keep every scope's servers in one user config, so an entry there outlives this
+      // scope's record: one a member changed since teamai wrote it is theirs, as a pull leaves it (#993). The other
+      // tools' uninstall rule is as it was; a pull's edit check is reconcile's (`applyJson`).
+      const entry = doc.servers[slug];
+      const entryHashNow = entry === undefined ? undefined : entryHash(entry);
+      const written = owned.some((r) => r.name === slug && r.hash === entryHashNow);
+
+      if (sharedHome && ownsEntry && entry !== undefined && !written) {
+        log.warn(`Kept MCP server ${slug} in ${describeMcpLocation({ file: targetFile, projectKey })}: you changed it since teamai wrote it. `
+          + 'Remove it there when you no longer need it.');
+        // Its record stays too: teamai still owns the entry the record names, for a later uninstall of the edit.
+        continue;
+      }
 
       if ((ownsEntry && doc.servers[slug] !== undefined) || bareCopy) {
-        const previousData = structuredClone(doc.data);
-
         if (ownsEntry) delete doc.servers[slug];
 
         if (bareCopy) delete doc.data[slug];
         await writeJsonDoc(targetFile, serverKey, doc);
-        restoreConfig = () => writeMcpJson(targetFile, previousData);
+        restoreConfig = () => restoreMcpDoc(targetFile, doc);
       }
     }
 
-    manifest[manifestKey] = owned.filter((r: ManagedMcpRecord) => r.name !== slug);
+    // The other owners take the entry as it now is while this scope's record still proves teamai wrote it: once it is
+    // gone, nothing here shows the entry is not a member's. A write that fails keeps the record, so a later uninstall
+    // retries instead of leaving the other scope reading the entry as an edit.
+    if (keptHash !== undefined) {
+      try {
+        await adoptMcpEntriesForOwners(other.owners, new Map([[slug, keptHash]]), owned);
+      } catch (error) {
+        throw new Error(
+          `uninstall_mcp: kept "${slug}" for the scope that still records it, but could not update that record: ${messageOf(error)}. `
+          + 'This scope\'s record is kept; run the uninstall again.',
+          { cause: error },
+        );
+      }
+    }
 
-    if (manifest[manifestKey].length === 0) delete manifest[manifestKey];
+    owner.manifest[manifestKey] = owned.filter((r: ManagedMcpRecord) => r.name !== slug);
+
+    if (owner.manifest[manifestKey].length === 0) delete owner.manifest[manifestKey];
 
     try {
-      await save();
+      await owner.save();
     } catch (error) {
       if (restoreConfig) {
         try {
@@ -5272,7 +6308,7 @@ async function uninstallMcpServer(
         } catch (restoreError) {
           throw new Error(
             `uninstall_mcp: ownership write failed (${error instanceof Error ? error.message : String(error)}), and restoring ${where} failed `
-            + `(${restoreError instanceof Error ? restoreError.message : String(restoreError)}). The config may not match ${manifestPath}. Repair the config and ownership record after fixing both write errors, then uninstall the server again.`,
+            + `(${restoreError instanceof Error ? restoreError.message : String(restoreError)}). The config may not match ${owner.manifestPath}. Repair the config and ownership record after fixing both write errors, then uninstall the server again.`,
             { cause: restoreError },
           );
         }
@@ -5307,18 +6343,22 @@ async function runMcpCommand(
   const scope = normalizeScope(command.scope);
 
   const workspacePath = scope === 'project'
-    ? await resolveWorkspacePath(command.workspace_path ?? context.cwd)
+    ? await resolveAgentWorkspacePath(config, tool, command.workspace_path ?? context.cwd)
     : undefined;
 
   if (scope === 'project' && !workspacePath) {
     throw new Error(`${command.type}: workspace command is missing workspace_path`);
   }
 
+  // A tool with no project MCP file takes a workspace's server in its user
+  // config, as its skills already land in the one place it reads. The command
+  // keeps its scope: the server's file is the user one (`locate` writes there),
+  // while its ownership record stays the workspace's, as every other tool's.
   if (command.type === 'install_mcp') {
-    return installMcpServer(config, command, tool, slug, scope, workspacePath);
+    return withMcpLock(() => installMcpServer(config, command, tool, slug, scope, workspacePath));
   }
 
-  await uninstallMcpServer(config, tool, slug, scope, workspacePath);
+  await withMcpLock(() => uninstallMcpServer(config, tool, slug, scope, workspacePath));
 
   return command.version;
 }
@@ -5358,7 +6398,7 @@ async function executeCommand(
   const scope = normalizeScope(command.scope);
 
   const workspacePath = scope === 'project'
-    ? await resolveWorkspacePath(command.workspace_path ?? context.cwd)
+    ? await resolveAgentWorkspacePath(config, context.tool, command.workspace_path ?? context.cwd)
     : undefined;
 
   if (scope === 'project' && !workspacePath) {
@@ -5463,7 +6503,7 @@ async function syncLocalAgent(context: LocalAgentContext): Promise<boolean> {
   // its main checkout's entry, and a workspace an earlier release delivered to
   // is enrolled. A session outside any workspace (HOME, a task dir) runs user
   // scope.
-  const currentPath = await resolveWorkspacePath(context.cwd);
+  const currentPath = await resolveAgentWorkspacePath(config, context.tool, context.cwd);
 
   if (currentPath && !await enrollWorkspace(config, context.cwd, currentPath)) {
     log.debug(`[local-agent] workspace not enrolled, skipping: ${currentPath}`);
@@ -5526,14 +6566,18 @@ async function syncLocalAgent(context: LocalAgentContext): Promise<boolean> {
 
   let changedProjectCopies = false;
   const tool = context.tool ?? 'workbuddy';
+  let reportedInstanceId: string | undefined;
 
   try {
     if (!skipReport) {
       const reportPayload = await buildReportPayload(config, context);
-      await localAgentFetch(config, tag, 'report', {
+
+      const report = await localAgentFetch<{ instance_id?: string }>(config, tag, 'report', {
         method: 'POST',
         body: JSON.stringify(reportPayload),
       }, { tool });
+
+      reportedInstanceId = report?.instance_id;
       log.debug(`${tag} report OK`);
     }
 
@@ -5543,6 +6587,7 @@ async function syncLocalAgent(context: LocalAgentContext): Promise<boolean> {
       ok?: boolean;
       cmds?: LocalAgentCommand[];
       commands?: LocalAgentCommand[];
+      plugin_config_revision?: unknown;
     }>(
       config,
       tag,
@@ -5550,6 +6595,10 @@ async function syncLocalAgent(context: LocalAgentContext): Promise<boolean> {
       { method: 'POST', body: JSON.stringify(syncPayload) },
       { redactResponseLog: true, tool },
     );
+
+    const a2aRevision = A2aPluginRevisionSchema.safeParse(syncResponse.plugin_config_revision).data;
+
+    if (!skipReport && a2aRevision) await scheduleA2aPlugins(config, syncPayload, a2aRevision, reportedInstanceId);
 
     // Prefer the unified cmds[] (source of truth). Fall back to the legacy
     // commands[] for older backends that do not yet emit cmds. An empty cmds[]
@@ -5589,7 +6638,7 @@ async function syncLocalAgent(context: LocalAgentContext): Promise<boolean> {
   // one that removed teamai's servers and records leaves nothing to list, and one that failed or kept the
   // shared files (another agent remains) leaves what still needs keeping out of git.
   await moveAgentHooksToBridge(config);
-  await protectWorkspaceMcpConfigs(config, context.cwd);
+  await protectWorkspaceMcpConfigs(config, currentPath);
   await keepLocalAgentGitExclude(config, context.event?.type === 'session_start' || changedProjectCopies);
 
   return true;
@@ -5602,14 +6651,12 @@ async function syncLocalAgent(context: LocalAgentContext): Promise<boolean> {
  * already in place. The workspace and its files resolve as `install_mcp`
  * resolves them.
  */
-async function protectWorkspaceMcpConfigs(config: LocalAgentConfig, cwd?: string): Promise<void> {
-  const workspacePath = await resolveWorkspacePath(cwd);
-
+async function protectWorkspaceMcpConfigs(config: LocalAgentConfig, workspacePath?: string): Promise<void> {
   if (!workspacePath) return;
-  // First, what an earlier install left in a file the tool no longer gets it from (#915).
-  await moveWorkspaceMcpServers(config, workspacePath);
 
   try {
+    // First, what an earlier install left in a file the tool no longer gets it from (#915).
+    await withMcpLock(() => moveWorkspaceMcpServers(config, workspacePath));
     const { resolveDataHomeForScope } = await import('./config.js');
     const dataHome = await resolveDataHomeForScope('project', workspacePath);
     const localConfig = await createResourceLocalConfig(config, 'project', getUserHome(), workspacePath);
@@ -5679,8 +6726,8 @@ async function moveToLocalScope(
   if (records.length === 0 || tree.format === 'codex') return;
   const serverKey = mcpKeyOf(tree);
   const there = describeMcpLocation(local);
-  const from = await readJsonDoc(tree.file, serverKey);
-  const to = await readJsonDoc(local.file, serverKey, false, local.projectKey);
+  const from = await readJsonDoc(tree.file, serverKey, { syntax: tree.syntax, format: tree.format });
+  const to = await readJsonDoc(local.file, serverKey, { projectKey: local.projectKey, syntax: local.syntax, format: local.format });
 
   if (!from || !to) {
     log.warn(`Did not move the local agent's MCP servers for ${tool} from ${tree.file} to ${there}: `
@@ -5721,7 +6768,6 @@ async function moveToLocalScope(
 
   if (left.length === records.length) return;
 
-  const previous = structuredClone(to.data);
   const wrote = moved.some((record) => !owned.has(record.name));
 
   if (wrote) await writeJsonDoc(local.file, serverKey, to);
@@ -5736,7 +6782,7 @@ async function moveToLocalScope(
   try {
     await save();
   } catch (error) {
-    if (wrote) await writeMcpJson(local.file, previous).catch(() => undefined);
+    if (wrote) await restoreMcpDoc(local.file, to).catch(() => undefined);
     throw error;
   }
 
@@ -5934,34 +6980,94 @@ function legacyTokenAgent(config: LocalAgentConfig): string | undefined {
   return agents.size === 1 ? [...agents][0] : undefined;
 }
 
+/** Explicit replacement must name its new token. */
+export function validateLocalAgentTokenReplacement(options: {
+  token?: string;
+  replaceToken?: boolean;
+}): void {
+  if (options.replaceToken && !options.token?.trim()) {
+    throw new Error('--replace-token requires --token <key>.');
+  }
+}
+
+type InitLocalAgentHttpOptions = {
+  endpoint: string;
+  token?: string;
+  force?: boolean;
+  replaceToken?: boolean;
+  filterAgents?: string[];
+};
+
 /**
  * Point the HTTP local agent at `endpoint`. A caller that must not replace
  * another one checks `assertNoLocalAgentReplacement` first; `force` overwrites
  * what this endpoint already holds.
  */
-export async function initLocalAgentHttp(options: {
-  endpoint: string;
-  token?: string;
-  force?: boolean;
-  filterAgents?: string[];
-}): Promise<void> {
+export async function initLocalAgentHttp(options: InitLocalAgentHttpOptions): Promise<void> {
   const endpoint = normalizeEndpoint(options.endpoint);
 
   if (!endpoint) {
     throw new Error('HTTP endpoint is required.');
   }
 
+  assertHttpEndpoint(endpoint);
+
+  validateLocalAgentTokenReplacement(options);
+  await configureLocalAgentHttpLocked(endpoint, options);
+
+  const teamConfig = createLocalAgentTeamConfig(endpoint);
+  // The local agent is always user-scope and always rooted at HOME, so resolve
+  // the user-scope paths (Qoder CN's user config lives under ~/.qoder-cn).
+  const toolRoots = await memberToolRoots();
+
+  await injectHooksToAllTools(
+    scopedToolPaths(teamConfig, { scope: 'user', toolRoots }),
+    getUserHome(),
+    options.filterAgents,
+    toolRoots,
+    await memberCodexTrust(),
+  );
+  log.success(`HTTP local agent initialized at ${getConfigPath()}`);
+  log.info('Run `teamai bind-project` once in each workspace it should sync; it leaves any other workspace alone.');
+}
+
+export async function prepareLocalAgentHttpEndpointReplacement(options: InitLocalAgentHttpOptions): Promise<void> {
+  const endpoint = normalizeEndpoint(options.endpoint);
+
+  if (endpoint && await pathExists(getConfigPath())) await configureLocalAgentHttpLocked(endpoint, options, true);
+}
+
+async function configureLocalAgentHttpLocked(
+  endpoint: string, options: InitLocalAgentHttpOptions, onlyEndpointReplacement = false,
+): Promise<void> {
+  if (!await acquireLocalAgentLock(30_000)) throw new Error('The HTTP local agent is busy. Wait for the current operation to finish and retry.');
+
+  try {
+    await configureLocalAgentHttp(endpoint, options, onlyEndpointReplacement);
+  } finally {
+    await releaseLock(localAgentLockPath());
+  }
+}
+
+async function configureLocalAgentHttp(endpoint: string, options: InitLocalAgentHttpOptions, onlyEndpointReplacement: boolean): Promise<void> {
   // `init --http` writes the user config.yaml and saves the API key before this
   // runs, and a missing config.json is backfilled from them (loadLocalAgentConfig).
   // That backfill is this command's own footprint, not an install to refuse, so
   // only a config.json that existed before this call counts as "already initialized".
   const configExisted = await pathExists(getConfigPath());
-  const existing = await loadLocalAgentConfig();
+  const existing = await loadLocalAgentConfig({ dryRun: onlyEndpointReplacement });
   const token = options.token?.trim() || undefined;
   const sameEndpoint = existing !== null && normalizeEndpoint(existing.endpoint) === endpoint;
   const namedCount = options.filterAgents?.length ?? 0;
   // The agents that already hold a credential of this endpoint.
   const held = sameEndpoint ? Object.keys(existing?.agentTokens ?? {}) : [];
+
+  if (!existing && await interruptedRemovalConfig() && Object.keys(await readPluginState()).some((slug) => slug.startsWith(A2A_PLUGIN_PREFIX))) {
+    throw new Error('The previous A2A installation still needs cleanup. Retry `teamai source remove-http` before enrolling again.');
+  }
+
+  if (onlyEndpointReplacement && (!existing || sameEndpoint)) return;
+
   // Only an agent access token (`sk-`) is bound to one agent; a user token
   // (`hk-`) works for every agent, so it stays in the shared slot.
   const agentScoped = isAgentToken(token);
@@ -6026,7 +7132,10 @@ export async function initLocalAgentHttp(options: {
     // works the new one is not dropped — the agents with no token of their own
     // report with it. An agent that already owns the shared slot is not replaced.
     const spare = inferred && !sharedToken;
-    const chosen = sameEndpoint ? await chooseAgentToken(existing!, agent!, current, token!, spare) : token!;
+
+    const chosen = sameEndpoint && !options.replaceToken
+      ? await chooseAgentToken(existing!, agent!, current, token!, spare) : token!;
+
     agentTokens[agent!] = chosen;
 
     if (spare && chosen !== token) sharedToken = token;
@@ -6035,7 +7144,7 @@ export async function initLocalAgentHttp(options: {
   // The shared token is what the agents with no entry of their own report with.
   // One the backend rejects keeps them at 401 while this run reports success, so
   // it goes, and the warning names the way to renew them one agent at a time.
-  if (perAgent && sharedToken && sameEndpoint && sharedToken !== token
+  if (!options.replaceToken && perAgent && sharedToken && sameEndpoint && sharedToken !== token
     && await tokenStillWorks(existing!, sharedToken) === false) {
     log.warn('The shared access token on this machine no longer works, so the agents without a token of their own have none now. '
       + 'Re-run with `--agent <tool>` for each of them to install a new one.');
@@ -6052,6 +7161,24 @@ export async function initLocalAgentHttp(options: {
     ? { endpoint, token: sharedToken, agentTokens, createdAt, workspaceBindings, userGroupId, userGroupName }
     : { endpoint, token: sharedToken, createdAt, workspaceBindings, userGroupId, userGroupName };
 
+  const [namedAgent] = options.filterAgents ?? [];
+  const explicitHermes = namedCount === 1 && namedAgent !== undefined && normalizeAgentType(namedAgent) === 'hermes';
+  const owner = await readHermesA2aOwner();
+  const profile = explicitHermes && canRunHermesA2aControl(config) ? await canonicalHermesA2aProfile() : undefined;
+
+  if (existing && !sameEndpoint) await removeA2aPluginsBeforeHandoff(existing);
+
+  if (existing && sameEndpoint && owner && profile && owner.profile !== profile) {
+    const slug = A2A_PLUGIN_PREFIX + a2aPluginScope(existing.endpoint, localA2aInstanceId('hermes'));
+    await removeA2aPluginsBeforeHandoff(existing, slug);
+  }
+
+  if (owner && (profile ? owner.profile !== profile : owner.endpoint !== endpoint)) {
+    if (await removeHermesA2aProfileHook(owner.profile)) {
+      throw new Error(`Could not remove the previous Hermes A2A startup hook in ${owner.profile}. Fix its permissions and retry enrollment.`);
+    }
+  }
+
   await ensureDir(getLocalAgentHome());
   await saveLocalAgentConfig(config);
 
@@ -6059,19 +7186,13 @@ export async function initLocalAgentHttp(options: {
     await writeTokenFile(getTokenPath(), perAgent ? agentTokens[agent!] : token);
   }
 
-  const teamConfig = createLocalAgentTeamConfig(endpoint);
-  // The local agent is always user-scope and always rooted at HOME, so resolve
-  // the user-scope paths (Qoder CN's user config lives under ~/.qoder-cn).
-  const toolRoots = await memberToolRoots();
-  await injectHooksToAllTools(
-    scopedToolPaths(teamConfig, { scope: 'user', toolRoots }),
-    getUserHome(),
-    options.filterAgents,
-    toolRoots,
-    await memberCodexTrust(),
-  );
-  log.success(`HTTP local agent initialized at ${getConfigPath()}`);
-  log.info('Run `teamai bind-project` once in each workspace it should sync; it leaves any other workspace alone.');
+  if (profile) {
+    if (owner?.endpoint !== endpoint || owner.profile !== profile) {
+      await writeJsonAtomic(getHermesA2aOwnerPath(), { endpoint, profile });
+    }
+  } else if (owner && owner.endpoint !== endpoint) {
+    await remove(getHermesA2aOwnerPath());
+  }
 }
 
 export async function pullLocalAgentForCwd(context?: LocalAgentContext): Promise<boolean> {
@@ -6131,6 +7252,62 @@ function parseScopeKey(key: string): ScopeOfKey {
   return { scope: key === 'instance' ? 'instance' : 'user' };
 }
 
+async function legacyA2aPluginRuntime(config: LocalAgentConfig, slug: string): Promise<A2aPluginRuntime | undefined> {
+  const openClawId = localA2aInstanceId('openclaw');
+
+  if (slug === A2A_PLUGIN_PREFIX + a2aPluginScope(config.endpoint, openClawId)) return { instanceId: openClawId };
+  const hermesId = localA2aInstanceId('hermes');
+
+  if (slug !== A2A_PLUGIN_PREFIX + a2aPluginScope(config.endpoint, hermesId)) return;
+  const owner = await readHermesA2aOwner();
+  const hermesRuntime = owner?.endpoint === config.endpoint ? await resolveHermesA2aRuntime(owner.profile, config.workspaceBindings, {}) : undefined;
+
+  if (!hermesRuntime) throw new Error('Could not recover the enrolled Hermes A2A profile and workspace.');
+
+  return { instanceId: hermesId, hermesRuntime };
+}
+
+async function teardownLocalAgentPluginState(config: LocalAgentConfig, select: (slug: string) => boolean = () => true): Promise<void> {
+  const deps = buildReconcileDeps('[local-agent] [uninstall]');
+  const plugins = Object.fromEntries(Object.entries(await readPluginState()).filter(([slug]) => select(slug)));
+
+  await teardownAllPlugins({
+    ...deps,
+    readPlugins: async () => plugins,
+    execCommand: async (cmd, timeout, slug) => {
+      if (!slug.startsWith(A2A_PLUGIN_PREFIX)) return deps.execCommand(cmd, timeout, slug);
+      const stored = A2aPluginRuntimeSchema.safeParse(plugins[slug]?.a2a).data;
+      const runtime = stored ?? await legacyA2aPluginRuntime(config, slug);
+
+      // An endpoint change may leave local files behind, but its token belongs only to the new endpoint.
+      const deviceToken = runtime && slug === A2A_PLUGIN_PREFIX + a2aPluginScope(config.endpoint, runtime.instanceId)
+        ? a2aToken(config, runtime.instanceId.startsWith('local-hermes-') ? 'hermes' : 'openclaw')
+        : undefined;
+
+      if (!stored && runtime) {
+        await withPluginStateLock((states) => { if (states[slug]) states[slug].a2a = runtime; });
+      }
+
+      await execPluginCommand(cmd, timeout, { deviceToken, hermesRuntime: runtime?.hermesRuntime });
+    },
+  });
+}
+
+async function removeA2aPluginsBeforeHandoff(config: LocalAgentConfig, onlySlug?: string): Promise<void> {
+  const selected = (slug: string) => slug.startsWith(A2A_PLUGIN_PREFIX) && (onlySlug === undefined || slug === onlySlug);
+  const previous = Object.keys(await readPluginState()).filter(selected);
+
+  await teardownLocalAgentPluginState(config, selected);
+
+  if (Object.keys(await readPluginState()).some(selected)) throw new Error('Could not uninstall the previous A2A runtime. Retry after correcting the cleanup failure.');
+
+  for (const slug of previous) {
+    const scope = slug.slice(A2A_PLUGIN_PREFIX.length);
+
+    if (/^[a-f0-9]{64}$/.test(scope)) await remove(a2aPullStatePath(scope));
+  }
+}
+
 /**
  * Run each installed plugin's uninstall_cmd (stop daemons, deregister autostart,
  * remove packages) using the persisted plugin manifest. No-op when no HTTP source
@@ -6145,7 +7322,7 @@ export async function teardownLocalAgentPlugins(): Promise<void> {
     const config = await loadLocalAgentConfig();
 
     if (!config) return;
-    await teardownAllPlugins(buildReconcileDeps(config, '[local-agent] [uninstall]'));
+    await teardownLocalAgentPluginState(config);
   } catch (e) {
     log.warn(`[local-agent] plugin teardown failed: ${e instanceof Error ? e.message : String(e)}`);
   }
@@ -6238,11 +7415,49 @@ async function interruptedRemovalConfig(): Promise<LocalAgentConfig | null> {
   return isJsonObject(marker) && marker.disabled === true ? storedLocalAgentConfig(marker.removing)?.config ?? null : null;
 }
 
+async function removeHermesA2aProfileHook(profile?: string): Promise<string | undefined> {
+  try {
+    if (profile !== undefined) {
+      const canonical = await fs.promises.realpath(profile).catch((error) => {
+        if (errnoCode(error) !== 'ENOENT') throw error;
+      });
+
+      if (!canonical) return;
+
+      if (canonical !== profile) throw new Error(`Hermes profile path has changed: ${profile}`);
+    }
+
+    const { removeHermesA2aControl } = await import('./hermes-hooks.js');
+
+    await removeHermesA2aControl(profile, { strict: profile !== undefined });
+  } catch (error) {
+    log.warn(`[local-agent] Failed to remove the Hermes A2A control service: ${messageOf(error)}`);
+
+    return profile;
+  }
+}
+
+async function removeOpenClawA2aControlHooks(): Promise<string[]> {
+  const { OPENCLAW_A2A_CONTROL_RECORD, removeRecordedOpenClawA2aControls } = await import('./openclaw-hooks.js');
+
+  try {
+    return await removeRecordedOpenClawA2aControls();
+  } catch (error) {
+    log.warn(`[local-agent] Failed to remove OpenClaw A2A control services: ${messageOf(error)}`);
+
+    return [path.join(getLocalAgentHome(), OPENCLAW_A2A_CONTROL_RECORD)];
+  }
+}
+
 async function removeLocalAgentHttpLocked(retry: string): Promise<'none' | 'removed' | 'incomplete'> {
   const config = await loadLocalAgentConfig() ?? await interruptedRemovalConfig();
+  const hermesOwner = await readHermesA2aOwner();
 
   if (!config) {
     if (!await disabledSourceLeftovers()) return 'none';
+
+    const openClawHooksLeft = await removeOpenClawA2aControlHooks();
+    const hermesHookLeft = hermesOwner ? await removeHermesA2aProfileHook(hermesOwner.profile) : undefined;
     // A retry: the caches an earlier run could not delete are still in the manifest.
     const cachesLeft: string[] = [];
 
@@ -6257,19 +7472,25 @@ async function removeLocalAgentHttpLocked(retry: string): Promise<'none' | 'remo
     const blocks = await removeLocalAgentGitExclude(await localAgentCheckouts());
     const models = await removeWorkspaceModels();
 
-    return finishAgentHookTeardown(retry, { models, caches: cachesLeft, blocks: [...blocks, ...await releaseModelKeyLines()] });
+    return finishAgentHookTeardown(retry, { models, caches: cachesLeft, openClawHooksLeft, hermesHookLeft, blocks: [...blocks, ...await releaseModelKeyLines()] });
   }
 
   // Read before the marker and the teardown below delete what names them (#915).
   const checkouts = await localAgentCheckouts();
+  const { rememberExistingOpenClawA2aControl } = await import('./openclaw-hooks.js');
+
+  await rememberExistingOpenClawA2aControl();
 
   // No sync or plugin worker can write after this point until teardown finishes.
   // The marker keeps the config until every entry is uninstalled, for a retry.
   await writeJsonAtomic(getConfigPath(), { disabled: true, removing: config });
 
+  const openClawHooksLeft = await removeOpenClawA2aControlHooks();
+  const hermesHookLeft = await removeHermesA2aProfileHook(hermesOwner?.profile);
+
   // Tear down installed plugins before removing teamai's local-agent state.
   try {
-    await teardownAllPlugins(buildReconcileDeps(config, '[local-agent] [uninstall]'));
+    await teardownLocalAgentPluginState(config);
   } catch (e) { log.warn(`[local-agent] plugin teardown failed: ${messageOf(e)}`); }
 
   const kinds: CommandResourceKind[] = ['skill', 'rule', 'claudemd'];
@@ -6304,7 +7525,7 @@ async function removeLocalAgentHttpLocked(retry: string): Promise<'none' | 'remo
   const models = await removeWorkspaceModels();
 
   return finishAgentHookTeardown(retry, {
-    models, caches: cachesLeft, entries: entriesLeft, removing: entriesLeft.length > 0 ? config : undefined,
+    models, caches: cachesLeft, entries: entriesLeft, removing: config, openClawHooksLeft, hermesHookLeft,
     // The lines of models files the teardown deleted, with any an earlier run could not write.
     blocks: [...blocks, ...await releaseModelKeyLines()],
   });
@@ -6364,8 +7585,15 @@ async function removeWorkspaceCache(workspacePath: string): Promise<boolean> {
 async function disabledSourceLeftovers(): Promise<boolean> {
   if (Object.keys(await loadAgentHookManifest()).length > 0) return true;
 
+  if (await pathExists(getHermesA2aOwnerPath())) return true;
+  const { hasRecordedOpenClawA2aControl } = await import('./openclaw-hooks.js');
+
+  if (await hasRecordedOpenClawA2aControl()) return true;
+
   // A teardown keeps these only for what it could not remove.
   if (await pathExists(getModelManifestPath()) || await pathExists(getManifestPath())) return true;
+
+  if (Object.keys(await readPluginState()).some((slug) => slug.startsWith(A2A_PLUGIN_PREFIX))) return true;
 
   for (const owner of [localAgentGitExcludeOwner(), credentialsGitExcludeOwner()]) {
     // A record that cannot be read may name blocks still in place.
@@ -6385,15 +7613,34 @@ async function disabledSourceLeftovers(): Promise<boolean> {
  */
 async function finishAgentHookTeardown(
   retry: string,
-  left: { models: string[]; caches: string[]; entries?: string[]; removing?: LocalAgentConfig; blocks?: string[] } = { models: [], caches: [] },
+  left: {
+    models: string[];
+    caches: string[];
+    entries?: string[];
+    removing?: LocalAgentConfig;
+    blocks?: string[];
+    hermesHookLeft?: string;
+    openClawHooksLeft?: string[];
+  } = { models: [], caches: [] },
 ): Promise<'removed' | 'incomplete'> {
   const entries = left.entries ?? [];
   const blocks = [...new Set(left.blocks ?? [])];
   const hooksLeft = await removeAllAgentHooks();
   const home = getLocalAgentHome();
   const keep = new Set([path.basename(getConfigPath())]);
+  const a2aLeft = Object.keys(await readPluginState()).some((slug) => slug.startsWith(A2A_PLUGIN_PREFIX));
 
   if (hooksLeft.length > 0) keep.add(path.basename(getAgentHookManifestPath()));
+
+  if (left.hermesHookLeft || a2aLeft) keep.add(path.basename(getHermesA2aOwnerPath()));
+
+  if (left.openClawHooksLeft?.length) {
+    const { OPENCLAW_A2A_CONTROL_RECORD } = await import('./openclaw-hooks.js');
+
+    keep.add(OPENCLAW_A2A_CONTROL_RECORD);
+  }
+
+  if (a2aLeft) keep.add(path.basename(getPluginStatePath()));
 
   if (left.models.length > 0) keep.add(path.basename(getModelManifestPath()));
 
@@ -6404,7 +7651,8 @@ async function finishAgentHookTeardown(
 
   // Only an empty object or array is a record with nothing left in it.
   if (!(recorded instanceof Object) || Object.keys(recorded).length > 0) keep.add(path.basename(gitExcludeRecord));
-  await writeJsonAtomic(getConfigPath(), left.removing ? { disabled: true, removing: left.removing } : { disabled: true });
+  const removing = a2aLeft || entries.length > 0 ? left.removing : undefined;
+  await writeJsonAtomic(getConfigPath(), removing ? { disabled: true, removing } : { disabled: true });
 
   for (const entry of await fse.readdir(home)) {
     if (!keep.has(entry)) await remove(path.join(home, entry));
@@ -6412,6 +7660,9 @@ async function finishAgentHookTeardown(
 
   const held = [
     ...hooksLeft.length > 0 ? [`agent hooks ${hooksLeft.map((h) => `${h.slug} (${h.tool})`).join(', ')}`] : [],
+    ...left.openClawHooksLeft?.length ? [`OpenClaw A2A control services in ${left.openClawHooksLeft.join(', ')}`] : [],
+    ...left.hermesHookLeft ? [`the Hermes A2A startup hook in ${left.hermesHookLeft}`] : [],
+    ...a2aLeft ? ['the ClawPro A2A plugin'] : [],
     ...left.models.length > 0 ? [`teamai's models in ${left.models.join(', ')}`] : [],
     ...left.caches.length > 0 ? [`the local agent's cache in ${left.caches.map((dir) => path.join(dir, '.teamai')).join(', ')}`] : [],
     ...entries.length > 0 ? [`the installs ${entries.join(', ')}`] : [],
@@ -6471,6 +7722,1640 @@ export async function bindCurrentProject(options?: { projectId?: number; skip?: 
   const binding = await bindWorkspaceToProject(workspacePath, options?.projectId);
 
   if (!binding) {
-    log.info('未绑定项目。');
+    log.info('No project bound.');
   }
+}
+
+// ─── Delivered model settings ────────────────────────────────────────────────
+
+export interface ModelDeliveryEntry {
+  provider: string;
+  model_id: string;
+  name?: string;
+  source: 'enterprise';
+}
+
+
+/** A stable key order, so a reformatted but unchanged entry keeps its hash. */
+function stableJson(value: JsonValue): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+
+  if (value instanceof Object) {
+    const entries = Object.entries(value).sort(([left], [right]) => left.localeCompare(right));
+
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(',')}}`;
+  }
+
+  return JSON.stringify(value) ?? 'null';
+}
+
+type ModelDeliveryValue = JsonObject | z.infer<typeof OpenclawModelSchema> | z.infer<typeof HermesModelSchema> | z.infer<typeof DshModelSchema>;
+
+/** sha256 over a model entry or provider's stable JSON form. */
+function modelHash(value: ModelDeliveryValue): string {
+  return contentHash(stableJson(JsonValueSchema.parse(value)));
+}
+
+/** A member changed provider metadata when an extra key appears or an authored value differs. */
+function authoredFieldsIntact(fields: ModelDeliveryValue, keys: readonly string[], recordedHash: string | undefined): boolean {
+  if (recordedHash === undefined) return false;
+
+  const names = Object.keys(fields);
+
+  return names.length === keys.length
+    && names.every((name) => keys.includes(name))
+    && modelHash(fields) === recordedHash;
+}
+
+/** A YAML/JSON value that is an object, or nothing; also narrows the value for its callers. */
+function jsonObjectOf(value: JsonValue | undefined): JsonObject | undefined {
+  if (value === undefined) return undefined;
+
+  const parsed = JsonObjectSchema.safeParse(value);
+
+  return parsed.success ? parsed.data : undefined;
+}
+
+// ─── the delivered batch ─────────────────────────────────────────────────────
+
+/** Conflict boundaries the HTTP parser cannot know: map keys reserved by the runtime, and one delivery's shared proxy. */
+function checkModels(models: readonly DeliveredModel[]): void {
+  for (const model of models) {
+    if (model.model_id === '__proto__' || model.model_id === 'prototype' || model.model_id === 'constructor') {
+      throw new Error(`apply_model_config: reserved model_id "${model.model_id}"`);
+    }
+  }
+
+  const [first] = models;
+
+  if (first === undefined) return;
+
+  const base = providerBaseUrl(first.base_url);
+
+  for (const model of models) {
+    if (providerBaseUrl(model.base_url) !== base || model.api_key !== first.api_key) {
+      throw new Error('apply_model_config: candidate models in one delivery must share one proxy URL and API key');
+    }
+  }
+}
+
+/** Declared modalities only; a modality this client does not know is not invented. */
+function declaredInput(model: DeliveredModel): string[] | undefined {
+  if (model.input_types === undefined) return undefined;
+
+  const known = model.input_types.filter((value) => value === 'text' || value === 'image');
+
+  return known.length > 0 ? [...new Set(known)] : undefined;
+}
+
+/** The API base a Chat Completions client appends its endpoint to. */
+function providerBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  const endpoint = '/chat/completions';
+
+  return trimmed.toLowerCase().endsWith(endpoint) ? trimmed.slice(0, -endpoint.length).replace(/\/+$/, '') : trimmed;
+}
+
+function failModelFile(file: string, message: string): Error {
+  return new Error(`apply_model_config: ${message} in ${file}; the file is left unchanged`);
+}
+
+function conflictModelFile(file: string, provider: string, detail: string): Error {
+  return new Error(
+    `apply_model_config: the provider "${provider}" in ${file} already has ${detail}; `
+    + 'teamai does not overwrite it',
+  );
+}
+
+// ─── transaction ─────────────────────────────────────────────────────────────
+
+interface PlannedWrite {
+  file: string;
+  /** The bytes before this reconcile, or null when the file did not exist. */
+  original: string | null;
+  originalMode: number | null;
+  /** The new bytes, or null to delete a file this module created. */
+  next: string | null;
+  /** Restrictive permissions for a file that holds a credential. */
+  private?: boolean;
+}
+
+interface FileSnapshot {
+  content: string | null;
+  mode: number | null;
+}
+
+async function fileSnapshot(file: string): Promise<FileSnapshot> {
+  try {
+    const [content, stat] = await Promise.all([readRegularFile(file, 'utf8'), fs.promises.stat(file)]);
+
+    return { content, mode: stat.mode & 0o777 };
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return { content: null, mode: null };
+    throw error;
+  }
+}
+
+async function planWrite(file: string, next: string | null, isPrivate = false): Promise<PlannedWrite> {
+  const { content, mode } = await fileSnapshot(file);
+
+  return { file, original: content, originalMode: mode, next, private: isPrivate };
+}
+
+async function restoreModelWrites(writes: readonly PlannedWrite[]): Promise<string[]> {
+  const failed: string[] = [];
+
+  for (const write of writes.toReversed()) {
+    try {
+      if (write.original === null) await fs.promises.rm(write.file, { force: true });
+      else await writeFileAtomic(write.file, write.original, { mode: write.originalMode ?? undefined });
+    } catch (error) {
+      failed.push(`${write.file}: ${messageOf(error)}`);
+    }
+  }
+
+  return failed;
+}
+
+async function commitWrites(writes: PlannedWrite[], record: ModelDeliveryRecord, commit?: ModelDeliveryCommit): Promise<void> {
+  const applied: PlannedWrite[] = [];
+
+  try {
+    for (const write of writes) {
+      if (write.next === null) await fs.promises.rm(write.file, { force: true });
+      else await writeFileAtomic(write.file, write.next, write.private ? { mode: 0o600 } : undefined);
+
+      applied.push(write);
+    }
+
+    if (commit) await commit(record);
+  } catch (error) {
+    const unrestored = await restoreModelWrites(applied);
+
+    throw new Error(
+      unrestored.length === 0
+        ? `${messageOf(error)}. The model files were restored.`
+        : `${messageOf(error)}. These files could not be restored: ${unrestored.join('; ')}`,
+      { cause: error },
+    );
+  }
+}
+
+// ─── OpenClaw: openclaw.json models.providers.<teamai> ────────────────────────
+
+const OpenclawModelSchema = z.object({
+  id: z.string(),
+  name: z.string().optional(),
+  contextWindow: z.number().optional(),
+  maxTokens: z.number().optional(),
+  input: z.array(z.string()).optional(),
+}).catchall(JsonValueSchema);
+
+const OpenclawProviderSchema = z.object({
+  api: z.string().optional(),
+  baseUrl: z.string().optional(),
+  apiKey: z.string().optional(),
+  models: z.array(OpenclawModelSchema).optional(),
+}).catchall(JsonValueSchema);
+
+const OpenclawModelsSchema = z.object({
+  providers: z.record(z.string(), OpenclawProviderSchema).optional(),
+}).catchall(JsonValueSchema);
+
+const OpenclawDocumentSchema = z.object({
+  models: OpenclawModelsSchema.optional(),
+}).catchall(JsonValueSchema);
+
+type OpenclawDocument = z.infer<typeof OpenclawDocumentSchema>;
+
+type OpenclawProvider = z.infer<typeof OpenclawProviderSchema>;
+
+type OpenclawModel = z.infer<typeof OpenclawModelSchema>;
+
+interface OpenclawRead {
+  document: OpenclawDocument;
+  text: string;
+}
+
+function readOpenclaw(file: string, raw: string | null): OpenclawRead {
+  if (raw === null || raw.trim() === '') return { document: {}, text: '{}\n' };
+
+  let parsed: JsonValue;
+
+  try {
+    parsed = parseJsonAs(raw, 'jsonc');
+  } catch (error) {
+    try {
+      parseJsonAs(raw, 'json5');
+    } catch {
+      throw failModelFile(file, `it does not parse as JSON or JSON with comments (${messageOf(error)})`);
+    }
+
+    // JSON5 allows unquoted keys and single quotes, which the comment-preserving
+    // editor cannot rewrite without reprinting the member's whole file.
+    throw failModelFile(file, 'it uses JSON5 syntax outside JSON with comments, which cannot be edited while keeping its text');
+  }
+
+  try {
+    return { document: OpenclawDocumentSchema.parse(parsed), text: raw };
+  } catch (error) {
+    throw failModelFile(file, `it does not have the expected OpenClaw model shape (${messageOf(error)})`);
+  }
+}
+
+function openclawModels(provider: OpenclawProvider | undefined, file: string): Map<string, OpenclawModel> {
+  const byId = new Map<string, OpenclawModel>();
+
+  for (const model of provider?.models ?? []) {
+    if (model.id === '') throw failModelFile(file, 'a model entry has an empty id');
+
+    if (byId.has(model.id)) throw failModelFile(file, `model "${model.id}" appears more than once`);
+
+    byId.set(model.id, model);
+  }
+
+  return byId;
+}
+
+function openclawEntry(model: DeliveredModel): JsonObject {
+  const entry: JsonObject = { id: model.model_id, name: model.name };
+  const input = declaredInput(model);
+
+  if (model.context_window !== undefined) entry.contextWindow = model.context_window;
+
+  if (model.max_tokens !== undefined) entry.maxTokens = model.max_tokens;
+
+  if (input !== undefined) entry.input = input;
+
+  return entry;
+}
+
+interface ReconcileContext {
+  file: string;
+  models: readonly DeliveredModel[];
+  /** Managed entries are removed from this file (a full snapshot or a moved root). */
+  cleanupOnly: boolean;
+  fullSnapshot: boolean;
+  previousEntries: EntryRecord;
+  /** The record this module persisted for the file; absent means the container is unowned. */
+  previousRecord: FileRecord | undefined;
+}
+
+interface Plan {
+  write: PlannedWrite | null;
+  record?: FileRecord;
+  /** A cleanup left models or metadata in the managed provider, whose DSH credential must stay. */
+  retainsProvider?: boolean;
+}
+
+async function planOpenclaw(context: ReconcileContext): Promise<Plan> {
+  const { file } = context;
+  const raw = await readFileSafe(file);
+  const read = readOpenclaw(file, raw);
+  const provider = read.document.models?.providers?.[MANAGED_PROVIDER];
+  const byId = openclawModels(provider, file);
+  const desired = context.cleanupOnly ? [] : context.models;
+  const desiredIds = new Set(desired.map((model) => model.model_id));
+  const expectedBase = desired[0] ? providerBaseUrl(desired[0].base_url) : undefined;
+  const expectedKey = desired[0]?.api_key;
+  const previous = context.previousEntries;
+  const providerFields: JsonObject = provider === undefined ? {} : { ...JsonObjectSchema.parse(provider) };
+
+  delete providerFields.models;
+
+  // A provider teamai wrote stays replaceable: a team that rotates its key or endpoint must not leave the member on
+  // the old one. The record's container hash is what proves teamai wrote those fields, so a member's edit to them
+  // still stops the rewrite.
+  const teamaiProvider = provider !== undefined
+    && authoredFieldsIntact(providerFields, OPENCLAW_CONTAINER_KEYS, context.previousRecord?.containerHash);
+
+  if (provider && desired.length > 0 && !teamaiProvider) {
+    if (provider.api !== undefined && provider.api !== 'openai-completions') {
+      throw conflictModelFile(file, MANAGED_PROVIDER, `api "${provider.api}"`);
+    }
+
+    if (provider.baseUrl !== undefined && providerBaseUrl(provider.baseUrl) !== expectedBase) {
+      throw conflictModelFile(file, MANAGED_PROVIDER, 'a different base URL');
+    }
+
+    if (provider.apiKey !== undefined && provider.apiKey !== expectedKey) {
+      throw conflictModelFile(file, MANAGED_PROVIDER, 'a different API key');
+    }
+  }
+
+  const nextEntries: EntryRecord = {};
+  const kept: JsonValue[] = [];
+  const managed = new Map<string, JsonObject>();
+  let removedManaged = false;
+
+  for (const [id, model] of byId) {
+    const prior = previous[id];
+    const isManaged = prior !== undefined && modelHash(model) === prior.hash;
+
+    if (isManaged) {
+      if (desired.length === 0 || (context.fullSnapshot && !desiredIds.has(id))) {
+        removedManaged = true;
+        continue;
+      }
+
+      kept.push(JsonValueSchema.parse(model));
+      nextEntries[id] = prior;
+      continue;
+    }
+
+    if (desiredIds.has(id)) {
+      const wanted = desired.find((candidate) => candidate.model_id === id);
+
+      if (wanted === undefined) throw conflictModelFile(file, MANAGED_PROVIDER, `a model "${id}" this delivery does not manage`);
+      const entry = openclawEntry(wanted);
+
+      if (!isDeepStrictEqual(model, entry)) throw conflictModelFile(file, MANAGED_PROVIDER, `a model "${id}" this delivery does not manage`);
+
+      nextEntries[id] = { provider: wanted.provider, name: wanted.name, hash: modelHash(entry) };
+      kept.push(JsonValueSchema.parse(model));
+      continue;
+    }
+
+    kept.push(JsonValueSchema.parse(model));
+  }
+
+  for (const model of desired) {
+    const entry = openclawEntry(model);
+
+    if (!byId.has(model.model_id)) kept.push(entry);
+
+    managed.set(model.model_id, entry);
+    nextEntries[model.model_id] = { provider: model.provider, name: model.name, hash: modelHash(entry) };
+  }
+
+  const nextModels = kept.map((value) => {
+    const id = jsonObjectOf(value)?.id;
+
+    return id === undefined ? value : managed.get(String(id)) ?? value;
+  });
+
+  if (desired.length === 0 && !removedManaged) return { write: null };
+
+  const nextProviders: Record<string, JsonObject> = {};
+
+  for (const [key, value] of Object.entries(read.document.models?.providers ?? {})) {
+    const parsed = JsonObjectSchema.parse(value);
+
+    nextProviders[key] = parsed;
+  }
+
+  if (nextModels.length === 0 && provider !== undefined) {
+    const fields: JsonObject = { ...JsonObjectSchema.parse(provider) };
+
+    delete fields.models;
+
+    if (authoredFieldsIntact(fields, OPENCLAW_CONTAINER_KEYS, context.previousRecord?.containerHash)) {
+      delete nextProviders[MANAGED_PROVIDER];
+    } else {
+      nextProviders[MANAGED_PROVIDER] = { ...JsonObjectSchema.parse(provider), models: [] };
+    }
+  } else if (nextModels.length > 0) {
+    nextProviders[MANAGED_PROVIDER] = desired.length > 0
+      ? {
+        ...JsonObjectSchema.parse(provider ?? {}),
+        baseUrl: expectedBase ?? '',
+        apiKey: expectedKey ?? '',
+        api: 'openai-completions',
+        models: nextModels,
+      }
+      : { ...JsonObjectSchema.parse(provider ?? {}), models: nextModels };
+  }
+
+  const nextModelsNode: JsonObject = {
+    ...JsonObjectSchema.parse(read.document.models ?? {}),
+    providers: nextProviders,
+  };
+
+  const nextDocument: JsonObject = { ...JsonObjectSchema.parse(read.document), models: nextModelsNode };
+  let nextText: string | null = editJsonText(read.text, nextDocument);
+
+  if (nextText === read.text) nextText = null;
+
+  return {
+    write: nextText === null ? null : await planWrite(file, nextText),
+    record: Object.keys(nextEntries).length > 0
+      ? {
+        agent: 'openclaw',
+        provider: MANAGED_PROVIDER,
+        entries: nextEntries,
+        containerHash: modelHash({ baseUrl: expectedBase ?? '', apiKey: expectedKey ?? '', api: 'openai-completions' }),
+      }
+      : undefined,
+  };
+}
+
+// ─── Hermes: config.yaml providers.<teamai> ──────────────────────────────────
+
+const HermesModelSchema = z.object({
+  context_length: z.number().optional(),
+}).catchall(JsonValueSchema);
+
+const HermesProviderSchema = z.object({
+  api: z.string().optional(),
+  base_url: z.string().optional(),
+  url: z.string().optional(),
+  api_key: z.string().optional(),
+  key_env: z.string().optional(),
+  api_key_env: z.string().optional(),
+  transport: z.string().optional(),
+  api_mode: z.string().optional(),
+  discover_models: z.boolean().optional(),
+  models: z.record(z.string(), HermesModelSchema).optional(),
+}).catchall(JsonValueSchema);
+
+const HermesDocumentSchema = z.object({
+  providers: z.record(z.string(), HermesProviderSchema).optional(),
+}).catchall(JsonValueSchema);
+
+type HermesDocument = z.infer<typeof HermesDocumentSchema>;
+
+type HermesProvider = z.infer<typeof HermesProviderSchema>;
+
+function hermesEntry(model: DeliveredModel): JsonObject {
+  const entry: JsonObject = {};
+
+  if (model.context_window !== undefined) entry.context_length = model.context_window;
+
+  return entry;
+}
+
+function hermesEffectiveUrl(provider: HermesProvider): string | undefined {
+  for (const value of [provider.api, provider.base_url, provider.url]) {
+    if (value !== undefined && value.trim() !== '') return providerBaseUrl(value);
+  }
+
+  return undefined;
+}
+
+function readHermes(file: string, raw: string | null): HermesDocument {
+  if (raw === null || raw.trim() === '') return {};
+
+  try {
+    return HermesDocumentSchema.parse(parseYaml(raw));
+  } catch (error) {
+    throw failModelFile(file, `it does not parse as YAML (${messageOf(error)})`);
+  }
+}
+
+async function writeHermes(file: string, raw: string | null, providers: Record<string, JsonObject>): Promise<PlannedWrite | null> {
+  const doc = raw === null || raw.trim() === '' ? new YAML.Document({}) : YAML.parseDocument(raw);
+
+  if (doc.errors.length > 0) throw failModelFile(file, `it does not parse as YAML (${doc.errors[0]?.message ?? 'unknown error'})`);
+
+  if (providers[MANAGED_PROVIDER] === undefined) doc.deleteIn(['providers', MANAGED_PROVIDER]);
+  else doc.setIn(['providers', MANAGED_PROVIDER], doc.createNode(providers[MANAGED_PROVIDER]));
+
+  const next = doc.toString();
+
+  return next === raw ? null : planWrite(file, next);
+}
+
+async function planHermes(context: ReconcileContext): Promise<Plan> {
+  const { file } = context;
+  const raw = await readFileSafe(file);
+  const document = readHermes(file, raw);
+  const provider = document.providers?.[MANAGED_PROVIDER];
+  const existingModels = provider?.models ?? {};
+  const desired = context.cleanupOnly ? [] : context.models;
+  const desiredIds = new Set(desired.map((model) => model.model_id));
+  const expectedBase = desired[0] ? providerBaseUrl(desired[0].base_url) : undefined;
+  const expectedKey = desired[0]?.api_key;
+
+  const previous = context.previousEntries;
+  const providerFields: JsonObject = provider === undefined ? {} : { ...JsonObjectSchema.parse(provider) };
+
+  delete providerFields.models;
+
+  // A provider teamai wrote stays replaceable, as for OpenClaw: the record's container hash proves it, so a member's
+  // edit to the URL or key still stops the rewrite.
+  const teamaiProvider = provider !== undefined
+    && authoredFieldsIntact(providerFields, HERMES_CONTAINER_KEYS, context.previousRecord?.containerHash);
+
+  if (provider && desired.length > 0) {
+    const url = hermesEffectiveUrl(provider);
+
+    if (!teamaiProvider && url !== undefined && url !== expectedBase) throw conflictModelFile(file, MANAGED_PROVIDER, 'a different base URL');
+
+    if (provider.key_env !== undefined || provider.api_key_env !== undefined) {
+      throw conflictModelFile(file, MANAGED_PROVIDER, 'a key_env credential');
+    }
+
+    if (!teamaiProvider && provider.api_key !== undefined && provider.api_key !== expectedKey) {
+      throw conflictModelFile(file, MANAGED_PROVIDER, 'a different API key');
+    }
+
+    const transport = provider.transport ?? provider.api_mode;
+
+    if (transport !== undefined && transport !== 'chat_completions') {
+      throw conflictModelFile(file, MANAGED_PROVIDER, `transport "${transport}"`);
+    }
+
+    if (provider.discover_models === true) throw conflictModelFile(file, MANAGED_PROVIDER, 'model discovery enabled');
+  }
+
+  const nextEntries: EntryRecord = {};
+  const keptModels: Record<string, JsonObject> = {};
+  let removedManaged = false;
+
+  for (const [id, model] of Object.entries(existingModels)) {
+    const prior = previous[id];
+    const isManaged = prior !== undefined && modelHash(model) === prior.hash;
+
+    if (isManaged && (desired.length === 0 || (context.fullSnapshot && !desiredIds.has(id)))) {
+      removedManaged = true;
+      continue;
+    }
+
+    if (!isManaged && desiredIds.has(id)) {
+      const wanted = desired.find((candidate) => candidate.model_id === id);
+
+      if (wanted === undefined) throw conflictModelFile(file, MANAGED_PROVIDER, `a model "${id}" this delivery does not manage`);
+      const entry = hermesEntry(wanted);
+
+      if (!isDeepStrictEqual(model, entry)) throw conflictModelFile(file, MANAGED_PROVIDER, `a model "${id}" this delivery does not manage`);
+
+      nextEntries[id] = { provider: wanted.provider, name: wanted.name, hash: modelHash(entry) };
+      keptModels[id] = JsonObjectSchema.parse(model);
+      continue;
+    }
+
+    if (isManaged) nextEntries[id] = prior;
+
+    keptModels[id] = JsonObjectSchema.parse(model);
+  }
+
+  for (const model of desired) {
+    const entry = hermesEntry(model);
+
+    keptModels[model.model_id] = entry;
+    nextEntries[model.model_id] = { provider: model.provider, name: model.name, hash: modelHash(entry) };
+  }
+
+  const nextProviders: Record<string, JsonObject> = {};
+
+  for (const [key, value] of Object.entries(document.providers ?? {})) {
+    nextProviders[key] = JsonObjectSchema.parse(value);
+  }
+
+  if (desired.length > 0) {
+    nextProviders[MANAGED_PROVIDER] = {
+      ...JsonObjectSchema.parse(provider ?? {}),
+      api: expectedBase ?? '',
+      api_key: expectedKey ?? '',
+      transport: 'chat_completions',
+      discover_models: false,
+      models: keptModels,
+    };
+  } else if (removedManaged && provider !== undefined) {
+    const fields: JsonObject = { ...JsonObjectSchema.parse(provider) };
+
+    delete fields.models;
+
+    if (Object.keys(keptModels).length === 0
+      && authoredFieldsIntact(fields, HERMES_CONTAINER_KEYS, context.previousRecord?.containerHash)) {
+      delete nextProviders[MANAGED_PROVIDER];
+    } else {
+      nextProviders[MANAGED_PROVIDER] = { ...JsonObjectSchema.parse(provider), models: keptModels };
+    }
+  }
+
+  const write = desired.length > 0 || removedManaged ? await writeHermes(file, raw, nextProviders) : null;
+
+  return {
+    write,
+    record: Object.keys(nextEntries).length > 0
+      ? {
+        agent: 'hermes',
+        provider: MANAGED_PROVIDER,
+        entries: nextEntries,
+        containerHash: modelHash({
+          api: expectedBase ?? '',
+          api_key: expectedKey ?? '',
+          transport: 'chat_completions',
+          discover_models: false,
+        }),
+      }
+      : undefined,
+  };
+}
+
+// ─── DeepSeek Harness: profiles/<name>/cordis.patch.yml ──────────────────────
+
+const DshModelSchema = z.object({
+  id: z.string(),
+  name: z.string().optional(),
+  contextWindow: z.number().optional(),
+  maxTokens: z.number().optional(),
+  input: z.array(z.string()).optional(),
+}).catchall(JsonValueSchema);
+
+const DshProviderSchema = z.object({
+  apiKeyEnv: z.string().optional(),
+  api: z.string().optional(),
+  baseURL: z.string().optional(),
+  models: z.array(DshModelSchema).optional(),
+}).catchall(JsonValueSchema);
+
+const DshLlmConfigSchema = z.object({
+  providers: z.record(z.string(), DshProviderSchema).optional(),
+}).catchall(JsonValueSchema);
+
+const DshRowSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().optional(),
+  insert: z.array(JsonValueSchema).optional(),
+  config: JsonValueSchema.optional(),
+}).catchall(JsonValueSchema);
+
+const DshPatchSchema = z.array(DshRowSchema);
+
+type DshRow = z.infer<typeof DshRowSchema>;
+
+type DshConfig = z.infer<typeof DshLlmConfigSchema>;
+
+interface DeclaredPatchRow {
+  id?: string;
+  name?: string;
+  config?: JsonValue;
+  insert?: DeclaredPatchRow[];
+}
+
+interface LlmDeclaration {
+  config?: JsonValue;
+  inserted: boolean;
+}
+
+const DeclaredPatchRowSchema: z.ZodType<DeclaredPatchRow> = z.lazy(() => z.object({
+  id: z.string().optional(),
+  name: z.string().optional(),
+  config: JsonValueSchema.optional(),
+  insert: z.array(DeclaredPatchRowSchema).optional(),
+}));
+
+const DeclaredPatchListSchema = z.array(DeclaredPatchRowSchema);
+
+const ProfileManifestSchema = z.object({
+  dsh: z.object({
+    profile: z.object({ bundles: z.array(z.string()).optional() }).optional(),
+  }).optional(),
+}).catchall(JsonValueSchema);
+
+const BundleManifestSchema = z.object({
+  dsh: z.object({
+    bundle: z.object({ patch: z.union([z.string(), z.array(z.string())]).optional() }).optional(),
+  }).optional(),
+}).catchall(JsonValueSchema);
+
+function llmDeclarations(row: DeclaredPatchRow, inserted = false): LlmDeclaration[] {
+  const declarations: LlmDeclaration[] = [];
+
+  if (row.id === DSH_LLM_ROW_ID || row.name === DSH_LLM_ROW_NAME) declarations.push({ config: row.config, inserted });
+
+  for (const child of row.insert ?? []) declarations.push(...llmDeclarations(child, true));
+
+  return declarations;
+}
+
+function declaresLlmRow(row: DeclaredPatchRow): boolean {
+  return llmDeclarations(row).length > 0;
+}
+
+async function readDeclaredPatch(file: string): Promise<DeclaredPatchRow[] | null> {
+  let raw: string | null;
+
+  try {
+    raw = await readFileSafe(file);
+  } catch {
+    return null;
+  }
+
+  if (raw === null) return null;
+
+  try {
+    return DeclaredPatchListSchema.parse(parseYaml(raw));
+  } catch {
+    return null;
+  }
+}
+
+async function patchDeclaresLlm(file: string): Promise<boolean> {
+  const rows = await readDeclaredPatch(file);
+
+  return rows !== null && rows.some(declaresLlmRow);
+}
+
+function bundlePatchFiles(packageDir: string, manifest: z.infer<typeof BundleManifestSchema>): string[] {
+  const patch = manifest.dsh?.bundle?.patch;
+  const files = patch === undefined ? [] : Array.isArray(patch) ? patch : [patch];
+
+  return files.map((file) => path.resolve(packageDir, file));
+}
+
+/** A profile's declared bundle order, or null when its manifest is missing or unreadable. */
+async function profileBundles(profileDir: string): Promise<string[] | null> {
+  let raw: string;
+
+  try {
+    raw = await readRegularFile(path.join(profileDir, 'package.json'), 'utf8');
+  } catch {
+    return null;
+  }
+
+  try {
+    return ProfileManifestSchema.parse(JSON.parse(raw)).dsh?.profile?.bundles ?? [];
+  } catch {
+    return null;
+  }
+}
+
+/** One resolvable bundle's patch files, in the order that bundle applies them. */
+async function bundlePatchPaths(bundle: string, profilesDir: string, profileDir: string): Promise<string[]> {
+  const dirs = path.isAbsolute(bundle)
+    ? [bundle]
+    : [path.join(profilesDir, 'node_modules', bundle), path.join(profileDir, 'node_modules', bundle)];
+
+  for (const dir of dirs) {
+    let raw: string;
+
+    try {
+      raw = await readRegularFile(path.join(dir, 'package.json'), 'utf8');
+    } catch {
+      continue;
+    }
+
+    try {
+      return bundlePatchFiles(dir, BundleManifestSchema.parse(JSON.parse(raw)));
+    } catch {
+      return [];
+    }
+  }
+
+  return [];
+}
+
+/** Whether an installed bundle package's own patch list declares the llm-pi-ai row. */
+async function bundleDeclaresLlm(bundle: string, profilesDir: string, profileDir: string): Promise<boolean> {
+  const files = await bundlePatchPaths(bundle, profilesDir, profileDir);
+
+  for (const file of files) {
+    if (await patchDeclaresLlm(file)) return true;
+  }
+
+  return false;
+}
+
+/**
+ * The llm-pi-ai config inherited from the profile's bundle layers: bundle
+ * order, then patch order, with a later wholesale-replacing config winning.
+ */
+async function inheritedLlmConfig(
+  bundles: readonly string[],
+  profilesDir: string,
+  profileDir: string,
+): Promise<JsonValue | undefined> {
+  let inherited: JsonValue | undefined;
+
+  for (const bundle of bundles) {
+    for (const file of await bundlePatchPaths(bundle, profilesDir, profileDir)) {
+      const rows = await readDeclaredPatch(file);
+
+      if (rows === null) continue;
+
+      for (const row of rows) {
+        for (const declaration of llmDeclarations(row)) {
+          if (declaration.config !== undefined) inherited = declaration.config;
+        }
+      }
+    }
+  }
+
+  return inherited;
+}
+
+/**
+ * A home-level `$DSH_HOME/cordis.patch.yml` llm-pi-ai entry applies after the
+ * profile and replaces its config wholesale, so delivered candidates would be
+ * unavailable. An inserted entry is equally unsafe to target.
+ */
+async function dshHomeOverride(root: string): Promise<string | null> {
+  const file = path.join(root, 'cordis.patch.yml');
+  const rows = await readDeclaredPatch(file);
+
+  if (rows === null) return null;
+
+  for (const row of rows) {
+    for (const declaration of llmDeclarations(row)) {
+      if (declaration.inserted || declaration.config !== undefined) return file;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * The initialized profiles whose composition provides the llm-pi-ai row:
+ * the base bundle (which declares it), the profile's own explicit patch row,
+ * or an installed bundle whose patch declares the row. SDK-only profiles with
+ * no such row are excluded; no profile is created.
+ */
+async function dshProfilePatches(root: string): Promise<string[]> {
+  const profilesDir = path.join(root, 'profiles');
+  let names: string[];
+
+  try {
+    names = (await fs.promises.readdir(profilesDir, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
+    throw error;
+  }
+
+  const files: string[] = [];
+
+  for (const name of names.sort()) {
+    const profileDir = path.join(profilesDir, name);
+    const bundles = await profileBundles(profileDir);
+
+    if (bundles === null) continue;
+
+    const patch = path.join(profileDir, 'cordis.patch.yml');
+    let eligible = bundles.includes(DSH_BASE_BUNDLE) || await patchDeclaresLlm(patch);
+
+    for (const bundle of eligible ? [] : bundles) {
+      if (await bundleDeclaresLlm(bundle, profilesDir, profileDir)) {
+        eligible = true;
+        break;
+      }
+    }
+
+    if (eligible) files.push(patch);
+  }
+
+  return files;
+}
+
+function dshEntry(model: DeliveredModel): JsonObject {
+  const entry: JsonObject = { id: model.model_id, name: model.name };
+  const input = declaredInput(model);
+
+  if (model.context_window !== undefined) entry.contextWindow = model.context_window;
+
+  if (model.max_tokens !== undefined) entry.maxTokens = model.max_tokens;
+
+  if (input !== undefined) entry.input = input;
+
+  return entry;
+}
+
+function readDshPatch(file: string, raw: string | null): DshRow[] {
+  if (raw === null || raw.trim() === '') return [];
+
+  try {
+    return DshPatchSchema.parse(parseYaml(raw));
+  } catch (error) {
+    throw failModelFile(file, `it does not parse as YAML (${messageOf(error)})`);
+  }
+}
+
+interface NestedLlm {
+  path: (string | number)[];
+  row: DshRow;
+}
+
+function nestedLlm(row: DshRow, base: (string | number)[]): NestedLlm | undefined {
+  const inserts = row.insert ?? [];
+
+  for (let at = 0; at < inserts.length; at++) {
+    let candidate: DshRow;
+
+    try {
+      candidate = DshRowSchema.parse(inserts[at]);
+    } catch {
+      continue;
+    }
+
+    const nodePath = [...base, 'insert', at];
+
+    if (candidate.id === DSH_LLM_ROW_ID || candidate.name === DSH_LLM_ROW_NAME) return { path: nodePath, row: candidate };
+
+    const deeper = nestedLlm(candidate, nodePath);
+
+    if (deeper) return deeper;
+  }
+
+  return undefined;
+}
+
+function findNestedLlm(rows: DshRow[]): NestedLlm | undefined {
+  for (let at = 0; at < rows.length; at++) {
+    const found = nestedLlm(rows[at], [at]);
+
+    if (found) return found;
+  }
+
+  return undefined;
+}
+
+function dshConfig(file: string, config: JsonValue | undefined): DshConfig {
+  try {
+    return DshLlmConfigSchema.parse(config ?? {});
+  } catch (error) {
+    throw failModelFile(file, `its llm-pi-ai config does not have the expected shape (${messageOf(error)})`);
+  }
+}
+
+type DshEdit =
+  | { kind: 'append-row'; row: JsonObject }
+  | { kind: 'set-provider'; path: (string | number)[]; provider: JsonObject }
+  | { kind: 'set-config'; path: (string | number)[]; config: JsonObject }
+  | { kind: 'clear-provider'; path: (string | number)[]; remainingProviders: number; dropConfig: boolean; dropRow: boolean };
+
+async function writeDsh(file: string, raw: string | null, edit: DshEdit): Promise<PlannedWrite | null> {
+  const doc = raw === null || raw.trim() === '' ? new YAML.Document([]) : YAML.parseDocument(raw);
+
+  if (doc.errors.length > 0) throw failModelFile(file, `it does not parse as YAML (${doc.errors[0]?.message ?? 'unknown error'})`);
+
+  switch (edit.kind) {
+    case 'append-row':
+      doc.add(doc.createNode(edit.row));
+      break;
+    case 'set-provider':
+      doc.setIn([...edit.path, 'config', 'providers', MANAGED_PROVIDER], doc.createNode(edit.provider));
+      break;
+    case 'set-config':
+      doc.setIn([...edit.path, 'config'], doc.createNode(edit.config));
+      break;
+    case 'clear-provider':
+      doc.deleteIn([...edit.path, 'config', 'providers', MANAGED_PROVIDER]);
+
+      if (edit.remainingProviders === 0) doc.deleteIn([...edit.path, 'config', 'providers']);
+
+      if (edit.dropConfig) doc.deleteIn([...edit.path, 'config']);
+
+      if (edit.dropRow) doc.deleteIn(edit.path);
+      break;
+  }
+
+  const next = doc.toString();
+
+  return next === raw ? null : planWrite(file, next);
+}
+
+async function planDsh(context: ReconcileContext): Promise<Plan> {
+  const { file } = context;
+  const raw = await readFileSafe(file);
+  const rows = readDshPatch(file, raw);
+  const topIndex = rows.findLastIndex((row) => row.id === DSH_LLM_ROW_ID && row.insert === undefined);
+  const nested = topIndex === -1 ? findNestedLlm(rows) : undefined;
+  const targetRow = topIndex === -1 ? nested?.row : rows[topIndex];
+  const targetPath: (string | number)[] | undefined = topIndex === -1 ? nested?.path : [topIndex];
+  const desired = context.cleanupOnly ? [] : context.models;
+  const desiredModelIds = new Set(desired.map((model) => model.model_id));
+
+  if (targetRow === undefined && desired.length === 0) return { write: null };
+
+  const profileDir = path.dirname(file);
+  const bundles = await profileBundles(profileDir) ?? [];
+  const inherited = await inheritedLlmConfig(bundles, path.dirname(profileDir), profileDir);
+
+  const rowConfig = targetRow === undefined
+    ? inherited
+    : targetRow.config ?? (topIndex === -1 ? undefined : inherited);
+
+  const base = dshConfig(file, rowConfig);
+  const providers = base.providers ?? {};
+  const provider = providers[MANAGED_PROVIDER];
+  const expectedBase = desired[0] ? providerBaseUrl(desired[0].base_url) : undefined;
+
+  const dshFields: JsonObject = provider === undefined ? {} : { ...JsonObjectSchema.parse(provider) };
+
+  delete dshFields.models;
+
+  // As for OpenClaw and Hermes: a container teamai wrote is replaceable, so a rotated endpoint reaches the member.
+  const teamaiProvider = provider !== undefined
+    && authoredFieldsIntact(dshFields, DSH_CONTAINER_KEYS, context.previousRecord?.containerHash);
+
+  if (provider && desired.length > 0) {
+    if (!teamaiProvider && provider.baseURL !== undefined && providerBaseUrl(provider.baseURL) !== expectedBase) {
+      throw conflictModelFile(file, MANAGED_PROVIDER, 'a different baseURL');
+    }
+
+    if (provider.api !== undefined && provider.api !== 'openai-completions') {
+      throw conflictModelFile(file, MANAGED_PROVIDER, `api "${provider.api}"`);
+    }
+
+    if (provider.apiKeyEnv !== undefined && provider.apiKeyEnv !== DSH_CREDENTIAL_REF) {
+      throw conflictModelFile(file, MANAGED_PROVIDER, `credential reference "${provider.apiKeyEnv}"`);
+    }
+  }
+
+  const previous = context.previousEntries;
+  const nextEntries: EntryRecord = {};
+  const keptModels: JsonObject[] = [];
+  const byId = new Set<string>();
+  let removedManaged = false;
+
+  for (const model of provider?.models ?? []) {
+    if (byId.has(model.id)) throw failModelFile(file, `model "${model.id}" appears more than once`);
+
+    byId.add(model.id);
+    const prior = previous[model.id];
+    const isManaged = prior !== undefined && modelHash(model) === prior.hash;
+
+    if (isManaged && (desired.length === 0 || (context.fullSnapshot && !desiredModelIds.has(model.id)))) {
+      removedManaged = true;
+      continue;
+    }
+
+    if (!isManaged && desiredModelIds.has(model.id)) {
+      const wanted = desired.find((candidate) => candidate.model_id === model.id);
+
+      if (wanted === undefined) throw conflictModelFile(file, MANAGED_PROVIDER, `a model "${model.id}" this delivery does not manage`);
+      const entry = dshEntry(wanted);
+
+      if (!isDeepStrictEqual(model, entry)) throw conflictModelFile(file, MANAGED_PROVIDER, `a model "${model.id}" this delivery does not manage`);
+
+      nextEntries[model.id] = { provider: wanted.provider, name: wanted.name, hash: modelHash(entry) };
+      continue;
+    }
+
+    if (isManaged) nextEntries[model.id] = prior;
+
+    keptModels.push(JsonObjectSchema.parse(model));
+  }
+
+  const nextModels = [...keptModels];
+
+  for (const model of desired) {
+    const entry = dshEntry(model);
+    const at = nextModels.findIndex((value) => value.id === model.model_id);
+
+    if (at >= 0) nextModels[at] = entry;
+    else nextModels.push(entry);
+
+    nextEntries[model.model_id] = { provider: model.provider, name: model.name, hash: modelHash(entry) };
+  }
+
+  if (desired.length === 0 && !removedManaged) {
+    // A model the member edited is no longer teamai's: the provider stays, and so does the credential reference the
+    // cleanup would otherwise drop while the model still points at it.
+    const memberKept = (provider?.models ?? []).some((value) => {
+      const id = jsonObjectOf(value)?.id;
+
+      return id !== undefined && previous[String(id)]?.hash !== modelHash(value);
+    });
+
+    return memberKept ? { write: null, retainsProvider: true } : { write: null };
+  }
+
+  let nextProvider: JsonObject | undefined;
+  let retainsProvider = false;
+
+  if (desired.length > 0) {
+    nextProvider = {
+      ...JsonObjectSchema.parse(provider ?? {}),
+      apiKeyEnv: DSH_CREDENTIAL_REF,
+      api: 'openai-completions',
+      baseURL: expectedBase ?? '',
+      models: nextModels,
+    };
+  } else if (provider !== undefined) {
+    const fields: JsonObject = { ...JsonObjectSchema.parse(provider) };
+
+    delete fields.models;
+
+    if (nextModels.length > 0 || !authoredFieldsIntact(fields, DSH_CONTAINER_KEYS, context.previousRecord?.containerHash)) {
+      nextProvider = { ...JsonObjectSchema.parse(provider), models: nextModels };
+      retainsProvider = true;
+    }
+  }
+
+  const nextProviders: Record<string, JsonObject> = {};
+
+  for (const [key, value] of Object.entries(providers)) {
+    if (key !== MANAGED_PROVIDER) nextProviders[key] = JsonObjectSchema.parse(value);
+  }
+
+  if (nextProvider !== undefined) nextProviders[MANAGED_PROVIDER] = nextProvider;
+
+  const nextConfig: JsonObject = { ...JsonObjectSchema.parse(base), providers: nextProviders };
+
+  if (Object.keys(nextProviders).length === 0) delete nextConfig.providers;
+
+  const rowCreated = targetRow === undefined ? true : context.previousRecord?.rowCreated ?? false;
+
+  const rowHadConfig = targetRow === undefined
+    ? false
+    : context.previousRecord?.rowHadConfig ?? (targetRow.config !== undefined);
+
+  let edit: DshEdit;
+
+  if (targetRow === undefined || targetPath === undefined) {
+    edit = { kind: 'append-row', row: { id: DSH_LLM_ROW_ID, name: DSH_LLM_ROW_NAME, config: nextConfig } };
+  } else if (desired.length > 0) {
+    const seedInherited = topIndex !== -1 && targetRow.config === undefined && inherited !== undefined;
+
+    edit = seedInherited
+      ? { kind: 'set-config', path: targetPath, config: nextConfig }
+      : { kind: 'set-provider', path: targetPath, provider: nextProvider ?? {} };
+  } else if (nextProvider !== undefined) {
+    edit = { kind: 'set-provider', path: targetPath, provider: nextProvider };
+  } else {
+    const remainingProviders = Object.keys(nextProviders).length;
+
+    const restored = inherited !== undefined
+      && stableJson(JsonValueSchema.parse(nextConfig)) === stableJson(inherited);
+
+    const emptyConfig = Object.keys(nextConfig).length === 0;
+    const dropConfig = topIndex !== -1 && !rowHadConfig && (restored || (remainingProviders === 0 && emptyConfig));
+
+    edit = {
+      kind: 'clear-provider',
+      path: targetPath,
+      remainingProviders,
+      dropConfig,
+      dropRow: rowCreated && dropConfig,
+    };
+  }
+
+  return {
+    write: await writeDsh(file, raw, edit),
+    retainsProvider,
+    record: Object.keys(nextEntries).length > 0
+      ? {
+        agent: 'dsh',
+        provider: MANAGED_PROVIDER,
+        entries: nextEntries,
+        containerHash: modelHash({
+          apiKeyEnv: DSH_CREDENTIAL_REF,
+          api: 'openai-completions',
+          baseURL: expectedBase ?? '',
+        }),
+        rowCreated,
+        rowHadConfig,
+      }
+      : undefined,
+  };
+}
+
+// ─── DSH credential store ────────────────────────────────────────────────────
+
+const CredentialDocumentSchema = z.object({
+  version: z.literal(1),
+  refs: z.record(z.string(), z.string()).default({}),
+  records: z.record(z.string(), JsonValueSchema).default({}),
+}).strict();
+
+type CredentialDocument = z.infer<typeof CredentialDocumentSchema>;
+
+function readCredentials(file: string, raw: string | null): CredentialDocument {
+  if (raw === null || raw.trim() === '') return { version: 1, refs: {}, records: {} };
+
+  try {
+    return CredentialDocumentSchema.parse(parseYaml(raw));
+  } catch (error) {
+    throw failModelFile(file, `it does not parse as the DSH credential store (${messageOf(error)})`);
+  }
+}
+
+async function writeCredentials(
+  file: string,
+  raw: string | null,
+  ref: string | undefined,
+  value: string | undefined,
+): Promise<PlannedWrite | null> {
+  const doc = raw === null || raw.trim() === '' ? new YAML.Document({}) : YAML.parseDocument(raw);
+
+  if (doc.errors.length > 0) throw failModelFile(file, `it does not parse as YAML (${doc.errors[0]?.message ?? 'unknown error'})`);
+
+  doc.setIn(['version'], 1);
+
+  if (ref !== undefined && value !== undefined) doc.setIn(['refs', ref], value);
+  else if (ref !== undefined) doc.deleteIn(['refs', ref]);
+
+  const next = doc.toString();
+
+  return next === raw ? null : planWrite(file, next, true);
+}
+
+interface CredentialInstallPlan {
+  write: PlannedWrite | null;
+  credential: CredentialRecord;
+}
+
+async function planCredentialInstall(
+  file: string,
+  key: string,
+  previousRecord: CredentialRecord | undefined,
+  hasPreviousManagedEntries: boolean,
+  fullSnapshot: boolean,
+): Promise<CredentialInstallPlan> {
+  const raw = await readFileSafe(file);
+  const document = readCredentials(file, raw);
+  const current = document.refs[DSH_CREDENTIAL_REF];
+  const incomingHash = contentHash(key);
+
+  if (current !== undefined && current !== '') {
+    const currentHash = contentHash(current);
+    const ours = previousRecord !== undefined && previousRecord.hash === currentHash;
+
+    if (currentHash !== incomingHash && (!ours || (hasPreviousManagedEntries && !fullSnapshot))) {
+      throw conflictModelFile(file, `refs.${DSH_CREDENTIAL_REF}`, 'a different API key');
+    }
+  }
+
+  return {
+    write: await writeCredentials(file, raw, DSH_CREDENTIAL_REF, key),
+    credential: {
+      ref: DSH_CREDENTIAL_REF,
+      hash: incomingHash,
+      created: raw === null || previousRecord?.created === true,
+      refOwned: previousRecord?.refOwned ?? current === undefined,
+    },
+  };
+}
+
+interface CredentialCleanupPlan {
+  write: PlannedWrite | null;
+}
+
+async function planCredentialCleanup(
+  file: string,
+  previousRecord: CredentialRecord,
+): Promise<CredentialCleanupPlan> {
+  const raw = await readFileSafe(file);
+
+  if (raw === null) return { write: null };
+
+  const document = readCredentials(file, raw);
+  const current = document.refs[DSH_CREDENTIAL_REF];
+  const removeRef = current !== undefined && contentHash(current) === previousRecord.hash && previousRecord.refOwned !== false;
+
+  const refs = removeRef
+    ? Object.fromEntries(Object.entries(document.refs).filter(([name]) => name !== DSH_CREDENTIAL_REF))
+    : document.refs;
+
+  const empty = Object.keys(refs).length === 0 && Object.keys(document.records).length === 0;
+
+  if (empty && previousRecord.created) return { write: await planWrite(file, null, true) };
+
+  if (empty) {
+    const doc = YAML.parseDocument(raw);
+
+    doc.deleteIn(['refs']);
+
+    const next = doc.toString();
+
+    return { write: next === raw ? null : await planWrite(file, next, true) };
+  }
+
+  return { write: await writeCredentials(file, raw, removeRef ? DSH_CREDENTIAL_REF : undefined, undefined) };
+}
+
+// ─── entry points ─────────────────────────────────────────────────────────────
+
+async function planDshCredentials(input: {
+  root: string;
+  models: readonly DeliveredModel[];
+  fullSnapshot: boolean;
+  previous: ModelDeliveryRecord | undefined;
+  cleanupOnly: boolean;
+  writes: PlannedWrite[];
+  record: ModelDeliveryRecord;
+  retainedStores: ReadonlySet<string>;
+}): Promise<void> {
+  const { root, models, fullSnapshot, previous, cleanupOnly, writes, record, retainedStores } = input;
+  const credentials: NonNullable<ModelDeliveryRecord['credentials']> = {};
+  const priorCredentials = { ...previous?.credentials };
+
+  // A provider the member keeps now owns its credential too. Later cleanup must not revoke it.
+  for (const file of retainedStores) {
+    const credential = priorCredentials[file];
+
+    if (credential) priorCredentials[file] = { ...credential, refOwned: false };
+  }
+
+  if (cleanupOnly) {
+    for (const [file, credential] of Object.entries(priorCredentials)) {
+      if (retainedStores.has(file)) {
+        credentials[file] = credential;
+        continue;
+      }
+
+      const plan = await planCredentialCleanup(file, credential);
+
+      if (plan.write) writes.push(plan.write);
+    }
+
+    if (Object.keys(credentials).length > 0) record.credentials = credentials;
+
+    return;
+  }
+
+  const credentialFile = path.join(root, '.credentials.yaml');
+  const [first] = models;
+
+  if (first === undefined) return;
+
+  const managedBefore = Object.values(previous?.files ?? {}).some((file) =>
+    file.agent === 'dsh' && Object.keys(file.entries).length > 0);
+
+  const install = await planCredentialInstall(
+    credentialFile,
+    first.api_key,
+    priorCredentials[credentialFile],
+    managedBefore,
+    fullSnapshot,
+  );
+
+  if (install.write) writes.push(install.write);
+
+  credentials[credentialFile] = install.credential;
+
+  // A moved root must not leave the old store's reference behind.
+  for (const [file, credential] of Object.entries(priorCredentials)) {
+    if (file === credentialFile) continue;
+    const plan = await planCredentialCleanup(file, credential);
+
+    if (plan.write) writes.push(plan.write);
+  }
+
+  record.credentials = credentials;
+}
+
+export async function reconcileOpenclawModels(
+  models: readonly DeliveredModel[],
+  fullSnapshot: boolean,
+  previous: ModelDeliveryRecord | undefined,
+  root: string,
+  commit?: ModelDeliveryCommit,
+): Promise<ModelDeliveryRecord> {
+  checkModels(models);
+
+  const cleanupOnly = models.length === 0;
+
+  if (cleanupOnly && !fullSnapshot) return previous ?? { version: 1, files: {} };
+
+  const current = resolveOpenclawConfigPath(realHost(), root);
+  const targets = new Map<string, boolean>();
+
+  for (const [file, record] of Object.entries(previous?.files ?? {})) {
+    if (record.agent === 'openclaw') targets.set(file, true);
+  }
+
+  if (!cleanupOnly) targets.set(current, false);
+
+  const writes: PlannedWrite[] = [];
+  const files: ModelDeliveryRecord['files'] = {};
+
+  for (const [file, wasManaged] of targets) {
+    const plan = await planOpenclaw({
+      file,
+      models,
+      cleanupOnly: wasManaged || cleanupOnly,
+      fullSnapshot,
+      previousEntries: previous?.files[file]?.entries ?? {},
+      previousRecord: previous?.files[file],
+    });
+
+    if (plan.write) writes.push(plan.write);
+
+    if (plan.record) files[file] = plan.record;
+  }
+
+  const record: ModelDeliveryRecord = { version: 1, files };
+
+  await commitWrites(writes, record, commit);
+
+  return record;
+}
+
+export async function reconcileHermesModels(
+  models: readonly DeliveredModel[],
+  fullSnapshot: boolean,
+  previous: ModelDeliveryRecord | undefined,
+  root: string,
+  commit?: ModelDeliveryCommit,
+): Promise<ModelDeliveryRecord> {
+  checkModels(models);
+
+  const cleanupOnly = models.length === 0;
+
+  if (cleanupOnly && !fullSnapshot) return previous ?? { version: 1, files: {} };
+
+  const current = path.join(root, 'config.yaml');
+  const targets = new Map<string, boolean>();
+
+  for (const [file, record] of Object.entries(previous?.files ?? {})) {
+    if (record.agent === 'hermes') targets.set(file, true);
+  }
+
+  if (!cleanupOnly) targets.set(current, false);
+
+  const writes: PlannedWrite[] = [];
+  const files: ModelDeliveryRecord['files'] = {};
+
+  for (const [file, wasManaged] of targets) {
+    const plan = await planHermes({
+      file,
+      models,
+      cleanupOnly: wasManaged || cleanupOnly,
+      fullSnapshot,
+      previousEntries: previous?.files[file]?.entries ?? {},
+      previousRecord: previous?.files[file],
+    });
+
+    if (plan.write) writes.push(plan.write);
+
+    if (plan.record) files[file] = plan.record;
+  }
+
+  const record: ModelDeliveryRecord = { version: 1, files };
+
+  await commitWrites(writes, record, commit);
+
+  return record;
+}
+
+export async function reconcileDshModels(
+  models: readonly DeliveredModel[],
+  fullSnapshot: boolean,
+  previous: ModelDeliveryRecord | undefined,
+  root: string,
+  commit?: ModelDeliveryCommit,
+): Promise<ModelDeliveryRecord> {
+  checkModels(models);
+
+  const cleanupOnly = models.length === 0;
+
+  if (cleanupOnly && !fullSnapshot) return previous ?? { version: 1, files: {} };
+
+  if (!cleanupOnly) {
+    const override = await dshHomeOverride(root);
+
+    if (override !== null) {
+      throw new Error(
+        `apply_model_config: ${override} configures llm-pi-ai at the home layer, which applies after every profile `
+        + 'and replaces the profile config wholesale; the delivered candidates would be unavailable. Remove that entry first.',
+      );
+    }
+  }
+
+  const targets = new Map<string, boolean>();
+
+  for (const [file, record] of Object.entries(previous?.files ?? {})) {
+    if (record.agent === 'dsh') targets.set(file, true);
+  }
+
+  if (!cleanupOnly) {
+    const patches = await dshProfilePatches(root);
+
+    if (patches.length === 0) {
+      throw new Error(
+        'apply_model_config: DeepSeek Harness has no initialized profile that provides the llm-pi-ai row '
+        + `under ${root}; provider settings are persisted per profile, so start dsh once (or add the row to a profile) and retry`,
+      );
+    }
+
+    for (const file of patches) targets.set(file, false);
+  }
+
+  const writes: PlannedWrite[] = [];
+  const files: ModelDeliveryRecord['files'] = {};
+  const retainedStores = new Set<string>();
+
+  for (const [file, wasManaged] of targets) {
+    const plan = await planDsh({
+      file,
+      models,
+      cleanupOnly: wasManaged || cleanupOnly,
+      fullSnapshot,
+      previousEntries: previous?.files[file]?.entries ?? {},
+      previousRecord: previous?.files[file],
+    });
+
+    if (plan.write) writes.push(plan.write);
+
+    if (plan.record) files[file] = plan.record;
+
+    if (plan.retainsProvider) retainedStores.add(path.resolve(path.dirname(file), '..', '..', '.credentials.yaml'));
+  }
+
+  const record: ModelDeliveryRecord = { version: 1, files };
+
+  await planDshCredentials({ root, models, fullSnapshot, previous, cleanupOnly, writes, record, retainedStores });
+  await commitWrites(writes, record, commit);
+
+  return record;
+}
+
+interface ModelFileEntry { name?: string; value: ModelDeliveryValue }
+
+/** Read back the managed candidates still present in the files. */
+export async function scanDeliveredModels(
+  agent: ModelConfigTool,
+  record: ModelDeliveryRecord | undefined,
+): Promise<ModelDeliveryEntry[]> {
+  if (!record) return [];
+
+  const found: ModelDeliveryEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const [file, fileRecord] of Object.entries(record.files)) {
+    if (fileRecord.agent !== agent) continue;
+
+    let raw: string | null;
+
+    try {
+      raw = await readFileSafe(file);
+    } catch {
+      continue;
+    }
+
+    if (raw === null) continue;
+
+    let entries: Map<string, ModelFileEntry>;
+
+    try {
+      entries = agent === 'openclaw' ? openclawFileEntries(file, raw) : agent === 'hermes' ? hermesFileEntries(file, raw) : dshFileEntries(file, raw);
+    } catch {
+      continue;
+    }
+
+    for (const [modelId, entry] of Object.entries(fileRecord.entries)) {
+      const actual = entries.get(modelId);
+
+      if (actual === undefined || modelHash(actual.value) !== entry.hash) continue;
+
+      if (seen.has(modelId)) continue;
+      seen.add(modelId);
+
+      const foundEntry: ModelDeliveryEntry = {
+        provider: entry.provider,
+        model_id: modelId,
+        source: 'enterprise',
+      };
+
+      const name = actual.name ?? entry.name;
+
+      if (name !== undefined) foundEntry.name = name;
+
+      found.push(foundEntry);
+    }
+  }
+
+  return found.sort((left, right) => left.model_id.localeCompare(right.model_id));
+}
+
+function openclawFileEntries(file: string, raw: string): Map<string, ModelFileEntry> {
+  const read = readOpenclaw(file, raw);
+  const provider = read.document.models?.providers?.[MANAGED_PROVIDER];
+  const entries = new Map<string, ModelFileEntry>();
+
+  for (const model of provider?.models ?? []) {
+    entries.set(model.id, { name: model.name, value: model });
+  }
+
+  return entries;
+}
+
+function hermesFileEntries(file: string, raw: string): Map<string, ModelFileEntry> {
+  const document = readHermes(file, raw);
+  const entries = new Map<string, ModelFileEntry>();
+
+  for (const [id, model] of Object.entries(document.providers?.[MANAGED_PROVIDER]?.models ?? {})) {
+    entries.set(id, { value: model });
+  }
+
+  return entries;
+}
+
+function dshFileEntries(file: string, raw: string): Map<string, ModelFileEntry> {
+  const rows = readDshPatch(file, raw);
+  const entries = new Map<string, ModelFileEntry>();
+  const targets: DshRow[] = [];
+
+  for (const row of rows) {
+    if (row.id === DSH_LLM_ROW_ID && row.insert === undefined) targets.push(row);
+  }
+
+  const nested = findNestedLlm(rows);
+
+  if (nested) targets.push(nested.row);
+
+  for (const row of targets) {
+    const config = dshConfig(file, row.config);
+
+    for (const model of config.providers?.[MANAGED_PROVIDER]?.models ?? []) {
+      entries.set(model.id, { name: model.name, value: model });
+    }
+  }
+
+  return entries;
 }

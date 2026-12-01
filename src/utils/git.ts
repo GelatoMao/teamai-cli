@@ -1,15 +1,21 @@
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawnSync, type ChildProcess } from 'node:child_process';
+import diagnostics from 'node:diagnostics_channel';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { realpath } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import fse from 'fs-extra';
-import { simpleGit, type SimpleGit, type SimpleGitOptions, type outputHandler } from 'simple-git';
+import { copyRegularTree, openRegularFileSync, readRegularFile } from '@teamai/shared/regular-file';
+import { GitError, simpleGit, type SimpleGit, type SimpleGitOptions, type outputHandler } from 'simple-git';
 import { z } from 'zod';
-import { execCommand } from './exec.js';
+import { execCommand } from '@teamai/shared/exec';
+import { descendantsOf, signalChild, signalStillRunning } from '@teamai/shared/process-group';
 import { errnoCode } from './fs.js';
 import { GitAnswers } from './git-answers.js';
 import { gitFindsNoRepository, linkedWorktreesStamp, repositoryStamp } from './git-discovery.js';
-import { log } from './logger.js';
+import { log } from '@teamai/shared/log';
+import { mergeTeamConfig } from './yaml.js';
 
 /** What simple-git accepts as a custom binary without its unsafe opt-in. */
 const SIMPLE_GIT_SAFE_BINARY = /^([a-z]:)?([a-z0-9/.\\_~-]+)$/i;
@@ -111,7 +117,7 @@ const NATIVE_MAGIC = new Set(['7f454c46', 'feedface', 'feedfacf', 'cefaedfe', 'c
 function isNativeExecutable(file: string): boolean {
   try {
     fs.accessSync(file, fs.constants.X_OK);
-    const fd = fs.openSync(file, 'r');
+    const fd = openRegularFileSync(file);
 
     try {
       const head = Buffer.alloc(4);
@@ -161,17 +167,19 @@ export function disableGitTerminalPrompt(): void {
 }
 
 /**
- * Block timeout for git subprocesses spawned by `teamai init` pushes and by
- * every write or refresh of a side branch (reports, learnings), which holds
- * that branch's lock while git runs. simple-git's `timeout.block` kills the
- * spawned process when it produces no output for this long (unlike
- * `withTimeout`, a Promise.race that only stops awaiting while the child keeps
- * running and holds the Node event loop open).
+ * Block timeout for git subprocesses spawned by `teamai init` pushes, by the
+ * team repo's pull, fetch and push, and by every write or refresh of a side
+ * branch (reports, learnings), which holds that branch's lock while git runs.
+ * simple-git's `timeout.block` kills the spawned process when it produces no
+ * output for this long (unlike `withTimeout`, a Promise.race that only stops
+ * awaiting while the child keeps running and holds the Node event loop open).
  *
- * Not global: a ceiling here would also kill legitimate slow clones/fetches/
- * rebases of the team repo in unrelated commands. The env var lets a slow link
- * or a very large team repo raise the ceiling without a new release. Read at
- * call time (not module load) so tests can override it.
+ * Not global: local commands (checkout, reset, rebase) of the team repo stay
+ * on {@link createGit}, since they print nothing while they work. The remote
+ * calls run with `--progress`, so a slow transfer that is still moving keeps
+ * resetting the timeout and only a silent one is ended. The env var lets a
+ * slow link or a very large team repo raise the ceiling without a new release.
+ * Read at call time (not module load) so tests can override it.
  *
  * Validates the env var: a non-numeric, negative, or non-finite value falls
  * back to the default rather than reaching simple-git (which would either
@@ -192,6 +200,21 @@ export function gitBlockTimeoutMs(): number {
 }
 
 /**
+ * Git config that lets a checkout hold a path longer than Windows' `MAX_PATH`.
+ * Git reads `core.longpaths` per process, so every command teamai starts
+ * carries it: the shared clients as config, and a clone started without
+ * simple-git as `-c` arguments ({@link longPathArgs}).
+ */
+export function longPathConfig(platform: NodeJS.Platform = process.platform): string[] {
+  return platform === 'win32' ? ['core.longpaths=true'] : [];
+}
+
+/** {@link longPathConfig} as command-line arguments, for a `git` started without simple-git. */
+export function longPathArgs(platform: NodeJS.Platform = process.platform): string[] {
+  return longPathConfig(platform).flatMap((entry) => ['-c', entry]);
+}
+
+/**
  * Create a SimpleGit instance for a given base path.
  *
  * Authentication is handled by the provider's remote URL or by normal Git
@@ -204,7 +227,7 @@ export function gitBlockTimeoutMs(): number {
 export function createGit(basePath?: string, abort?: AbortSignal): SimpleGit {
   // Role filtering happens after checkout: an inactive skill's long path can
   // otherwise block the whole pull. Keep this override in the Git process.
-  const config = process.platform === 'win32' ? ['core.longpaths=true'] : [];
+  const config = longPathConfig();
 
   const options: Partial<SimpleGitOptions> = {
     binary: gitBinary(),
@@ -276,31 +299,148 @@ export async function readBlobs(repoPath: string, specs: readonly string[]): Pro
 /**
  * Like {@link createGit}, but additionally kills any git subprocess that
  * produces no output for {@link gitBlockTimeoutMs}, so a stalled remote cannot
- * hold a branch lock or the CLI forever.
+ * hold a branch lock or the CLI forever. The timeout, and `abort` when it
+ * fires, end git with every process under it ({@link endProcessTree}):
+ * simple-git signals git alone, and a `git fetch` a pull started, or the ssh
+ * client under it, would survive and keep the CLI waiting on their output.
+ * A stalled command fails with a {@link GitStalledError} that names it.
  */
-export function createGitWithBlockTimeout(basePath?: string): SimpleGit {
+export function createGitWithBlockTimeout(basePath?: string, abort?: AbortSignal): SimpleGit {
   const block = gitBlockTimeoutMs();
+  // simple-git runs one command at a time per instance, so the one the timeout ended is the one failing.
+  let stalled: string | undefined;
 
-  // The kill reaches git alone: its HTTP helper would keep the stalled
-  // connection, and the CLI with it, until the server dropped it. curl's own
-  // stall limit ends the helper, a second after the kill so the kill still
-  // decides how the command fails.
+  // The kill reaches git's HTTP helper too, unless the process tree cannot be
+  // listed: then the helper would keep the stalled connection, and the CLI
+  // with it, until the server dropped it. curl's own stall limit ends the
+  // helper, a second after the kill so the kill still decides how the command fails.
   const config = [
-    ...(process.platform === 'win32' ? ['core.longpaths=true'] : []),
+    ...longPathConfig(),
     'http.lowSpeedLimit=1', `http.lowSpeedTime=${Math.ceil(block / 1000) + 1}`,
   ];
 
   const options: Partial<SimpleGitOptions> = {
     binary: gitBinary(),
+    abort,
     timeout: { block },
     config,
     allowEnvironment: [...GIT_ENVIRONMENT, ...Object.keys(process.env)],
+    errors: (error) => {
+      if (stalled === undefined || error === undefined) return error;
+      const command = stalled;
+      stalled = undefined;
+
+      return new GitStalledError(command, block);
+    },
   };
 
   if (basePath) options.baseDir = basePath;
   const git = simpleGit(options);
+  watchChildProcesses();
 
-  return git.outputHandler(markOutputSeen);
+  return git.outputHandler((command, stdout, stderr, args) => {
+    markOutputSeen(command, stdout, stderr, args);
+    const child = lastChildProcess;
+    lastChildProcess = undefined;
+
+    if (child?.stdout !== stdout) return;
+
+    // What the stop signals git through: the handle's own kill again, from the moment git is signalled.
+    const handle = {
+      pid: child.pid,
+      kill: (signal?: NodeJS.Signals | number): boolean => {
+        Reflect.deleteProperty(child, 'kill');
+
+        return signalChild(child, signal) === 'sent';
+      },
+    };
+
+    let isStopping = false;
+
+    // simple-git ends git through this kill on both the timeout and the abort, the second while the first one's stop
+    // may still list the tree: that call joins the stop, or git would end first and the processes under it escape it.
+    child.kill = (signal) => {
+      if (isStopping) return true;
+      isStopping = true;
+
+      if (!abort?.aborted) stalled = gitCommandLine(args);
+
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return signalChild(handle, signal) === 'sent';
+
+      // git is signalled once its tree is listed: the processes under a git that ended move to init, out of its tree.
+      const end = (): void => { signalChild(handle, signal); };
+
+      void endProcessTree(handle).then(end, end);
+
+      return true;
+    };
+  });
+}
+
+/**
+ * A git command that printed nothing for the block timeout, ended with the processes it started. A GitError, which
+ * simple-git rejects with as it is; it would wrap any other error in a GitError holding only its text.
+ */
+export class GitStalledError extends GitError {
+  constructor(readonly command: string, blockMs: number) {
+    super(undefined, `${command} stalled: no output for ${blockMs / 1000}s, so teamai ended it and the processes it started. Set TEAMAI_INIT_PUSH_TIMEOUT_MS (milliseconds) to wait longer.`);
+    this.name = 'GitStalledError';
+  }
+}
+
+/** The git command line simple-git spawned, without the `-c key=value` pairs the factory puts first. */
+function gitCommandLine(args: readonly string[]): string {
+  let at = 0;
+
+  while (args[at] === '-c') at += 2;
+
+  return ['git', ...args.slice(at)].join(' ');
+}
+
+/**
+ * The child process Node created last. simple-git hands a spawned git's stdout
+ * to the output handler in the same tick as the spawn, so the block-timeout
+ * factory finds its git here, by that stdout: simple-git gives the handler no
+ * other way to the process.
+ */
+let lastChildProcess: ChildProcess | undefined;
+let watchingChildProcesses = false;
+
+// The output handler matches the process by its stdout, which is what proves it is the git spawned.
+const ChildProcessCreated = z.object({ process: z.custom<ChildProcess>((value) => value instanceof EventEmitter) });
+
+function watchChildProcesses(): void {
+  if (watchingChildProcesses) return;
+  watchingChildProcesses = true;
+  diagnostics.subscribe('child_process', (message) => {
+    const created = ChildProcessCreated.safeParse(message);
+    lastChildProcess = created.success ? created.data.process : undefined;
+  });
+}
+
+/**
+ * End `child` and every process under it. On Windows `taskkill /T /F`. Elsewhere
+ * SIGTERM to each, which git handles by removing its lock files and ssh by
+ * exiting; the tree is listed before any is signalled, because a killed
+ * parent's children move to init and can no longer be found from its pid.
+ * `child` is signalled through its handle, which reaches no later process given
+ * its pid, and each process under it only while it is still the one listed.
+ * When `ps` cannot list the tree, or read it again, only `child` is signalled.
+ */
+export async function endProcessTree(child: Pick<ChildProcess, 'pid' | 'kill'>): Promise<void> {
+  // A spawn that failed has no pid, and no tree.
+  if (child.pid === undefined) return;
+
+  if (process.platform === 'win32') {
+    await new Promise((resolve) => { execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, resolve); });
+
+    return;
+  }
+
+  const found = await descendantsOf(child.pid);
+
+  signalChild(child, 'SIGTERM');
+  await signalStillRunning(found, 'SIGTERM');
 }
 
 /**
@@ -322,7 +462,8 @@ export function createGitWithBlockTimeout(basePath?: string): SimpleGit {
  * With `identityFallback`, a commit git cannot attribute, as on a CI runner
  * with no user.email, is made as `TeamAI <teamai@localhost>` like a workflow
  * workspace commit. Only the git config keys left unset are filled in, so an
- * identity the user configured is kept.
+ * identity the user configured is kept. The identity is looked up only after
+ * a commit fails, so a commit git can attribute costs no extra git process.
  */
 export async function commitSkippingHooks(
   git: SimpleGit,
@@ -330,8 +471,18 @@ export async function commitSkippingHooks(
   paths?: readonly string[],
   options: { identityFallback?: boolean } = {},
 ) {
-  const identity = options.identityFallback ? await fallbackIdentityConfig(git) : [];
+  try {
+    return await commitWith(git, message, paths, []);
+  } catch (e) {
+    const identity = options.identityFallback ? await fallbackIdentityConfig(git) : [];
 
+    if (identity.length === 0) throw e;
+
+    return commitWith(git, message, paths, identity);
+  }
+}
+
+async function commitWith(git: SimpleGit, message: string, paths: readonly string[] | undefined, identity: readonly string[]) {
   if (paths === undefined && identity.length === 0) return git.commit(message, { '--no-verify': null });
   const commit = [...identity, '--literal-pathspecs', 'commit', '--no-verify', '-m', message];
 
@@ -422,7 +573,7 @@ export async function getHeadRev(localPath: string): Promise<string> {
 /**
  * Read the `origin` remote URL of the repo at localPath (or its enclosing repo).
  * Returns null when there is no origin remote or the path is not a git repo.
- * Used by single-repo mode to derive the provider/remote from the business repo.
+ * Used by self mode to derive the provider/remote from the business repo.
  */
 export async function getRemoteUrl(localPath: string, remoteName = 'origin'): Promise<string | null> {
   const git = createGit(localPath);
@@ -562,7 +713,7 @@ export function repoIdentity(url: string): string {
 /**
  * Whether the repo at localPath has at least one commit reachable from HEAD.
  * A freshly `git init`'d repo (HEAD points at an unborn branch) returns false.
- * Used by single-repo mode: knowledge worktrees/PRs need a base commit to exist.
+ * Used by self mode: knowledge worktrees/PRs need a base commit to exist.
  */
 export async function hasCommits(localPath: string): Promise<boolean> {
   const git = createGit(localPath);
@@ -583,7 +734,7 @@ export async function hasCommits(localPath: string): Promise<boolean> {
 /**
  * Stage and commit the given literal paths instead of the user's entire index.
  * Git hooks still run and may change the commit contents.
- * Best-effort helper for single-repo init: it seeds the business repo
+ * Best-effort helper for self-mode init: it seeds the business repo
  * with a base commit carrying the committed .teamai/ knowledge skeleton so later
  * knowledge PRs (which branch off HEAD) have something to branch from.
  *
@@ -656,19 +807,22 @@ export async function assertAttachedTeamRepo(git: SimpleGit, localPath: string):
  *     uncommitted files.
  *   Layer 2: if ff-only fails (diverged / ahead / no tracking) AND the repo is a
  *     dedicated clone root, realign to origin/<branch> via fetch + hard reset.
- *     On a non-dedicated path (e.g. a business-repo subdir in single-repo mode)
+ *     On a non-dedicated path (e.g. a business-repo subdir in self mode)
  *     a hard reset would wipe the user's working tree, so we re-throw the
  *     original error instead of resetting.
  * Before any hard reset we log.warn if it would discard local commits or
  * uncommitted changes, so the loss is never silent. A failed fetch is re-thrown
- * so the caller surfaces the real network/auth cause.
+ * so the caller surfaces the real network/auth cause. The pull and the fetch
+ * run under the block timeout; a pull that stalled is re-thrown as it is,
+ * since a fetch from the same remote would stall again.
  */
 export async function pullRepo(localPath: string, abort?: AbortSignal): Promise<string> {
   const git = createGit(localPath, abort);
+  const remote = createGitWithBlockTimeout(localPath, abort);
   await assertAttachedTeamRepo(git, localPath);
 
   try {
-    const result = await git.pull(['--ff-only']);
+    const result = await remote.pull(['--ff-only', '--progress']);
 
     if (result.summary.changes === 0 && result.summary.insertions === 0 && result.summary.deletions === 0) {
       return 'already up to date';
@@ -679,6 +833,7 @@ export async function pullRepo(localPath: string, abort?: AbortSignal): Promise<
     // ff-only failed. A hard reset to origin is the only recovery, but it is
     // destructive — only safe on a dedicated team-repo clone. On a business-repo
     // subdir it would bubble up to the user's repo, so bail and surface the cause.
+    if (err instanceof GitStalledError) throw err;
     const dedicated = await isDedicatedRepoRoot(localPath);
 
     if (!dedicated) {
@@ -689,7 +844,7 @@ export async function pullRepo(localPath: string, abort?: AbortSignal): Promise<
     const branch = (await git.revparse(['--abbrev-ref', 'HEAD'])).trim();
     const reason = err instanceof Error ? err.message : String(err);
     log.debug(`ff-only pull failed (${branch}), attempting fetch + hard reset: ${reason}`);
-    await git.fetch(['origin', branch]);
+    await remote.fetch(['--progress', 'origin', branch]);
 
     let ahead = 0;
 
@@ -741,9 +896,8 @@ const defaultBranchCache = new Map<string, string>();
  * matching-origin clone is always reused, so `--force` does not replace it.
  */
 export async function pullRepoFastForward(localPath: string): Promise<string> {
-  const git = createGit(localPath);
-  await assertAttachedTeamRepo(git, localPath);
-  const result = await git.pull(['--ff-only']);
+  await assertAttachedTeamRepo(createGit(localPath), localPath);
+  const result = await createGitWithBlockTimeout(localPath).pull(['--ff-only', '--progress']);
 
   if (result.summary.changes === 0 && result.summary.insertions === 0 && result.summary.deletions === 0) {
     return 'already up to date';
@@ -793,8 +947,8 @@ export async function getDefaultBranch(localPath: string): Promise<string> {
  * Push directly to whatever branch is checked out, whether that is `main`,
  * `master` or anything else. Used during init for first-time setup, and by CI.
  *
- * `opts.initPush` selects the spawn-level block timeout factory used by init
- * (see {@link createGitWithBlockTimeout}); other callers get the plain factory.
+ * The push runs under the block timeout (see {@link createGitWithBlockTimeout});
+ * `opts.initPush`, used by init, puts the add and commit under it too.
  *
  * Only `files` are committed: anything else already staged stays staged. Commits
  * an earlier push left behind are pushed even when `files` hold nothing new.
@@ -836,7 +990,7 @@ export async function pushRepoDirectly(
 
   // Use --set-upstream for first push on repos initialized from empty remotes
   const branch = (await git.revparse(['--abbrev-ref', 'HEAD'])).trim();
-  await git.push(['-u', 'origin', branch]);
+  await createGitWithBlockTimeout(localPath).push(['--progress', '-u', 'origin', branch]);
 
   return true;
 }
@@ -917,6 +1071,12 @@ export async function autoPushTeamRepo(repoPath: string, message: string, files:
 }
 
 /**
+ * What `autoPushViaMR` did: nothing pushed (nothing to commit, or the push failed, which it logged), or a branch pushed
+ * with the MR/PR it opened, null when none could be opened.
+ */
+export type MrPush = { pushed: false } | { pushed: true; prUrl: string | null };
+
+/**
  * Push changes via branch + MR/PR instead of direct push to main.
  * Creates a branch, commits, pushes, creates MR, then returns to default branch.
  * Logs other push failures; refuses detached team clones.
@@ -928,15 +1088,15 @@ export async function autoPushViaMR(
   teamConfig: { repo: string; provider?: string; reviewers?: string[] },
   localConfig: { repo: { remote: string; localPath: string }; username: string; provider?: string },
   opts: { initPush?: boolean } = {},
-): Promise<string | null> {
+): Promise<MrPush> {
   try {
-    const branchName = generateBranchName(localConfig.username);
+    const branchName = await unusedBranchName(repoPath, localConfig.username);
     const pushed = await pushRepoBranch(repoPath, message, files, branchName, { initPush: opts.initPush });
 
     if (!pushed) {
       log.debug('[git] autoPushViaMR: nothing to commit');
 
-      return null;
+      return { pushed: false };
     }
 
     const { createPrWithFallback } = await import('../push.js');
@@ -948,14 +1108,14 @@ export async function autoPushViaMR(
 
     await checkoutMaster(repoPath);
 
-    return prUrl;
+    return { pushed: true, prUrl };
   } catch (err) {
     DetachedTeamRepoError.rethrow(err);
     log.warn(`[git] autoPushViaMR failed (non-blocking): ${err instanceof Error ? err.message : String(err)}`);
 
     try { await checkoutMaster(repoPath); } catch { /* best effort */ }
 
-    return null;
+    return { pushed: false };
   }
 }
 
@@ -1006,7 +1166,9 @@ export async function remoteBranchExists(
   branchName: string,
 ): Promise<boolean | null> {
   try {
-    const out = await createGit(localPath).listRemote(['--heads', 'origin', `refs/heads/${branchName}`]);
+    // `listRemote` is a network call: bound it like the fetches (#1749), so a
+    // stalled remote returns "unknown" (null) instead of holding the caller.
+    const out = await createGitWithBlockTimeout(localPath).listRemote(['--heads', 'origin', `refs/heads/${branchName}`]);
 
     return out.trim().length > 0;
   } catch (e) {
@@ -1030,29 +1192,43 @@ export async function remoteBranchExists(
  * If the rebuilt tree matches what the remote branch already holds, nothing is
  * pushed and the function returns false.
  *
- * `opts.initPush` selects the spawn-level block timeout factory used by init
- * (see {@link createGitWithBlockTimeout}); other callers get the plain factory.
+ * With `opts.explicitBranch`, `branchName` is a destination the caller named
+ * (`teamai push --branch`). A destination from an earlier push is checked out
+ * and extended, or, when only origin has it, created from origin's tip, instead
+ * of `checkout -b` failing because the branch already exists.
+ *
+ * The fetch and the push run under the block timeout (see
+ * {@link createGitWithBlockTimeout}); `opts.initPush`, used by init, puts the
+ * local steps under it too.
  */
 export async function pushRepoBranch(
   localPath: string,
   message: string,
   files: string[],
   branchName: string,
-  opts: { reuseBranch?: boolean; initPush?: boolean } = {},
+  opts: { reuseBranch?: boolean; initPush?: boolean; explicitBranch?: boolean } = {},
 ): Promise<boolean> {
   const git = opts.initPush ? createGitWithBlockTimeout(localPath) : createGit(localPath);
+  const remote = createGitWithBlockTimeout(localPath);
   await assertAttachedTeamRepo(git, localPath);
 
   if (opts.reuseBranch) {
     // Fetch so the tree comparison below can see the remote branch's content.
     try {
-      await git.fetch(['origin', branchName]);
+      await remote.fetch(['--progress', 'origin', branchName]);
     } catch (e) {
       log.debug(`Could not fetch ${branchName}: ${e instanceof Error ? e.message : String(e)}`);
     }
 
     // -B resets a leftover local branch of the same name onto the default branch.
     await git.checkout(['-B', branchName]);
+  } else if (opts.explicitBranch) {
+    // Callers with a payload to copy prepare the destination before they write
+    // it, so HEAD is already there and a dirty working tree is never carried
+    // across a checkout. The fallback keeps direct callers working.
+    const current = (await git.revparse(['--abbrev-ref', 'HEAD'])).trim();
+
+    if (current !== branchName) await checkoutExplicitBranch(git, remote, localPath, branchName);
   } else {
     // Create and switch to new branch
     await git.checkoutLocalBranch(branchName);
@@ -1063,6 +1239,10 @@ export async function pushRepoBranch(
   const status = await git.status();
 
   if (status.staged.length === 0) {
+    // A destination from an earlier push keeps its unpushed commit: publish it
+    // instead of deleting the branch as a generated one is (#1827).
+    if (opts.explicitBranch) return settleExplicitWithoutCommit(git, remote, localPath, branchName);
+
     // checkout would otherwise carry unmatched copied files back to the
     // default branch as unstaged/untracked changes (#331).
     await git.reset(['--hard', 'HEAD']);
@@ -1078,6 +1258,8 @@ export async function pushRepoBranch(
   const diffOutput = await git.diff(['--cached', '--unified=0']);
 
   if (isMetadataOnlyDiff(diffOutput)) {
+    if (opts.explicitBranch) return settleExplicitWithoutCommit(git, remote, localPath, branchName);
+
     await git.reset(['--hard', 'HEAD']);
     await git.clean('f', ['-d']);
     const defaultBranch = await getDefaultBranch(localPath);
@@ -1102,14 +1284,332 @@ export async function pushRepoBranch(
       return false;
     }
 
-    await git.push(['--force-with-lease', '-u', 'origin', branchName]);
+    await remote.push(['--progress', '--force-with-lease', '-u', 'origin', branchName]);
 
     return true;
   }
 
-  await git.push(['-u', 'origin', branchName]);
+  await remote.push(['--progress', '-u', 'origin', branchName]);
 
   return true;
+}
+
+/**
+ * Check out the destination branch `teamai push --branch` named, which may
+ * already exist from an earlier push. A local branch is reused as it is, so an
+ * unpushed commit on it survives. One only origin has is fetched and created
+ * from origin's tip, so the new commit is a fast-forward. Only a destination
+ * with neither is created fresh.
+ */
+async function checkoutExplicitBranch(
+  git: SimpleGit,
+  remote: SimpleGit,
+  localPath: string,
+  branchName: string,
+): Promise<void> {
+  const localBranches: readonly string[] = await git.branchLocal().then(
+    (summary) => summary.all,
+    (): string[] => [],
+  );
+
+  if (localBranches.includes(branchName)) {
+    await git.checkout(branchName);
+
+    return;
+  }
+
+  if (await remoteBranchExists(localPath, branchName)) {
+    try {
+      await remote.fetch(['--progress', 'origin', branchName]);
+    } catch (e) {
+      log.debug(`Could not fetch ${branchName}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+
+    await git.checkout(['-b', branchName, `origin/${branchName}`]);
+
+    return;
+  }
+
+  await git.checkoutLocalBranch(branchName);
+}
+
+/** Shared files a pending edit is merged into on the destination branch; any other file is copied over it. */
+const MERGED_SHARED_FILES = ['teamai.yaml', 'env/env.yaml'] as const;
+
+/**
+ * Prepare the destination branch `teamai push --branch` named, before callers
+ * copy the resources to push into the working tree. Fetches origin, checks a
+ * local destination out (fast-forwarding it when it has no unpushed commit, or
+ * rebasing those commits onto origin's tip), and creates a missing local branch
+ * from origin. Runs with a clean working tree: the resources are copied after
+ * this, so switching branches cannot collide with them.
+ */
+export async function prepareExplicitBranch(localPath: string, branchName: string): Promise<void> {
+  const git = createGit(localPath);
+  const remote = createGitWithBlockTimeout(localPath);
+
+  const localBranches: readonly string[] = await git.branchLocal().then(
+    (summary) => summary.all,
+    (): string[] => [],
+  );
+
+  try {
+    await remote.fetch(['--progress', 'origin', branchName]);
+  } catch (e) {
+    log.debug(`Could not fetch ${branchName}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+
+  const localRef = `refs/heads/${branchName}`;
+  const originRef = `refs/remotes/origin/${branchName}`;
+  const localExists = localBranches.includes(branchName);
+  const originExists = await git.revparse(['--verify', `${originRef}^{commit}`]).then(() => true, () => false);
+
+  const [behind, ahead] = localExists && originExists
+    ? (await git.raw(['rev-list', '--left-right', '--count', `${originRef}...${localRef}`]))
+      .trim().split(/\s+/).map((count) => Number.parseInt(count, 10))
+    : [0, 0];
+
+  // Shared files whose pending edit is merged into the destination, not copied over it.
+  const prefix = localExists || originExists ? (await git.raw(['rev-parse', '--show-prefix'])).trimEnd() : '';
+  const editedFiles: Array<{ name: string; configPath: string; base: Awaited<ReturnType<typeof readFileAtRev>> }> = [];
+
+  if (localExists || originExists) {
+    for (const name of MERGED_SHARED_FILES) {
+      if ((await git.raw(['status', '--porcelain', '--', name])).trim() === '') continue;
+      const configPath = `${prefix}${name}`;
+      editedFiles.push({ name, configPath, base: await readFileAtRev(localPath, 'HEAD', configPath) });
+    }
+  }
+
+  let source = editedFiles.length ? await git.revparse(['--abbrev-ref', 'HEAD']) : null;
+
+  if (source === 'HEAD') source = await git.revparse(['HEAD']);
+
+  // Pending config or env edits may already be in the working tree; a checkout
+  // to the destination must not lose them, and its files must not block it.
+  const carried = await carryWorkingTree(git);
+
+  const mergedFiles = new Map<string, string>();
+
+  try {
+    if (!localExists) {
+      if (originExists) await git.checkout(['-b', branchName, originRef]);
+      else await git.checkoutLocalBranch(branchName);
+    } else {
+      await git.checkout(branchName);
+
+      if (behind && !ahead) await git.reset(['--hard', originRef]);
+
+      if (behind && ahead) {
+        try {
+          await git.rebase([originRef]);
+        } catch (e) {
+          await git.rebase(['--abort']).catch(() => undefined);
+          throw new Error(
+            `The destination branch ${branchName} has unpushed commits that conflict with ${originRef}: `
+            + `${e instanceof Error ? e.message : String(e)}. Resolve it in the team repo, then push again.`,
+            { cause: e },
+          );
+        }
+      }
+    }
+
+    for (const { name, configPath, base } of editedFiles) {
+      const entry = carried?.entries.find((candidate) => candidate.relative === configPath);
+
+      if (!carried || !source || !entry) continue;
+      const backup = path.join(carried.root, 'files', configPath);
+
+      try {
+        const destination = await readFileAtRev(localPath, 'HEAD', configPath);
+        const baseText = 'text' in base ? base.text : null;
+        const destinationText = 'text' in destination ? destination.text : null;
+
+        if (!entry.present) {
+          if (destinationText !== null && baseText !== destinationText) {
+            throw new Error('The destination changed the file you deleted.');
+          }
+
+          continue;
+        }
+
+        if (baseText !== destinationText) {
+          const file = await fse.lstat(destinationText === null ? backup : path.join(localPath, ...name.split('/')));
+
+          if (!file.isFile() || !(await fse.lstat(backup)).isFile()) throw new Error(`${name} is not a regular file.`);
+
+          const pending = await readRegularFile(backup, 'utf8');
+          const merged = mergeTeamConfig(baseText, pending, destinationText);
+          const mergedFile = path.join(carried.root, `merged-${name.replaceAll('/', '-')}`);
+          await fse.writeFile(mergedFile, merged, { encoding: 'utf8', mode: file.mode });
+          mergedFiles.set(configPath, mergedFile);
+        }
+      } catch (error) {
+        // Aborting: earlier merged files must not be restored onto the source branch.
+        mergedFiles.clear();
+        await git.checkout([source]);
+        throw new Error(
+          `Cannot apply ${name} to ${branchName}: ${error instanceof Error ? error.message : String(error)} `
+          + `Your edit is still in the team repo. Check out the destination and reapply it there, or push with --branch <new name>.`,
+          { cause: error },
+        );
+      }
+    }
+  } finally {
+    await restoreWorkingTree(git, carried, mergedFiles);
+  }
+}
+
+/** Working-tree changes set aside while a destination branch is checked out, and where their copies live. */
+interface CarriedWorkingTree {
+  root: string;
+  entries: Array<{ relative: string; present: boolean }>;
+}
+
+/**
+ * Move every working-tree change aside so a branch can be checked out, and
+ * clean them from the tree. The caller restores them with
+ * {@link restoreWorkingTree}. Only tracked and untracked changes git reports
+ * are carried; ignored files stay where they are.
+ */
+async function carryWorkingTree(git: SimpleGit): Promise<CarriedWorkingTree | null> {
+  const status = await git.status();
+
+  if (status.files.length === 0) return null;
+  const top = (await git.revparse(['--show-toplevel'])).trim();
+
+  if (!top) throw new Error('Could not resolve the team repo root to carry its uncommitted changes across the branch switch.');
+  const root = await fse.mkdtemp(path.join(os.tmpdir(), 'teamai-push-carry-'));
+  const entries: CarriedWorkingTree['entries'] = [];
+
+  // A staged rename reports its destination in `path` and its source in
+// `from`; the reset below recreates the source, so carry its removal too.
+  const changes = new Map<string, boolean>();
+
+  for (const file of status.files) {
+    const relative = file.path;
+
+    if (!relative || path.isAbsolute(relative) || relative.split(/[\\/]/u).includes('..')) continue;
+    // lstat, not pathExists: a dangling symlink exists and must be carried.
+    changes.set(relative, await fse.lstat(path.join(top, relative)).then(() => true, () => false));
+
+    // A rename source may also be recreated as a replacement file; keep the
+    // presence that entry recorded instead of forcing its removal.
+    if (file.from && file.from !== relative && !changes.has(file.from)) changes.set(file.from, false);
+  }
+
+  let resetStarted = false;
+
+  try {
+    for (const [relative, present] of changes) {
+      if (present) {
+        await copyRegularTree(path.join(top, relative), path.join(root, 'files', relative), { keepTimes: true });
+      }
+
+      entries.push({ relative, present });
+    }
+
+    // Named before the reset: a process killed before the restore leaves the
+    // only copy here, and debug.log then says where it went.
+    if (entries.length > 0) log.debug(`Uncommitted team-repo changes set aside at ${root} while checking out a push destination.`);
+
+    resetStarted = true;
+    await git.reset(['--hard', 'HEAD']);
+    await git.clean('f', ['-d']);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+
+    // Before the reset the originals are untouched, so the copies are only waste.
+    if (!resetStarted) {
+      await fse.remove(root);
+
+      throw new Error(`Could not set aside the team repo's uncommitted changes (${message}); nothing was reset, so they are where they were.`, { cause: e });
+    }
+
+    // The reset may already have discarded the originals; their copies are the
+    // only remaining source of the member's edits.
+    log.warn(`Could not set aside the team repo's uncommitted changes (${message}). Their copies stay at ${root}.`);
+    throw e;
+  }
+
+  return { root, entries };
+}
+
+/** Put the changes {@link carryWorkingTree} moved aside back into the working tree. */
+async function restoreWorkingTree(
+  git: SimpleGit,
+  carried: CarriedWorkingTree | null,
+  mergedFiles: ReadonlyMap<string, string>,
+): Promise<void> {
+  if (carried === null) return;
+
+  let restored = false;
+
+  try {
+    const top = (await git.revparse(['--show-toplevel'])).trim();
+
+    for (const { relative, present } of carried.entries) {
+      const target = path.join(top, relative);
+
+      if (present) {
+        const source = mergedFiles.get(relative) ?? path.join(carried.root, 'files', relative);
+        await copyRegularTree(source, target, { keepTimes: true });
+      } else {
+        await fse.remove(target);
+      }
+    }
+
+    restored = true;
+  } finally {
+    if (restored) {
+      await fse.remove(carried.root).catch(() => undefined);
+    } else {
+      // A failed restore must not also destroy the only copy of the edits the
+      // preparation already removed from the working tree.
+      log.warn(`Could not restore the team repo's uncommitted changes. Their copies stay at ${carried.root}.`);
+    }
+  }
+}
+
+/** Whether the checked-out branch has any commit origin does not hold, destination branch or not. */
+async function branchHasUnpublishedCommits(git: SimpleGit): Promise<boolean> {
+  try {
+    return (await git.raw(['rev-list', '--count', 'HEAD', '--not', '--remotes=origin'])).trim() !== '0';
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * The no-commit exit for an explicit destination, reached when the tree holds
+ * nothing new to commit. The branch may still carry a commit an earlier push
+ * could not publish: push it and report the push. Otherwise return to the
+ * default branch and report no change — never delete the destination.
+ */
+async function settleExplicitWithoutCommit(
+  git: SimpleGit,
+  remote: SimpleGit,
+  localPath: string,
+  branchName: string,
+): Promise<boolean> {
+  // Metadata-only edits are not committed; drop them before publishing what the
+  // branch already holds.
+  await git.reset(['--hard', 'HEAD']);
+  await git.clean('f', ['-d']);
+
+  if (await branchHasUnpublishedCommits(git)) {
+    await remote.push(['--progress', '-u', 'origin', branchName]);
+
+    return true;
+  }
+
+  try {
+    await checkoutMaster(localPath);
+  } catch (e) {
+    log.debug(`Could not switch back to the default branch: ${e instanceof Error ? e.message : String(e)}`);
+  }
+
+  return false;
 }
 
 /**
@@ -1131,7 +1631,7 @@ async function treeMatchesRemoteBranch(git: SimpleGit, branchName: string): Prom
  * Switch a repo/worktree back to its default branch, tolerating the case where
  * that branch is already checked out in another worktree.
  *
- * In single-repo mode, teamai stages knowledge PRs in a disposable worktree while
+ * In self mode, teamai stages knowledge PRs in a disposable worktree while
  * the user's active tree holds the same default branch (e.g. `main`). Git refuses
  * `checkout main` in a second worktree ("'main' is already used by worktree ...").
  * That's harmless here: the worktree is about to be destroyed, and in a normal
@@ -1278,26 +1778,26 @@ export async function isDedicatedRepoRoot(repoPath: string): Promise<boolean> {
  * Checkout paths and the stable identity used for project partitions.
  * `workspaceRoot` receives this checkout's resources; `mainCheckout` receives
  * shared tool files, or is null when each checkout needs its own files.
- * `projectAnchor` remains Git's first worktree entry, including Git-directory
+ * `repoAnchor` remains Git's first worktree entry, including Git-directory
  * identities, except initialized submodule clones in superproject worktrees
  * inherit the original submodule's identity.
  */
-export interface ProjectAnchors {
+export interface RepoAnchors {
   workspaceRoot: string;
-  projectAnchor: string;
+  repoAnchor: string;
   /** Checkout whose shared project files tools read; null when Git cannot locate one. */
   mainCheckout: string | null;
 }
 
 /**
- * Resolve the {@link ProjectAnchors} for `cwd` (defaults to the process cwd).
+ * Resolve the {@link RepoAnchors} for `cwd` (defaults to the process cwd).
  *
  * Returns `null` when `cwd` is not inside a git repository, or when git cannot
  * resolve the anchors — callers fall back to their existing cwd-based behavior.
  *
  * Implementation notes:
  *  - `workspaceRoot` is `--show-toplevel` (the current checkout).
- *  - `projectAnchor` is the stable identity, taken from the FIRST entry of
+ *  - `repoAnchor` is the stable identity, taken from the FIRST entry of
  *    `git worktree list --porcelain` (git always lists the main worktree first).
  *    Every linked worktree reports the same first entry, so all worktrees of a
  *    repo share one anchor. This is deliberately NOT `dirname(--git-common-dir)`:
@@ -1316,9 +1816,9 @@ export interface ProjectAnchors {
  *    removed after it was first asked, which is what attribution wants. `null`
  *    is not remembered: a directory can become a repository later.
  */
-const anchorsByDir = new Map<string, ProjectAnchors>();
+const anchorsByDir = new Map<string, RepoAnchors>();
 
-export async function resolveAnchors(cwd?: string): Promise<ProjectAnchors | null> {
+export async function resolveAnchors(cwd?: string): Promise<RepoAnchors | null> {
   const dir = path.resolve(cwd ?? process.cwd());
   const known = anchorsByDir.get(dir);
 
@@ -1330,7 +1830,7 @@ export async function resolveAnchors(cwd?: string): Promise<ProjectAnchors | nul
   return anchors;
 }
 
-async function readAnchors(cwd?: string): Promise<ProjectAnchors | null> {
+async function readAnchors(cwd?: string): Promise<RepoAnchors | null> {
   if (await gitFindsNoRepository(cwd ?? process.cwd())) return null;
 
   try {
@@ -1342,11 +1842,11 @@ async function readAnchors(cwd?: string): Promise<ProjectAnchors | null> {
 
     if (!toplevel || !first) return null;
     const workspaceRoot = await realpath(toplevel);
-    let projectAnchor = first.path;
+    let repoAnchor = first.path;
     const commonDir = await gitCommonDir(workspaceRoot);
-    let mainCheckout: string | null = first.bare ? null : projectAnchor;
+    let mainCheckout: string | null = first.bare ? null : repoAnchor;
 
-    if (!first.bare && projectAnchor === commonDir) {
+    if (!first.bare && repoAnchor === commonDir) {
       const worktree = await execCommand('git', ['--git-dir', commonDir, 'config', '--get', 'core.worktree'], { cwd: workspaceRoot, timeoutMs: 10_000 })
         .then(({ code, stdout }) => code === 0 ? stdout : '').catch(() => '');
 
@@ -1360,17 +1860,17 @@ async function readAnchors(cwd?: string): Promise<ProjectAnchors | null> {
 
     // Superproject worktrees clone submodules into their own modules directory.
     // Only an existing original submodule can supply their shared identity.
-    if (commonDir && projectAnchor === commonDir) {
+    if (commonDir && repoAnchor === commonDir) {
       const clone = commonDir.match(/^(.*)[\\/]worktrees[\\/][^\\/]+[\\/]modules[\\/](.+)$/);
 
       if (clone) {
         const original = path.join(clone[1], 'modules', clone[2]);
 
-        if (await fse.pathExists(original)) projectAnchor = await realpath(original);
+        if (await fse.pathExists(original)) repoAnchor = await realpath(original);
       }
     }
 
-    return { workspaceRoot, projectAnchor, mainCheckout };
+    return { workspaceRoot, repoAnchor, mainCheckout };
   } catch {
     return null;
   }
@@ -1521,14 +2021,14 @@ export async function isLiveCheckout(root: string, commonDir: string): Promise<b
 }
 
 /** A live checkout sharing a TeamAI identity, including inherited submodule clones. */
-export async function isLiveProjectCheckout(root: string, projectAnchor: string): Promise<boolean> {
+export async function isLiveProjectCheckout(root: string, repoAnchor: string): Promise<boolean> {
   if (!await fse.pathExists(path.join(root, '.git'))) return false;
 
-  return (await resolveAnchors(root))?.projectAnchor === projectAnchor;
+  return (await resolveAnchors(root))?.repoAnchor === repoAnchor;
 }
 
 /** Recover a checkout from a persisted identity without treating a Git directory as one. */
-export async function checkoutForProjectAnchor(anchor: string, recordedRoot?: string): Promise<string | null> {
+export async function checkoutForRepoAnchor(anchor: string, recordedRoot?: string): Promise<string | null> {
   if (!await fse.pathExists(anchor)) return null;
   const worktree = await createGit(anchor).raw(['config', '--get', 'core.worktree']).catch(() => '');
 
@@ -1539,7 +2039,7 @@ export async function checkoutForProjectAnchor(anchor: string, recordedRoot?: st
     if (!await fse.pathExists(path.join(candidate, '.git'))) continue;
     const anchors = await resolveAnchors(candidate);
 
-    if (anchors?.projectAnchor === anchor) return anchors.mainCheckout ?? anchors.workspaceRoot;
+    if (anchors?.repoAnchor === anchor) return anchors.mainCheckout ?? anchors.workspaceRoot;
   }
 
   return null;
@@ -1792,6 +2292,15 @@ export async function getHeadCommit(localPath: string, rev = 'HEAD', abort?: Abo
   }
 }
 
+/** The commit `left` and `right` fork from, or null when they share none, either names no commit, or git fails. */
+export async function getMergeBase(localPath: string, left: string, right: string): Promise<string | null> {
+  try {
+    return (await createGit(localPath).raw(['merge-base', left, right])).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 /** The branch checked out, or null on a detached HEAD, or when git fails or is aborted. */
 export async function getCurrentBranch(localPath: string, abort?: AbortSignal): Promise<string | null> {
   try {
@@ -1827,6 +2336,21 @@ export function headStateOf(out: string): HeadState | null {
   if (!head || head === '(initial)') return null;
 
   return { head, dirty: lines.some((l) => !l.startsWith('#')) };
+}
+
+/** The branch the output of `git` with `HEAD_STATUS` names, or null on a detached HEAD. */
+export function headBranchOf(out: string): string | null {
+  const branch = out.split('\n').find((l) => l.startsWith('# branch.head '))?.slice('# branch.head '.length).trim();
+
+  return !branch || branch === '(detached)' ? null : branch;
+}
+
+/** {@link getHeadState} and the branch checked out ({@link headBranchOf}), from the same one `git status`. */
+export async function getHeadAndBranch(cwd: string, abort?: AbortSignal): Promise<{ state: HeadState; branch: string | null } | null> {
+  const out = await createGit(cwd, abort).raw([...HEAD_STATUS]);
+  const state = headStateOf(out);
+
+  return state && { state, branch: headBranchOf(out) };
 }
 
 /**
@@ -1898,9 +2422,30 @@ export async function getFileContentAtRev(
   }
 }
 
+/**
+ * The text of `filePath` at `rev`, or `{ absent: true }` when that commit has no
+ * such path. Throws when git fails for any other reason, so a caller that
+ * remembers the answer never remembers a failure as an absence.
+ */
+export async function readFileAtRev(repoPath: string, rev: string, filePath: string): Promise<{ text: string } | { absent: true }> {
+  const git = createGit(repoPath);
+
+  try {
+    return { text: await git.show([`${rev}:${filePath}`]) };
+  } catch (error) {
+    // `show` fails the same way for a missing path and a broken repository; `ls-tree` tells them apart.
+    if ((await git.raw(['ls-tree', '--name-only', rev, '--', filePath])).trim() === '') return { absent: true };
+    throw error;
+  }
+}
+
 export async function getRepoStatus(localPath: string): Promise<{ ahead: number; behind: number; modified: string[] }> {
   const git = createGit(localPath);
-  await git.fetch();
+  // The fetch talks to origin, so it runs under the block timeout like every
+  // other team-repo remote call (#1749): a stalled ssh makes `teamai status`
+  // hang forever otherwise. The local `status` below stays on the plain
+  // instance, which prints nothing while it works.
+  await createGitWithBlockTimeout(localPath).fetch(['--progress']);
   const status = await git.status();
 
   return {

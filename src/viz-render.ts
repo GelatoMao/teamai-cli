@@ -283,12 +283,12 @@ function renderSilentSection(silent: EntryMetric[]): string {
   ].join('');
 }
 
-/** Render the asset-relation health section (#1562 part 2): the counts headline plus the assets behind each count, as an HTML string. */
+/** Render the resource-relation health section (#1562 part 2): the counts headline plus the resources behind each count, as an HTML string. */
 function renderRelationsSection(data: VizData): string {
   const rel = data.relations;
 
   const headline =
-    `${rel.assetCount} assets · ${rel.relationCount} relations · ` +
+    `${rel.resourceCount} resources · ${rel.relationCount} relations · ` +
     `${rel.withoutRelation.length} without a relation · ${rel.unresolved.length} unresolved`;
 
   const details = (title: string, items: readonly string[]): string => {
@@ -360,13 +360,13 @@ function renderAuthorsSection(authors: AuthorStat[]): string {
 /** Render the promotable learnings maintenance block as an HTML string. */
 function renderPromotionBlock(promote: PromotionCandidate[]): string {
   const intro =
-    '<p class="muted">Learnings with high confidence (&ge;0.90) and adoption across ' +
+    '<p class="muted">Learnings with high confidence and adoption across ' +
     'multiple users — good candidates to promote to formal skills, rules, or docs.</p>';
 
   const guide =
     '<div class="maint-guide"><strong>How to promote</strong>' +
     ' — Review a candidate below, then run (each entry shows its own ready-to-copy command):' +
-    '<code>teamai recall promote &lt;learning-id&gt; --category skill|rule|doc</code></div>';
+    '<code>teamai recall promote &lt;learning-id&gt;</code></div>';
 
   if (promote.length === 0) {
     return `<div class="maint-block"><h3 data-i18n>Promotable Learnings</h3>${intro}${guide}<p data-i18n>None right now.</p></div>`;
@@ -374,8 +374,7 @@ function renderPromotionBlock(promote: PromotionCandidate[]): string {
 
   const rows = promote
     .map((c) => {
-      const cmd =
-        `teamai recall promote ${escapeHtml(c.docId)} --category ${escapeHtml(c.suggestedCategory)}`;
+      const cmd = `teamai recall promote ${escapeHtml(c.docId)}`;
 
       return [
         `<div class="maint-item">`,

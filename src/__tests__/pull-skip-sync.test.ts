@@ -25,7 +25,7 @@ vi.mock('../utils/git.js', () => ({
   resolveAnchors: vi.fn().mockResolvedValue(null),
 }));
 
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
   log: {
     persist: vi.fn(),
     info: vi.fn(),
@@ -95,7 +95,8 @@ vi.mock('../builtin-skills.js', async (importOriginal) => {
 import { pull, checkoutKey, compileRecallRulesBlock, cleanupInactiveNamespaceSkills } from '../pull.js';
 import { loadLocalConfigForScope, loadTeamConfig, detectProjectConfig, loadStateForScope, saveStateForScope } from '../config.js';
 import { getHeadRev, createGit, pullRepo } from '../utils/git.js';
-import { log } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
+import { acquireLock } from '../update.js';
 import {
   TeamaiConfigSchema,
   TEAMAI_RECALL_RULES_START,
@@ -165,6 +166,96 @@ describe('pull skip-sync when repo HEAD unchanged', () => {
     vi.unstubAllEnvs();
     vi.clearAllMocks();
     await fse.remove(tmpDir);
+  });
+
+  const writeFetchStamp = (lastFetch: string) => fse.writeJson(path.join(tmpDir, 'last-fetch.json'), { lastFetch });
+
+  it('reuses a successful refresh across consecutive session starts (#1681)', async () => {
+    await pull({ sessionStart: true, silent: true });
+    await pull({ sessionStart: true, silent: true });
+
+    expect(pullRepo).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['expired', () => new Date(Date.now() - 61_000).toISOString()],
+    ['future', () => new Date(Date.now() + 60_000).toISOString()],
+    ['invalid', () => 'not-a-date'],
+  ])('refreshes on session start with an %s fetch stamp', async (_label, stamp) => {
+    await writeFetchStamp(stamp());
+
+    await pull({ sessionStart: true, silent: true });
+
+    expect(pullRepo).toHaveBeenCalledOnce();
+  });
+
+  it('does not extend the cooldown when a session reads the cache', async () => {
+    const lastFetch = new Date(Date.now() - 10_000).toISOString();
+    await writeFetchStamp(lastFetch);
+
+    await pull({ sessionStart: true, silent: true });
+
+    expect(pullRepo).not.toHaveBeenCalled();
+    expect(await fse.readJson(path.join(tmpDir, 'last-fetch.json'))).toEqual({ lastFetch });
+  });
+
+  it.each([{}, { silent: true }, { sessionStart: true, force: true }])(
+    'keeps manual and forced pulls fresh: %j', async (options) => {
+      await writeFetchStamp(new Date().toISOString());
+
+      await pull(options);
+
+      expect(pullRepo).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('waits for an overlapping session and then uses its fresh clone for local delivery', async () => {
+    await writeFetchStamp(new Date().toISOString());
+    vi.mocked(acquireLock).mockResolvedValueOnce(false).mockResolvedValue(true);
+
+    await pull({ sessionStart: true, silent: true });
+
+    expect(vi.mocked(acquireLock).mock.calls.filter(([lock]) => String(lock).endsWith('.sync-lock'))).toHaveLength(2);
+    expect(pullRepo).not.toHaveBeenCalled();
+    expect(saveStateForScope).toHaveBeenCalledOnce();
+  });
+
+  it('does not record a failed session-start fetch as a refresh, so the next start retries', async () => {
+    await writeFetchStamp(new Date(Date.now() - 61_000).toISOString());
+    vi.mocked(pullRepo).mockRejectedValueOnce(new Error('offline'));
+
+    await pull({ sessionStart: true, silent: true });
+    await pull({ sessionStart: true, silent: true });
+
+    expect(pullRepo).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps delivering a new worktree from the cached clone after a failed session-start fetch', async () => {
+    const lastFetch = new Date(Date.now() - 5 * 60_000).toISOString();
+    await writeFetchStamp(lastFetch);
+    vi.mocked(pullRepo).mockRejectedValueOnce(new Error('offline'));
+
+    await pull({ sessionStart: true, silent: true });
+    vi.mocked(saveStateForScope).mockClear();
+    await pull({ inline: true, gitHook: 'post-checkout', silent: true });
+
+    expect(pullRepo).toHaveBeenCalledOnce();
+    expect(saveStateForScope).toHaveBeenCalledOnce();
+    expect(await fse.readJson(path.join(tmpDir, 'last-fetch.json'))).toEqual({ lastFetch });
+  });
+
+  it('does not cool down a refresh whose submodule update failed', async () => {
+    vi.mocked(loadTeamConfig).mockResolvedValue({ ...baseTeamConfig, submodules: true });
+    vi.mocked(createGit).mockReturnValue({
+      subModule: vi.fn().mockResolvedValue(''),
+      submoduleUpdate: vi.fn().mockRejectedValue(new Error('submodule offline')),
+    } as never);
+
+    await pull({ sessionStart: true, silent: true });
+    await pull({ sessionStart: true, silent: true });
+
+    expect(pullRepo).toHaveBeenCalledTimes(2);
+    vi.mocked(createGit).mockReset();
   });
 
   it('should skip sync when HEAD rev matches lastPullRev', async () => {
@@ -470,6 +561,9 @@ describe('pull skip-sync when repo HEAD unchanged', () => {
   });
 
   it('should not skip sync in dryRun mode even if rev matches', async () => {
+    const submoduleUpdate = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(loadTeamConfig).mockResolvedValue({ ...baseTeamConfig, submodules: true });
+    vi.mocked(createGit).mockReturnValue({ submoduleUpdate } as unknown as ReturnType<typeof createGit>);
     vi.mocked(getHeadRev).mockResolvedValue('abc1234');
     vi.mocked(loadStateForScope).mockResolvedValue({
       lastPull: '2026-04-01',
@@ -485,10 +579,13 @@ describe('pull skip-sync when repo HEAD unchanged', () => {
 
     await pull({ dryRun: true });
 
-    // dryRun should show what would happen, not skip
+    // dryRun should show what would happen, not skip, without mutating the clone or fetch stamp
     expect(log.success).not.toHaveBeenCalledWith(
       expect.stringContaining('Already synced'),
     );
+    expect(pullRepo).not.toHaveBeenCalled();
+    expect(submoduleUpdate).not.toHaveBeenCalled();
+    expect(await fse.pathExists(path.join(tmpDir, 'last-fetch.json'))).toBe(false);
   });
 
   it('should proceed with full sync when getHeadRev fails', async () => {
@@ -754,7 +851,7 @@ describe('pull skip-sync refreshes CLAUDE.md recall block (CLI upgrade)', () => 
     const updated = await fse.readFile(claudeMdPath, 'utf8');
     // Stale block gone, current block present — verbatim from the CLI source.
     expect(updated).not.toContain('you **MUST** first invoke the `teamai-recall` subagent');
-    expect(updated).toContain(compileRecallRulesBlock());
+    expect(updated).toContain(await compileRecallRulesBlock());
     // Exactly one managed block (replace, not append).
     expect(updated.split(TEAMAI_RECALL_RULES_START).length - 1).toBe(1);
     expect(updated.split(TEAMAI_RECALL_RULES_END).length - 1).toBe(1);
@@ -825,7 +922,7 @@ describe('pull skip-sync refreshes CLAUDE.md recall block (CLI upgrade)', () => 
 
     const updated = await fse.readFile(copilotInstructions, 'utf8');
     expect(updated).toContain('# Personal instructions');
-    expect(updated).toContain(compileRecallRulesBlock());
+    expect(updated).toContain(await compileRecallRulesBlock());
   });
 });
 

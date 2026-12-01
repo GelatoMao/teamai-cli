@@ -1,32 +1,21 @@
 import { z } from 'zod';
+import type { TokenSnapshotScope, TokenUsage } from '@teamai/tool-core/tokens';
+import { isJsonObject, JsonValueSchema, type JsonObject } from '@teamai/shared/json';
 import fs from 'node:fs';
+import { readRegularFileSync } from '@teamai/shared/regular-file';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { getUserHome, expandHome } from './utils/home.js';
-import { log } from './utils/logger.js';
-import { parseYaml } from './utils/yaml.js';
-import { channelsOf, type ToolId } from './tools.js';
+import { getUserHome, expandHome } from '@teamai/shared/home';
+import { log } from '@teamai/shared/log';
+import { parseYaml } from '@teamai/shared/yaml';
+import { type ToolId } from './tools.js';
+import { channelsOf, descriptorOf, toolOf, toolRootsKeyOf } from './tool-registry.js';
 import type { WorkspaceChildren } from './workspace-children.js';
 import type { HeadState } from './utils/git.js';
 import type { RunMode } from './launch-context.js';
 import type { OutcomeKind, SessionUsage, WorkOutcome } from './outcomes.js';
-import { AllowSchema } from './workflow/requirements.js';
-
-/** Any value JSON (or YAML read as JSON) can hold: what arbitrary parsed input is before a domain schema narrows it. */
-export const JsonValueSchema = z.json();
-
-export type JsonValue = z.infer<typeof JsonValueSchema>;
-
-/** A JSON object: a document, or a mapping inside one. */
-export type JsonObject = { [key: string]: JsonValue };
-
-/** A JSON object, parsed: a copy that leaves out `__proto__` keys, so check a file that is written back without it. */
-export const JsonObjectSchema = z.record(z.string(), JsonValueSchema) satisfies z.ZodType<JsonObject>;
-
-/** Whether a JSON value is an object, not an array, a primitive or null: JSON and YAML parse every object as an Object instance. */
-export function isJsonObject(value: JsonValue | undefined): value is JsonObject {
-  return value instanceof Object && !Array.isArray(value);
-}
+import { AllowSchema, LabelSchema } from './workflow/requirements.js';
+import { NamespaceSegmentSchema } from './manifest-schema.js';
 
 const COPILOT_USER_MCP_CONFIG = 'mcp-config.json';
 const COPILOT_PROJECT_MCP_CONFIG = '.github/mcp.json';
@@ -123,7 +112,22 @@ export function installScopeName(scope: Scope): 'user' | 'workspace' {
 // ─── Team config (teamai.yaml) ───────────────────────────
 
 export const SharingConfigSchema = z.object({
-  skills: z.object({}).default({}),
+  skills: z.object({
+    roleRequiredNamespaces: z.array(NamespaceSegmentSchema).optional(),
+  }).default({}),
+  /**
+   * How role namespaces and project namespaces combine into the active set.
+   * `union` (default, the original semantics): both dimensions contribute
+   * additively; a member sees everything either axis selects.
+   * `intersect`: the role namespaces bound what the member may see (the
+   * reviewed ceiling), and the active projects scope what this directory
+   * actually delivers. When either side of an axis is empty, that axis falls
+   * back to the other side, so a member with no role keeps the project axis
+   * (as today) and a team without active projects keeps the role axis.
+   * Optional (not .default) so existing TeamaiConfig literals stay valid;
+   * readers treat a missing value as `union`.
+   */
+  namespaceMerge: z.enum(['union', 'intersect']).optional(),
   rules: z.object({
     enforced: z.array(z.string()).default([]),
   }).prefault({}),
@@ -140,7 +144,7 @@ export const SharingConfigSchema = z.object({
     /** Auto-apply team hooks during `teamai pull`. When false, pull only hints;
      *  the user must run `teamai hooks inject` to apply (explicit consent). */
     autoApply: z.boolean().default(true),
-    /** Restrict team hook commands to scripts under ~/.teamai/team-scripts/. */
+    /** Keep only team hook commands that run from their hook folder through ${TEAMAI_HOOK_DIR} or from ~/.teamai/team-scripts/. */
     requireTeamScripts: z.boolean().default(false),
   }).optional(),
   recall: z.object({
@@ -456,7 +460,7 @@ export const SOURCE_PULL_TTL_MS = 24 * 60 * 60 * 1000;
 export const TEAMAI_SOURCES_DIR = path.join(getUserHome(), '.teamai', 'sources');
 
 /** Git hosting provider. `git` is the transport-only fallback for arbitrary hosts. */
-export const ProviderNameSchema = z.enum(['tgit', 'github', 'cnb', 'gitlab', 'gitcode', 'git']);
+export const ProviderNameSchema = z.enum(['tgit', 'github', 'cnb', 'gitlab', 'gitcode', 'codeup', 'git']);
 
 export type ProviderName = z.infer<typeof ProviderNameSchema>;
 
@@ -680,16 +684,26 @@ export const DEFAULT_TOOL_PATHS = {
   codebuddy: { skills: '.codebuddy/skills', rules: '.codebuddy/rules', settings: '.codebuddy/settings.json', claudemd: '.codebuddy/CODEBUDDY.md', agents: '.codebuddy/agents', mcp: '.codebuddy/mcp.json', mcpProject: '.mcp.json' },
   // OpenClaw reads no rules directory: in user scope its team rules are a
   // block in the workspace AGENTS.md, and a project gets none (#946).
-  openclaw: { skills: '.openclaw/skills', claudemd: '.openclaw/workspace/AGENTS.md' },
-  hermes: { skills: '.hermes/skills', claudemd: 'AGENTS.md' },
+  // MCP servers live under `mcp.servers` of openclaw.json: one user channel,
+  // no project one (its only project file is the shared AGENTS.md).
+  openclaw: { skills: '.openclaw/skills', claudemd: '.openclaw/workspace/AGENTS.md', mcp: '.openclaw/openclaw.json' },
+  // Hermes keeps one YAML config per profile, which its home move resolves.
+  hermes: { skills: '.hermes/skills', claudemd: 'AGENTS.md', mcp: '.hermes/config.yaml' },
   // DeepSeek Harness: skills synced to ~/.dsh/skills, which its skill-filesystem
   // provider scans as user-dsh root (rank 400). dsh discovers both directory
-  // bundles (<name>/SKILL.md) and flat Markdown files there natively.
-  dsh: { skills: '.dsh/skills' },
+  // bundles (<name>/SKILL.md) and flat Markdown files there natively. MCP servers
+  // are mcp-client instances in the home patch dsh applies on every boot.
+  dsh: { skills: '.dsh/skills', mcp: '.dsh/cordis.patch.yml' },
   // WorkBuddy runs CodeBuddy's engine: in a project it reads CodeBuddy's
   // .codebuddy/rules, which the two share (one copy), and in user scope its
   // own ~/.workbuddy/rules (#946). Its install probe stays .workbuddy
   // (`locate`'s install gate), whatever directory its rules land in.
+  //
+  // `rules` and `agents` are the project-scope values, so `userScope` restates
+  // both for the user scope: the engine resolves them against the app's data
+  // root (`<configDir>/rules`, `<configDir>/agents`), not against the
+  // project's `.codebuddy/`. The restatement is what `applyWorkBuddyLiveRoot`
+  // moves to the live root — the project paths must not follow it.
   workbuddy: {
     skills: '.workbuddy/skills',
     rules: '.codebuddy/rules',
@@ -698,7 +712,18 @@ export const DEFAULT_TOOL_PATHS = {
     agents: '.workbuddy/agents',
     mcp: '.workbuddy/mcp.json',
     mcpProject: '.mcp.json',
-    userScope: { rules: '.workbuddy/rules' },
+    userScope: { rules: '.workbuddy/rules', agents: '.workbuddy/agents' },
+  },
+  // WorkBuddy Pro mirrors WorkBuddy's layout under its own `.workbuddypro/` root.
+  workbuddypro: {
+    skills: '.workbuddypro/skills',
+    rules: '.codebuddy/rules',
+    settings: '.workbuddypro/settings.json',
+    claudemd: 'AGENTS.md',
+    agents: '.workbuddypro/agents',
+    mcp: '.workbuddypro/mcp.json',
+    mcpProject: '.mcp.json',
+    userScope: { rules: '.workbuddypro/rules', agents: '.workbuddypro/agents' },
   },
   // OpenCode reads project config from <root>/.opencode/ but user config from
   // ~/.config/opencode/ — a different prefix, hence userScope. Skills are also
@@ -755,11 +780,11 @@ export const TeamaiConfigBaseSchema = z.object({
    */
   scope: ScopeEnum.optional(),
   /**
-   * Single-repo mode marker. Committed to main inside <repo>/.teamai/teamai.yaml
+   * Self mode marker. Committed to main inside <repo>/.teamai/teamai.yaml
    * so it travels with `git clone`. When a teammate clones a repo carrying
    * `mode: self` but has no local config yet, teamai auto-bootstraps the machine
    * side (write local config, inject hooks, register member). undefined = a
-   * standalone team repo (existing behavior). See detectProjectConfig / bootstrapSelfRepo.
+   * standalone team repo (existing behavior). See detectProjectConfig / bootstrapSelfMode.
    */
   mode: z.enum(['self']).optional(),
   reviewers: z.array(z.string()).default([]),
@@ -784,15 +809,19 @@ export const TeamaiConfigBaseSchema = z.object({
    * written, so a value this teamai cannot use never fails the file; `doctor` reports it.
    */
   sessions: z.unknown().optional(),
+  /** `workflows.retention` and `workflows.driver`, the team's defaults for its members: kept as written, so a wrong value never fails the file. */
+  workflows: z.object({ retention: z.unknown().optional(), driver: z.unknown().optional() }).optional().catch(undefined),
   /**
    * Language of the agent-facing texts teamai injects: the built-in
-   * teamai-recall rule, the todowrite-hint, and the mr-hint.
-   * `en` is English only. `zh` or omitted keeps the historical bilingual
-   * text, byte for byte (#1014).
+   * teamai-recall rule, the todowrite-hint, the mr-hint, and the friction
+   * reminder. `en` is English only. `zh` or omitted keeps the historical
+   * bilingual text, byte for byte (#1014), except that `zh` shows the friction
+   * reminder in Chinese. A hint's `<text>.en.md` or `<text>.zh.md` is used when
+   * its folder has one (#1787).
    */
   language: z.enum(['en', 'zh']).optional(),
   /** Team-owned Node scripts. Distinct from `sharing.hooks.requireTeamScripts`
-   * (the `~/.teamai/team-scripts/` trust boundary for hook commands). Every
+   * (which keeps only hook commands from a hook folder or `~/.teamai/team-scripts/`). Every
    * entry is optional. An older CLI that only knows `postPull` strips the
    * other keys instead of rejecting the file, so a team can add one before
    * every member upgrades. Each `path` is relative to the team repo root and
@@ -878,16 +907,38 @@ export const WorkflowToolSchema = z.string().min(1);
  * separate from install metadata: a workspace/self config overlays them at
  * runtime, but never persists the machine value into its own file.
  */
+/** One `workflows.drivers` entry: options per runtime of that definition, which the runtime validates at `init`. */
+export const DriverTuningSchema = z.object({ runtimes: z.record(z.string(), z.record(z.string(), JsonValueSchema)) }).strict();
+
+export type DriverTuning = z.infer<typeof DriverTuningSchema>;
+
 export const MemberWorkflowSettingsSchema = z.object({
   tools: z.record(z.string(), WorkflowToolSchema).default({}),
   /** How many command steps the local driver runs at once. Unset means 1. */
   max_parallel: z.number().int().positive().optional(),
+  /**
+   * How long the tool of an answer or prompt step may print nothing before the local driver stops it, as a duration,
+   * where that tool prints as it works. Unset means no limit. Kept as written, so a wrong value fails only the step that
+   * reads it.
+   */
+  idle_timeout: z.unknown().optional(),
   /** Whether a driver without HITL automatically answers optional approve requests and uses choose defaults. Unset means false. */
   auto_approve: z.boolean().optional(),
   /** This host contains what it runs, such as a CI VM or a container, so the local driver declares `sandbox` isolation. */
   sandbox: z.boolean().optional(),
   /** What a workflow step may use on this machine, whatever driver runs it. An unset key allows. */
   allow: AllowSchema.optional(),
+  /** What this machine has that teamai does not model, such as `computer-use` or `gpu`: a step's `requires.labels` runs only where each is declared. */
+  labels: z.array(LabelSchema).optional(),
+  /** How long `doctor --fix` leaves what a settled run left behind: a duration or never. Kept as written; `resolveRetention` reads it. */
+  retention: z.unknown().optional(),
+  /** The driver `teamai score`, `teamai score --drain` and the finished-sessions hook start their runs for. Kept as written; `driveByDefault` reads it. */
+  driver: z.unknown().optional(),
+  /**
+   * The member's options for the runtimes of a driver definition, by its canonical name and each runtime's `use`, over
+   * those the definition gives, key by key: `{ sandboxed: { runtimes: { sandbox: { max_parallel: 2 } } } }`.
+   */
+  drivers: z.record(z.string(), DriverTuningSchema).optional(),
 });
 
 export type MemberWorkflowSettings = z.infer<typeof MemberWorkflowSettingsSchema>;
@@ -920,6 +971,13 @@ export const MemberSettingsSchema = z.object({
   codexTrustEnabled: z.boolean().optional(),
   updatePolicy: z.enum(['auto', 'prompt', 'skip']).optional(),
   /**
+   * Let an automatic update install a newer version into the other npm-global
+   * copies this machine has run (#1753). Off by default: `updatePolicy: auto`
+   * keeps its meaning of updating the copy that runs. Only `auto` uses it;
+   * `prompt` and `skip` never install unattended.
+   */
+  updateOtherInstallations: z.boolean().optional(),
+  /**
    * Per-machine map from a gateway/proxy model alias to a model the price
    * catalog (`src/token-usage/model-prices.json`) lists, so the dashboard can
    * price requests whose transcript records an opaque alias (e.g.
@@ -948,14 +1006,30 @@ export const MemberSettingsSchema = z.object({
     sessions: z.unknown().optional(),
     /** How many sessions a local day may lease for judging; 0 turns session scoring off. Another value is kept as its text, which sets nothing. */
     daily_limit: z.union([z.number().int().nonnegative(), z.string()]).optional().catch(({ input }) => JSON.stringify(input)),
+    /**
+     * Ask a finished session's judge one routing question per skill it was delivered, over the team's
+     * `scorers/scoring.yaml`; in ~/.teamai/config.yaml below a workspace or self scope, only false applies. Another value
+     * is kept as its text, which sets nothing.
+     */
+    skill_routing: z.union([z.boolean(), z.string()]).optional().catch(({ input }) => JSON.stringify(input)),
+    /**
+     * Ask a finished session's judge whether it adopted each recalled doc it never opened (#1391), over the team's
+     * `scorers/scoring.yaml`; in ~/.teamai/config.yaml below a workspace or self scope, only false applies. Another value
+     * is kept as its text, which sets nothing.
+     */
+    recall_adoption: z.union([z.boolean(), z.string()]).optional().catch(({ input }) => JSON.stringify(input)),
   }).optional(),
 });
 
 export type MemberSettings = z.infer<typeof MemberSettingsSchema>;
 
-/** Runtime bookkeeping for restoring local values before a save. */
+/**
+ * Runtime bookkeeping for restoring local values before a save: the config's own (`local`), and every member setting it
+ * held once the overlay was applied or a setting marked written (`applied`), so a save refuses a change made otherwise.
+ */
 export interface MemberSettingsOverlay {
   local: MemberSettings;
+  applied: MemberSettings;
 }
 
 // ─── Local config (~/.teamai/config.yaml) ──────────────────
@@ -972,7 +1046,7 @@ export const LocalConfigSchema = z.object({
      * Team repo backend. Defaults to 'git' for backward compatibility.
      * - 'git':  a standalone team repo cloned to <home>/team-repo.
      * - 'http': a git-free HTTP team repo (read-only consumer).
-     * - 'self': single-repo mode — the business repo IS the team repo.
+     * - 'self': self mode — the business repo IS the team repo.
      *           Knowledge lives on main under <businessRepoRoot>/.teamai/;
      *           reports (members/sessions/votes/stats) live on the
      *           `teamai-reports` orphan branch. localPath = <businessRepoRoot>/.teamai.
@@ -1096,6 +1170,11 @@ export type LocalConfig = z.infer<typeof LocalConfigSchema> & {
    * knowledge (skills, rules, agents, docs, instructions, learnings, wiki); hooks, MCP, env and models stay the member's.
    */
   stepRole?: string;
+  /**
+   * The config file a run with no `teamai init` built for itself in a temporary directory (`EphemeralScope`). Runtime-only:
+   * every process of the run gets it as `TEAMAI_EPHEMERAL_CONFIG` and loads this config, never one from its directory.
+   */
+  ephemeralConfig?: string;
 };
 
 /**
@@ -1218,7 +1297,7 @@ const PlacementRecordSchema = z.object({ path: z.string(), blob: z.string() });
 export type PlacementRecord = z.infer<typeof PlacementRecordSchema>;
 
 /**
- * The member's choices that decide which team assets a pull delivers (#1178), as that pull read them from
+ * The member's choices that decide which team resources a pull delivers (#1178), as that pull read them from
  * `LocalConfig`. The lists are sorted, so the same choices compare equal however they were entered.
  */
 export const DeliverySelectionSchema = z.object({
@@ -1319,11 +1398,20 @@ export const StateSchema = z.object({
     children: z.string().optional(),
     /** The selection the last pull that delivered into this checkout read. Absent in a record an older CLI wrote. */
     selection: DeliverySelectionSchema.optional(),
+    /** The folders an older release left out of the last full pull (#1791), by path: pull syncs in full while it is set, and never writes it. */
+    skippedFolders: z.array(z.string()).optional(),
     /**
-     * The `claudeMdExcludes` entries teamai wrote into this checkout's
-     * `.claude/settings.local.json` for the workspaces above it (#913).
+     * The `claudeMdExcludes` entries teamai wrote for the workspaces above this checkout (#913), by the folder of the
+     * `settings.local.json` that holds them (`.claude`, a Claude instance's `.acme-claude`). An older release kept one
+     * list, written beside the configured Claude settings file, which only the team config places
+     * (`ownedInstructionExcludesOf`).
      */
-    claudeMdExcludes: z.array(z.string()).optional(),
+    claudeMdExcludes: z.union([z.array(z.string()), z.record(z.string(), z.array(z.string()))]).optional(),
+    /**
+     * The `permissions.additionalDirectories` entries teamai added to a tool's user settings so the tool reads the
+     * rule and agent folders this scope delivers (#1787), by settings file.
+     */
+    ruleFolderGrants: z.record(z.string(), z.array(z.string())).optional(),
   })).optional(),
   /**
    * The exclude files holding each git exclude owner's block that this
@@ -1427,6 +1515,7 @@ export const StateSchema = z.object({
    */
   opencodeContextEntries: z.array(z.object({ config: z.string(), entry: z.string() })).optional(),
   lastUpdateCheck: z.string().nullable().default(null),
+  /** Last checked registry version, also when the checking installation was already current. */
   availableUpdate: z.string().nullable().default(null),
 });
 
@@ -1488,6 +1577,8 @@ export interface ResourceItem {
   needsDeliveredBlob?: boolean;
   /** Repo-backed resources placed into a namespace: the shared-root path the author keeps editing. */
   prePlacementPath?: string;
+  /** Rules only: a rule folder, `rules/[<ns>/]<name>/RULE.md` with the files it names (#1787). `sourcePath` is its RULE.md. */
+  folder?: true;
 }
 
 export interface ResourceDiff {
@@ -1549,6 +1640,19 @@ export interface CopyOrigin {
   pathspec: string;
   /** teamai's renders of one version; null when that version renders nothing here. */
   renders?: ReadonlyArray<(content: Buffer, version: { path: string; blob: string }) => string | Uint8Array | null>;
+  /**
+   * Other places a version of this copy comes from, each proved as this origin is: a skill's SKILL.md is also a
+   * version of `skills/**\/<name>.md`, and an agent's copy a render of `agents/**\/<name>/AGENT.md`.
+   */
+  alternatives?: readonly CopyOrigin[];
+  /**
+   * The path holds an agent teamai ships under that name, which every pull
+   * wrote over before a team agent could replace it: a file there with no
+   * delivery record is teamai's, whichever teamai version wrote it.
+   */
+  builtin?: true;
+  /** What this teamai writes there for that built-in: a copy holding it is teamai's, even on record as a team delivery. */
+  shipped?: string;
 }
 
 // ─── Hook definitions (unified model, issue #19) ─────────
@@ -1576,6 +1680,8 @@ export interface HookDef {
   shell?: 'powershell';
   /** Per-hook timeout in seconds (tool-specific; omitted = tool default). */
   timeout?: number;
+  /** The tool starts the hook and does not wait for it (Claude Code and Codex `"async": true`). */
+  async?: true;
   /**
    * Codex only: the token count past which Codex keeps just the start and end
    * of the hook's additionalContext. 0 turns that off. Omitted = Codex's 2,500.
@@ -1585,6 +1691,18 @@ export interface HookDef {
   description: string;
   /** Team hooks only: restrict to these tools (default = all hook-capable tools). */
   tools?: string[];
+  /** A team hook folder's (#1787): `command` rendered from this, with its folder delivered at `dest`. */
+  folder?: TeamHookFolder;
+}
+
+/** Where a team hook folder's command comes from, so each tool can render it as its file needs (#1787, common rule 10). */
+export interface TeamHookFolder {
+  /** The command as `HOOK.yaml` writes it, `${TEAMAI_HOOK_DIR}` included. */
+  readonly command: string;
+  /** The absolute path the folder is delivered at. */
+  readonly dest: string;
+  /** Self mode: the worktree the folder is delivered in, which a tool's project-directory variable can stand for; else null. */
+  readonly projectRoot: string | null;
 }
 
 // ─── Hook payloads (what an agent sends a hook on stdin) ─────
@@ -1688,7 +1806,7 @@ export type ManagedMcpManifest = Record<string, ManagedMcpRecord[]>;
 /**
  * Ownership key for the managed-MCP manifest, per tool and scope.
  *
- * The P1 partition (issue #374) keys the data home by the shared `projectAnchor`,
+ * The P1 partition (issue #374) keys the data home by the shared `repoAnchor`,
  * so the main checkout and every linked worktree share ONE managed-mcp.json.
  * But a project MCP file (`<workspace>/.mcp.json`, `.codex/config.toml`, …) is
  * per-worktree. If the manifest key were just `<tool>:project`, one worktree's
@@ -1771,9 +1889,9 @@ export interface GlobalOptions {
   verbose?: boolean;
   silent?: boolean;
   /**
-   * A human ran the command (the CLI sets it from !--silent): background work
-   * may attach to the user's terminal and run on unawaited. Absent = headless
-   * (hook) caller: everything must be waited out and captured instead.
+   * A human ran the command (the CLI sets it from !--silent): attached work may
+   * stream to the user's terminal. Absent = headless (hook) caller: everything
+   * must be captured instead.
    */
   interactive?: boolean;
   /**
@@ -1781,6 +1899,12 @@ export interface GlobalOptions {
    * the confirmation prompt (`remove`).
    */
   force?: boolean;
+  /**
+   * Internal (SessionStart, `pull` only): wait for the scope's sync lock and
+   * reuse a successful team-repo refresh for 60 seconds. Local delivery still
+   * runs; manual pulls, force and explicit team refs bypass the cooldown.
+   */
+  sessionStart?: boolean;
   /**
    * Internal (git hooks and checkout preparation, `pull` only): deliver what
    * the next session reads, without network when the team clone was fetched within
@@ -1810,6 +1934,13 @@ export interface GlobalOptions {
    * while the team repo is unreachable; the session's full pull fetches.
    */
   localOnly?: boolean;
+  /**
+   * Internal (the inline preparation of a new checkout from git's hook): the
+   * delivered git exclude sync lists this checkout's files and drops no line,
+   * asking git about this checkout alone. The detached pull the hook hands
+   * over to then syncs every checkout's lines.
+   */
+  gitExcludeAddOnly?: boolean;
   /**
    * Internal (post-merge/post-rewrite git hooks, with `inline`): fetch the team repo
    * whatever its fetch stamp says, and give up after this many ms; the scope
@@ -1856,6 +1987,14 @@ export function getTeamaiHomeDir(): string {
   return path.join(getUserHome(), '.teamai');
 }
 
+/**
+ * `~/.teamai/trust`: the member's answers to running a team file's command (tool instances, step runtimes), which every
+ * install on the machine reads, so only the last uninstall removes it. Evaluated at call time.
+ */
+export function getTrustDir(): string {
+  return path.join(getTeamaiHomeDir(), 'trust');
+}
+
 /** User-scope global config path, `~/.teamai/config.yaml`. Evaluated at call time. */
 export function getUserConfigPath(): string {
   return path.join(getTeamaiHomeDir(), 'config.yaml');
@@ -1864,6 +2003,22 @@ export function getUserConfigPath(): string {
 /** User-scope global state path, `~/.teamai/state.json`. Evaluated at call time. */
 export function getUserStatePath(): string {
   return path.join(getTeamaiHomeDir(), 'state.json');
+}
+
+/**
+ * `~/.teamai/dashboard`: the events log, the request log and the session-owner index. Hooks write them and the member
+ * writes none, so only the last uninstall removes the directory. Evaluated at call time.
+ */
+export function getMachineDashboardDir(): string {
+  return path.join(getTeamaiHomeDir(), 'dashboard');
+}
+
+/**
+ * `~/.teamai/sessions`: session state the hooks write and the member writes none of, so only the last uninstall removes
+ * it. Evaluated at call time.
+ */
+export function getSessionStateDir(): string {
+  return path.join(getTeamaiHomeDir(), 'sessions');
 }
 
 /** API token path, `~/.teamai/token` (machine-level). Evaluated at call time. */
@@ -2109,48 +2264,6 @@ export interface UserInterventionStats {
 //
 
 /**
- * Token usage breakdown for a session/user. Claude Code and CodeBuddy usage is
- * summed per request. Codex uses a thread-level cumulative snapshot when available;
- * legacy rollout-scoped snapshots are summed once per transcript. All fields are
- * cumulative token counts; tools without token records leave these at zero.
- */
-export interface TokenUsage {
-  /** Sum of usage.input_tokens. */
-  input: number;
-  /** Sum of usage.output_tokens. */
-  output: number;
-  /** Sum of usage.cache_read_input_tokens. */
-  cacheRead: number;
-  /** Sum of usage.cache_creation_input_tokens. */
-  cacheCreation: number;
-}
-
-/** Scope of a cumulative token snapshot captured from an agent transcript. */
-export type TokenSnapshotScope = 'session' | 'transcript';
-
-/** A fresh zeroed TokenUsage. */
-export function emptyTokenUsage(): TokenUsage {
-  return { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
-}
-
-/** Grand total of all token buckets (input + output + cache read + cache creation). */
-export function totalTokens(t: TokenUsage | undefined): number {
-  if (!t) return 0;
-
-  return t.input + t.output + t.cacheRead + t.cacheCreation;
-}
-
-/** Add two TokenUsage values field-by-field (does not mutate inputs). */
-export function addTokenUsage(a: TokenUsage | undefined, b: TokenUsage | undefined): TokenUsage {
-  return {
-    input: (a?.input ?? 0) + (b?.input ?? 0),
-    output: (a?.output ?? 0) + (b?.output ?? 0),
-    cacheRead: (a?.cacheRead ?? 0) + (b?.cacheRead ?? 0),
-    cacheCreation: (a?.cacheCreation ?? 0) + (b?.cacheCreation ?? 0),
-  };
-}
-
-/**
  * Per-session rolled-up metrics, derived from the dashboard event log.
  * Used by both the live dashboard (rebuildSessions) and the team-stats reporter.
  */
@@ -2204,12 +2317,12 @@ export interface DashboardEvent {
    */
   dataHome?: string;
   /**
-   * Stable identity of the git repo holding `cwd` (`resolveAnchors().projectAnchor`),
+   * Stable identity of the git repo holding `cwd` (`resolveAnchors().repoAnchor`),
    * shared by all of its worktrees, so a session is attributed to its repo even
    * after its worktree is removed (#809). An event whose `cwd` no longer exists
    * carries the session's last anchor (#810). Absent outside git, on events that
    * record no `cwd` (Copilot), and on events written before this field existed;
-   * attribution then uses the session's last anchor, else `cwd`.
+   * attribution then uses the session's last anchor, else `cwd`. The key keeps its first name: events on disk carry it.
    */
   projectAnchor?: string;
   /**
@@ -2357,9 +2470,8 @@ export interface DashboardSession {
 }
 
 // DASHBOARD_EVENTS_DIR / DASHBOARD_EVENTS_PATH were module-load consts that no
-// code consumed — dashboard read/write go through runtime helpers that inline
-// getUserHome() (dashboard-collector.ts getEventsPath, dashboard.ts), so HOME
-// isolation already works there. Removed (issue #374 P3). The dashboard is an
+// code consumed — dashboard read/write go through getEventsPath, which reads
+// the home at call time, so HOME isolation already works there. Removed (issue #374 P3). The dashboard is an
 // A2 machine-level singleton keyed by sessionId, not per-project; each event
 // carries the key of the data home of the scope that recorded it, which is what
 // a scope's report filters on.
@@ -2404,8 +2516,6 @@ export const CORRECTION_KEYWORDS = [
   '違う', 'ちがう', 'そうじゃな', 'そうではな', 'やり直', 'やりなおし', '間違って', '間違え', '勝手に', '戻して',
 ];
 
-/** Max bytes to scan from a transcript when counting interventions (guards huge files). */
-export const INTERVENTION_SCAN_MAX_BYTES = 50 * 1024 * 1024;
 
 /** Marker that prefixes a user-interrupt entry in the Claude Code transcript. */
 export const TRANSCRIPT_INTERRUPT_PREFIX = '[Request interrupted by user';
@@ -2447,6 +2557,18 @@ export function stripInjectedPrompt(raw: string): string {
 export const TRANSCRIPT_REJECT_MARKERS = [
   'The tool use was rejected',
   "doesn't want to proceed with this tool use",
+];
+
+/**
+ * Substrings that mark a tool_result the host refused to run before it started:
+ * Claude Code's auto-mode classifier could not answer, so it blocked the call
+ * rather than letting the tool fail. The message names the member's gateway
+ * model first (`RCH10-CQ-2MM is temporarily unavailable (timed out), so auto
+ * mode cannot determine the safety of Bash right now`), so nothing before this
+ * marker is matched (#1821).
+ */
+export const TRANSCRIPT_HOST_BLOCK_MARKERS = [
+  'auto mode cannot determine the safety of',
 ];
 
 // ─── Contribute (session auto-contribute) ────────────
@@ -2521,53 +2643,8 @@ export const SessionShareOfferedSchema = z.object({ publish: z.boolean(), scorer
 
 export type SessionShareOffered = z.infer<typeof SessionShareOfferedSchema>;
 
-/**
- * Layer 1 (fast-path) threshold: if toolCount < this, skip reading events.jsonl.
- * Also doubles as a HARD GATE on hint emission — a session with fewer than this
- * many tool calls never triggers a hint no matter how much friction it shows
- * (a one-command session the user rejected is not knowledge-base material).
- */
-export const CONTRIBUTE_BASE_THRESHOLD = 15;
-
-/**
- * Friction score threshold: minimum score to show contribute hint.
- *
- * Calibrated so ONE clear primary friction signal (a single interrupt, rejection,
- * or correction — each worth CONTRIBUTE_*_WEIGHT = 20) crosses it, while the scale
- * nudge alone (diversity + skill, max ~10) never can. Combined with the toolCount
- * hard gate, this fires only on substantive sessions that actually hit friction.
- */
-export const CONTRIBUTE_SMART_THRESHOLD = 20;
-
-// ─── Friction score weights ──────────────────────────
-//  A session earns points from signals that the user had to correct or the AI
-//  had to fight — not from raw activity. Any single strong signal (one interrupt,
-//  one rejection, one correction) lands near the threshold; scale (tool count /
-//  duration) only nudges and can never trigger on its own.
-
-/** Points per user interrupt (ESC mid-output — the user stopped a wrong direction). */
-export const CONTRIBUTE_INTERRUPT_WEIGHT = 20;
-
-/** Points per tool rejection (user denied a tool call — explicit course block). */
-export const CONTRIBUTE_REJECT_WEIGHT = 20;
-
-/** Points per correction (re-prompt with a correction keyword right after a stop). */
-export const CONTRIBUTE_CORRECTION_WEIGHT = 20;
-
-/**
- * Tool-error (retry) score gradient: genuine tool failures the AI had to work
- * around. Keyed by count thresholds → points; the highest matching tier wins.
- * Distinct from a single fluke error — it takes a few to signal a real struggle.
- */
-export const CONTRIBUTE_TOOLERROR_TIERS: ReadonlyArray<{ min: number; points: number }> = [
-  { min: 8, points: 25 },
-  { min: 5, points: 18 },
-  { min: 3, points: 10 },
-];
-
-/** Small scale bonus (diversity + skill use) — nudges, never triggers alone. Max ~10. */
-export const CONTRIBUTE_SKILL_BONUS = 5;
-export const CONTRIBUTE_DIVERSITY_BONUS_MAX = 5;
+// The friction reminder's thresholds and weights are `with:` of
+// hooks/teamai-friction-reminder/HOOK.yaml (#1787), which a team may replace.
 
 /**
  * Debounce TTL for contribute-check re-evaluation. Within this window the
@@ -2576,15 +2653,6 @@ export const CONTRIBUTE_DIVERSITY_BONUS_MAX = 5;
  * zero-score snapshot.
  */
 export const CONTRIBUTE_FASTPATH_TTL_MS = 5 * 60 * 1000;
-
-/** Phase 2: bonus when all recalls return zero results (knowledge gap) */
-export const CONTRIBUTE_KNOWLEDGE_GAP_BONUS = 20;
-
-/** Phase 2: bonus when recalls return results but top score is very low */
-export const CONTRIBUTE_LOW_QUALITY_BONUS = 10;
-
-/** Phase 2: threshold below which recall results are considered low quality */
-export const CONTRIBUTE_LOW_QUALITY_THRESHOLD = 5.0;
 
 /** Phase 2: git commit is neutral (no bonus, no penalty) */
 export const CONTRIBUTE_GIT_COMMIT_DOWNWEIGHT = 0;
@@ -2661,14 +2729,14 @@ export interface SearchIndexEntry {
   /** Snippet from codebase graph recall (depth-dependent content preview). */
   snippet?: string;
   /**
-   * The asset's path in the team tree (e.g. `rules/payments.md`,
+   * The resource's path in the team tree (e.g. `rules/payments.md`,
    * `learnings/<id>`, `skills/<namespace>/<skill>`), set at index build time.
    * Relations resolve against this, never against the absolute `path`, which
    * differs per member and per checkout (#1552).
    */
   treePath?: string;
-  /** Outgoing asset relations declared in `related:` frontmatter or derived from local links (#1552). */
-  related?: import('./asset-relations.js').StoredRelation[];
+  /** Outgoing resource relations declared in `related:` frontmatter or derived from local links (#1552). */
+  related?: import('./resource-relations.js').StoredRelation[];
 }
 
 /** Schema version of the on-disk search-index.json (bump on breaking change). */
@@ -2688,6 +2756,8 @@ export interface SearchIndexFileCache {
 
 /** Shape of the search-index.json file. */
 export interface SearchIndex {
+  /** Git inputs observed at build time, not the checkout's revision at query time. */
+  provenance?: import('./recall-provenance.js').IndexProvenance;
   fileCache?: SearchIndexFileCache;
   /** Schema version. Phase 1 introduces v2 (multi-category index). */
   version?: number;
@@ -2718,20 +2788,36 @@ export const UserVotesSchema = z.looseObject({
 
 export type UserVotes = z.infer<typeof UserVotesSchema>;
 
-/** Vote entry with dual counters (V2). */
+/** A counter of a vote entry a teamai before #1391 did not write: absent until a delta first moves it. */
+const OptionalCountSchema = z.number().optional().catch(undefined);
+
+/**
+ * Vote entry with dual counters (V2). `upvoted_count` is every upvote, so any reader keeps reading the total; the
+ * adoption estimator (#1391) also reads which of them a judge gave, how many sessions a judge asked about the doc, and
+ * how many sessions recalled it. A counter a later teamai adds is kept as written.
+ */
 const VoteEntryV2Schema = z.looseObject({
   recalled_count: z.number().catch(0),
   upvoted_count: z.number().catch(0),
   last_recalled_at: z.string().catch(''),
   last_upvoted_at: z.string().optional().catch(undefined),
+  judge_upvoted_count: OptionalCountSchema,
+  judged_count: OptionalCountSchema,
+  recalled_session_count: OptionalCountSchema,
 });
 
 export type VoteEntryV2 = z.infer<typeof VoteEntryV2Schema>;
 
-/** Unsynchronized delta for a single document (V2). */
+/**
+ * Unsynchronized delta for a single document (V2): each `<counter>_delta` moves the entry's `<counter>_count` when it
+ * merges, so a counter a later teamai adds travels too.
+ */
 const VoteDeltaSchema = z.looseObject({
   recalled_delta: z.number().catch(0),
   upvoted_delta: z.number().catch(0),
+  judge_upvoted_delta: OptionalCountSchema,
+  judged_delta: OptionalCountSchema,
+  recalled_session_delta: OptionalCountSchema,
 });
 
 export type VoteDelta = z.infer<typeof VoteDeltaSchema>;
@@ -2807,6 +2893,9 @@ export const UserVotesV2Schema = z.looseObject({
   votes: voteTableSchema(VoteEntryV2Schema).nullish().transform((table) => table ?? {}),
   deltas: VoteDeltasSchema.nullish().transform((table) => table ?? {}),
   upvotedSessions: UpvoteLedgerSchema.optional().catch(undefined),
+  // Each identity shares one atomic write with its counters. `pull` forgets both once the recall log stopped naming the session (forgetSessionIdentities).
+  recalledSessions: z.record(z.string(), VoteIdsSchema).optional(),
+  adoptionCredits: z.record(z.string(), VoteIdsSchema).optional(),
   pendingSync: PendingVoteSyncSchema.optional().catch(undefined),
   deliveredSyncIds: VoteIdsSchema.optional().catch(undefined),
 });
@@ -2888,7 +2977,7 @@ export type CultureFrontmatter = z.infer<typeof CultureFrontmatterSchema>;
  * workspace root (subdirectory/worktree aware via `resolveAnchors`).
  *
  * This is deliberately separate from the per-project machine-data home: a later
- * phase (P1) keys machine-local data by the shared `projectAnchor` (the repository identity) under `~/.teamai/projects/<slug>/`, while resources continue to land
+ * phase (P1) keys machine-local data by the shared `repoAnchor` (the repository identity) under `~/.teamai/projects/<slug>/`, while resources continue to land
  * at the workspace root returned here. This function only ever governs resource
  * landing, never machine-data location.
  */
@@ -2916,12 +3005,40 @@ export const DEFAULT_CLAUDE_ROOT = '.claude';
 
 export const CODEX_TOOL_ID = 'codex';
 
-/** WorkBuddy's toolPaths id and pre-5.7 root segment (#946). */
+/**
+ * WorkBuddy's toolPaths id and its data root under $HOME.
+ *
+ * Both roots are the app's, not two generations of one app: `.workbuddy` is
+ * WorkBuddy's, `.workbuddy-ai` is WorkBuddy AI's (the international edition,
+ * a separate install with its own `WorkBuddyAI.exe` and update channel). A
+ * machine can hold both, so which one is live is read, never assumed (#1273).
+ */
 export const WORKBUDDY_TOOL_ID = 'workbuddy';
 export const WORKBUDDY_TOOL_ROOT = '.workbuddy';
 
-/** WorkBuddy 5.7+'s runtime root (#1273). */
-export const WORKBUDDY_NEW_GENERATION_ROOT = '.workbuddy-ai';
+/** WorkBuddy AI's data root — the sibling product's, resolved the same way (#1273). */
+export const WORKBUDDY_AI_ROOT = '.workbuddy-ai';
+
+/** The file the app rewrites in the root it starts from, whose timestamp names the live app (#1273). */
+export const WORKBUDDY_LAST_LAUNCH_FILE = 'last-launch.json';
+
+/**
+ * The user-scope leaves that sit directly under WorkBuddy's data root and move
+ * with it (#1273). Both `.mcp.json` spellings are here because the engine reads
+ * them in that order.
+ *
+ * `settings.json` is absent on purpose: hooks are resolved from it and hooks
+ * still write the default root, so moving it would report a delivery that never
+ * lands. Any other spelling — a team's `userScope.rules: '.workbuddy/shared-rules'`
+ * — is an override, and an override names a destination that must be kept.
+ */
+export const WORKBUDDY_LIVE_ROOT_LEAVES: ReadonlySet<string> = new Set([
+  'skills',
+  'rules',
+  'agents',
+  'mcp.json',
+  '.mcp.json',
+]);
 
 /** Muse Code (Meta), whose CLI binary is `muse`. */
 export const MUSE_TOOL_ID = 'muse';
@@ -2957,8 +3074,31 @@ export interface RelocatableTool {
  * The home and path flavor a tool root resolves against: this process's by
  * default, or a member's machine described by `locate`'s host, so a Linux test
  * can resolve a Windows member's recorded roots.
+ *
+ * `readTextNow` and `existsNow` default to this process's filesystem, and carry
+ * the names `Host` already uses, so a `Host` is a `HomePaths` and `locate` reads
+ * the machine it was asked about rather than the one running the inspection (#1273).
  */
-export type HomePaths = { readonly home: string; readonly path: path.PlatformPath };
+export type HomePaths = {
+  readonly home: string;
+  readonly path: path.PlatformPath;
+  readonly readTextNow?: (file: string) => string | null;
+  readonly existsNow?: (file: string) => boolean;
+};
+
+function readTextAt(at: HomePaths, file: string): string | null {
+  if (at.readTextNow !== undefined) return at.readTextNow(file);
+
+  try {
+    return readRegularFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function existsAt(at: HomePaths, file: string): boolean {
+  return at.existsNow !== undefined ? at.existsNow(file) : fs.existsSync(file);
+}
 
 function processHomePaths(): HomePaths {
   return { home: getUserHome(), path };
@@ -2977,6 +3117,13 @@ function isUnderUserHome(dir: string, at: HomePaths): boolean {
   const rel = at.path.relative(at.home, at.path.resolve(dir));
 
   return rel !== '' && !rel.startsWith('..') && !at.path.isAbsolute(rel);
+}
+
+/** True when `dir` resolves to somewhere neither the home directory nor inside it: a tool root there holds only its sessions for teamai. */
+export function isOutsideUserHome(dir: string, at: HomePaths = processHomePaths()): boolean {
+  const rel = at.path.relative(at.home, at.path.resolve(dir));
+
+  return rel === '..' || rel.startsWith(`..${at.path.sep}`) || at.path.isAbsolute(rel);
 }
 
 /**
@@ -3025,8 +3172,9 @@ function isAddressableRootSegment(segment: string): boolean {
  * the variables say. `toolPaths.cursor` therefore has to stay put, and a key
  * named `cursor` would move it: `applyToolRoots` re-roots the `toolPaths` entry
  * of every key it finds. So the two names below stand for roots, not tools, and
- * only the two writers that address those roots read them (`sessionStoreDir`
- * in `locate.ts` and `cursorConfigDir` below).
+ * the code that addresses those roots reads them (`sessionStoreDir` in
+ * `locate.ts`, `cursorConfigDir` below, and the MCP approval gate in
+ * `readGatesOf`).
  *
  * Those two keys carry no `toolPaths` entry, which is also why `doctor`'s
  * `buildToolRootChecks` skips them: the check compares where teamai would write
@@ -3040,33 +3188,54 @@ export interface RelocatableToolTable {
 }
 
 export const RELOCATABLE_TOOLS: RelocatableToolTable = {
-  [CLAUDE_TOOL_ID]: { label: 'Claude Code', envVar: 'CLAUDE_CONFIG_DIR', defaultRoot: DEFAULT_CLAUDE_ROOT },
-  [CODEX_TOOL_ID]: { label: 'Codex', envVar: 'CODEX_HOME', defaultRoot: DEFAULT_CODEX_ROOT },
+  [CLAUDE_TOOL_ID]: { label: 'Claude Code', envVar: descriptorOf(CLAUDE_TOOL_ID).home.rootVariable, defaultRoot: DEFAULT_CLAUDE_ROOT },
+  [CODEX_TOOL_ID]: { label: 'Codex', envVar: descriptorOf(CODEX_TOOL_ID).home.rootVariable, defaultRoot: DEFAULT_CODEX_ROOT },
   [CURSOR_DATA_TOOL_ID]: { label: 'Cursor transcripts', envVar: 'CURSOR_DATA_DIR', defaultRoot: DEFAULT_CURSOR_ROOT },
   [CURSOR_CONFIG_TOOL_ID]: { label: 'Cursor config', envVar: 'CURSOR_CONFIG_DIR', defaultRoot: DEFAULT_CURSOR_ROOT },
 };
 
 /**
- * Why `dir` cannot serve as a tool root, as a sentence fragment for a warning —
- * or null when it can. One place decides, so `teamai init` refuses to record
- * exactly the roots `applyToolRoots` would refuse to apply.
+ * Why a directory cannot serve as a tool root the sync writes to: it is outside the home directory, where a recorded
+ * root holds only the tool's sessions for teamai; it is the home directory itself; or its shape is one the
+ * "is this tool installed?" check cannot tell apart from an unrelated directory.
  */
-export function toolRootRejection(dir: string, at: HomePaths = processHomePaths()): string | null {
+export type ToolRootRejection =
+  | { kind: 'outside_home'; home: string }
+  | { kind: 'home_itself'; home: string }
+  | { kind: 'not_addressable' };
+
+/**
+ * Why `dir` cannot serve as a tool root the sync writes to, or null when it can. One place decides, so `teamai init`
+ * refuses to record exactly the roots `applyToolRoots` would refuse to apply.
+ */
+export function toolRootRejection(dir: string, at: HomePaths = processHomePaths()): ToolRootRejection | null {
   const resolved = at.path.resolve(expandHomeAt(dir, at));
 
-  if (!isUnderUserHome(resolved, at)) {
-    return `it is outside the home directory ${at.home}, and every tool path is resolved relative to it`;
-  }
+  if (isOutsideUserHome(resolved, at)) return { kind: 'outside_home', home: at.home };
 
+  if (!isUnderUserHome(resolved, at)) return { kind: 'home_itself', home: at.home };
   const segment = at.path.relative(at.home, resolved).split(at.path.sep).join('/');
 
-  if (!isAddressableRootSegment(segment)) {
-    return 'a tool root has to be a directory in the home directory other than '
-      + '~/.config itself (~/.claude-work), or a directory under a ~/.config/<name> one, '
-      + 'so the "is this tool installed?" check can tell it apart from an unrelated directory';
-  }
+  return isAddressableRootSegment(segment) ? null : { kind: 'not_addressable' };
+}
 
-  return null;
+/** `rejection` as a sentence fragment for a warning. */
+export function toolRootRejectionText(rejection: ToolRootRejection): string {
+  switch (rejection.kind) {
+    case 'outside_home':
+      return `it is outside the home directory ${rejection.home}, and every tool path is resolved relative to it`;
+    case 'home_itself':
+      return `it is the home directory ${rejection.home} itself, and a tool root has to be a directory in it`;
+    case 'not_addressable':
+      return 'a tool root has to be a directory in the home directory other than '
+        + '~/.config itself (~/.claude-work), or a directory under a ~/.config/<name> one, '
+        + 'so the "is this tool installed?" check can tell it apart from an unrelated directory';
+    default: {
+      const unhandled: never = rejection;
+
+      return unhandled;
+    }
+  }
 }
 
 /**
@@ -3081,7 +3250,7 @@ export function toolRootRejection(dir: string, at: HomePaths = processHomePaths(
  *
  * Read in exactly two commands: `teamai init` records the answer into
  * `toolRoots.<tool>`, and `teamai doctor` reports a recorded value that no
- * longer matches. Everything else reads the recorded value, so a teamai run
+ * longer matches. The verify ledger also reads it, to check the shell's homes. Everything else reads the recorded value, so a teamai run
  * from a shell that happens not to export the variable (a hook, a cron, a
  * different terminal) still writes where that tool reads.
  */
@@ -3101,7 +3270,7 @@ export function detectToolRoot(tool: string, env: NodeJS.ProcessEnv = process.en
  * `CURSOR_CONFIG_DIR`, else `$XDG_CONFIG_HOME/cursor`, else `~/.cursor`. Only
  * the variable can be recorded in `toolRoots` — `XDG_CONFIG_HOME` names a parent
  * directory, and `~/.config` itself is refused as a root — so the fallback is
- * read here, where the write happens, exactly as `session-flow/ide-history.ts`
+ * read here, where the write happens, exactly as `@teamai/tool-codebuddy`'s `ide-history.ts`
  * reads it for the Cursor IDE.
  */
 export function cursorConfigDir(toolRoots?: Record<string, string>): string {
@@ -3129,7 +3298,7 @@ export function isAgentDisabled(localConfig: { disabledAgents?: string[] }, tool
  */
 /**
  * Synthetic toolPaths key used only to make `teamai push` scan the active tree's
- * .teamai/{skills,rules} in single-repo mode (see pushCore). It is never written
+ * .teamai/{skills,rules} in self mode (see pushCore). It is never written
  * to disk and never used by pull — the leading marker keeps it from colliding
  * with any real agent id. It is not a tool, so tool exclusions never apply to it.
  */
@@ -3167,8 +3336,22 @@ export function toolInstallRoot(toolPath: string): string {
 }
 
 /**
- * The directory the installed-tool gate reads for `tool`: the recorded root
- * when one is in play, and the path-derived one otherwise.
+ * `value`, a relative path, relative to the directory `dir` it lies in, '' for `dir` itself, or undefined when it lies
+ * outside `dir`. Decided by containment, so a nested `dir` such as `work/.acme-codex` holds what is under it.
+ */
+export function relativeInside(value: string, dir: string): string | undefined {
+  const posix = (one: string): string => path.posix.normalize(one.replaceAll('\\', '/')).replace(/\/+$/, '');
+  const [inner, at] = [posix(dir), posix(value)];
+
+  if (at === inner) return '';
+
+  return at.startsWith(`${inner}/`) ? at.slice(inner.length + 1) : undefined;
+}
+
+/**
+ * The directory the installed-tool gate reads for `tool`: an instance's home
+ * for a path in it, the recorded root when one is in play, and the
+ * path-derived one otherwise.
  *
  * `toolInstallRoot` answers from the path's shape, which is what relocation
  * needs. The gate needs the directory the tool actually keeps its config in,
@@ -3190,10 +3373,15 @@ export function toolGateRoot(
   toolRoots?: Readonly<Record<string, string>>,
   at?: HomePaths,
 ): string {
-  const recorded = toolRoots?.[tool];
+  const home = toolOf(tool)?.instance?.home;
+
+  // An instance's home may be nested (`work/.acme-codex`): a path in it is gated on the home, not on its first segment.
+  if (home !== undefined && relativeInside(toolPath, home.dir) !== undefined) return home.dir;
+  const key = toolRootsKeyOf(tool);
+  const recorded = toolRoots?.[key];
 
   if (recorded) {
-    const segment = toolRootSegment(tool, recorded, at);
+    const segment = toolRootSegment(key, recorded, at);
 
     if (segment && (toolPath === segment || toolPath.startsWith(`${segment}/`))) return segment;
   }
@@ -3202,13 +3390,34 @@ export function toolGateRoot(
 }
 
 /** Path fields of ToolPathsSchema that live under the tool's own user root. */
-const TOOL_ROOT_FIELDS = ['skills', 'rules', 'settings', 'hooks', 'claudemd', 'agents', 'mcp'] as const;
+export const TOOL_ROOT_FIELDS = ['skills', 'rules', 'settings', 'hooks', 'claudemd', 'agents', 'mcp'] as const;
 
 /** `userScope` path fields, which carry the same resources at a user-scope root. */
-const USER_SCOPE_ROOT_FIELDS = ['skills', 'rules', 'agents', 'hooks', 'claudemd'] as const;
+const USER_SCOPE_ROOT_FIELDS = ['skills', 'rules', 'settings', 'agents', 'hooks', 'claudemd'] as const;
 
-/** Warned roots, so one bad entry does not repeat on every scoped lookup of a pull. */
+/** Warned roots, by `toolRootWarning`'s key, so one bad entry does not repeat on every scoped lookup of a pull. */
 const warnedToolRoots = new Set<string>();
+
+/** Logs `message` once per process for `tool`'s root `root`, or for `tool` itself when the warning names no root. */
+function warnToolRootOnce(tool: string, root: string | undefined, message: string): void {
+  const key = `${tool}\u0000${root ?? ''}`;
+
+  if (warnedToolRoots.has(key)) return;
+  warnedToolRoots.add(key);
+  log.warn(message);
+}
+
+/**
+ * Says, once per process, that `tool`'s recorded root `resolved`, outside the home directory, holds only its sessions
+ * for teamai: the sync keeps writing the tool's other files to its default root.
+ */
+export function warnSessionsOnlyToolRoot(tool: string, resolved: string, at: HomePaths = processHomePaths()): void {
+  const spec = RELOCATABLE_TOOLS[tool];
+
+  if (!spec) return;
+  const syncedTo = at.path.join(at.home, ...spec.defaultRoot.split('/'));
+  warnToolRootOnce(tool, resolved, `toolRoots.${tool} (${resolved}) is outside the home directory ${at.home}: teamai reads ${spec.label} sessions there, and keeps syncing ${spec.label} to ${syncedTo}, since every tool path is resolved relative to the home directory.`);
+}
 
 /**
  * A configured root as a HOME-relative segment, or null when it cannot be used.
@@ -3219,14 +3428,13 @@ const warnedToolRoots = new Set<string>();
  */
 function toolRootSegment(tool: string, configured: string, at: HomePaths = processHomePaths()): string | null {
   if (!(tool in RELOCATABLE_TOOLS)) {
-    if (!warnedToolRoots.has(tool)) {
-      warnedToolRoots.add(tool);
-      log.warn(
-        `Ignoring toolRoots.${tool}: toolRoots currently supports ${Object.keys(RELOCATABLE_TOOLS).join(', ')} only — `
+    warnToolRootOnce(
+      tool,
+      undefined,
+      `Ignoring toolRoots.${tool}: toolRoots currently supports ${Object.keys(RELOCATABLE_TOOLS).join(', ')} only — `
         + `${tool} has writes teamai does not resolve through toolPaths.`
         + (tool === COPILOT_TOOL_ID ? ' Copilot CLI is relocated with COPILOT_HOME instead.' : ''),
-      );
-    }
+    );
 
     return null;
   }
@@ -3234,13 +3442,14 @@ function toolRootSegment(tool: string, configured: string, at: HomePaths = proce
   const resolved = at.path.resolve(expandHomeAt(configured, at));
   const rejection = toolRootRejection(resolved, at);
 
-  if (rejection) {
-    const key = `${tool}:${resolved}`;
+  if (rejection?.kind === 'outside_home') {
+    warnSessionsOnlyToolRoot(tool, resolved, at);
 
-    if (!warnedToolRoots.has(key)) {
-      warnedToolRoots.add(key);
-      log.warn(`Ignoring toolRoots.${tool} (${resolved}): ${rejection}.`);
-    }
+    return null;
+  }
+
+  if (rejection) {
+    warnToolRootOnce(tool, resolved, `Ignoring toolRoots.${tool} (${resolved}): ${toolRootRejectionText(rejection)}.`);
 
     return null;
   }
@@ -3321,69 +3530,179 @@ export function applyToolRoots(
   if (!toolRoots || Object.keys(toolRoots).length === 0) return toolPaths;
   let out: Record<string, z.infer<typeof ToolPathsSchema>> | undefined;
 
-  for (const [tool, configured] of Object.entries(toolRoots)) {
-    const paths = toolPaths[tool];
+  for (const [tool, paths] of Object.entries(toolPaths)) {
+    const key = toolRootsKeyOf(tool);
+    const configured = toolRoots[key];
 
-    if (!paths) continue;
-    const newRoot = toolRootSegment(tool, configured, at);
+    if (configured === undefined) continue;
+    const newRoot = toolRootSegment(key, configured, at);
 
     if (!newRoot) continue;
-    // Every root the tool's paths hang off, not just the first one: a team that
-    // customized `toolPaths.claude` field by field may have spread them over
-    // several. A bare file name (`.claude.json`) is not under a root.
-    const oldRoots = new Set<string>();
-
-    for (const field of TOOL_ROOT_FIELDS) {
-      const value = paths[field];
-
-      if (value?.includes('/')) oldRoots.add(toolInstallRoot(value));
-    }
-
-    for (const field of USER_SCOPE_ROOT_FIELDS) {
-      const value = paths.userScope?.[field];
-
-      if (value?.includes('/')) oldRoots.add(toolInstallRoot(value));
-    }
-
     // Not skipped when the root is unchanged: a bare file name (the MCP
     // companion) still moves inside it (see relocateToolPaths).
     out ??= { ...toolPaths };
-    out[tool] = relocateToolPaths(paths, oldRoots, newRoot);
+    // An instance on the recorded root of the tool it extends moves as that tool does: what lies under a root of that
+    // tool's paths moves, and the rest of its own paths name places the tool reads wherever its home is.
+    out[tool] = relocateToolPaths(paths, relocationRootsOf(key, toolPaths), newRoot);
   }
 
   return out ?? toolPaths;
 }
 
 /**
- * WorkBuddy 5.7+ moved its runtime to `.workbuddy-ai/` and stops reading
- * `.workbuddy/` (#1273), so skills go to the directory the app actually scans
- * — live-verified in the issue (13 team skills showed in the live `/` menu).
- * The new root wins whenever it exists, because an upgrade leaves the old one
- * behind as an unread leftover. Only the default skills path swaps, so a team
- * that redirected on purpose keeps its own. Every other surface keeps its
- * `.workbuddy/` path: written there while that root exists, held by `locate`
- * once it is gone. Returns the same object when no swap fires.
+ * The roots a recorded root of `tool` (a `toolRoots` key) moves: every root its paths in `toolPaths` hang off, and its
+ * default root, which a team that moved its paths may still name in an instance's own paths.
  */
-function applyWorkBuddyGeneration(
+function relocationRootsOf(tool: string, toolPaths: Record<string, z.infer<typeof ToolPathsSchema>>): Set<string> {
+  const resolved = toolOf(tool);
+  // An instance's own key is its own home's, which has no default root.
+  const shipped = resolved === undefined || resolved.instance?.kind === 'instance' ? undefined : DEFAULT_TOOL_PATHS[resolved.base];
+  const paths = toolPaths[tool] ?? shipped;
+
+  return new Set([...(paths ? toolPathRoots(paths) : []), ...(shipped ? toolPathRoots(shipped) : [])]);
+}
+
+/**
+ * Every root a tool's `paths` hang off, user-scope ones included, not just the first one: a team that customized
+ * `toolPaths.claude` field by field may have spread them over several. A bare file name (`.claude.json`) is not under a root.
+ */
+export function toolPathRoots(paths: z.infer<typeof ToolPathsSchema>): Set<string> {
+  const roots = new Set<string>();
+
+  for (const value of [...TOOL_ROOT_FIELDS.map((field) => paths[field]), ...USER_SCOPE_ROOT_FIELDS.map((field) => paths.userScope?.[field])]) {
+    if (value?.includes('/')) roots.add(toolInstallRoot(value));
+  }
+
+  return roots;
+}
+
+/** `paths` with every root they hang off moved to `newRoot`, and a bare file name moved inside it (`relocateToolPaths`). */
+export function rerootToolPaths(paths: z.infer<typeof ToolPathsSchema>, newRoot: string): z.infer<typeof ToolPathsSchema> {
+  return relocateToolPaths(paths, toolPathRoots(paths), newRoot);
+}
+
+/**
+ * Which WorkBuddy root the app on this machine last started from (#1273).
+ *
+ * `.workbuddy/` belongs to WorkBuddy and `.workbuddy-ai/` to WorkBuddy AI, and
+ * either can outlive the other: uninstalling one leaves its root behind, and
+ * then both exist while only one has a running app behind it. Presence cannot
+ * tell which. `last-launch.json` can — the app rewrites it in the root it
+ * starts from, so the newer timestamp names the app that is actually there.
+ *
+ * `undecided` when neither root records a launch — a project directory, or a
+ * build that predates the file. Callers then fall back to presence, the only
+ * evidence there was before this check.
+ */
+export function workbuddyLaunchedFrom(
+  roots: { readonly old: string; readonly new: string },
+  readText: (file: string) => string | null,
+  joinPath: (dir: string, file: string) => string = path.join,
+): 'old' | 'new' | 'undecided' {
+  const launchedAt = (root: string): number | undefined => {
+    const text = readText(joinPath(root, WORKBUDDY_LAST_LAUNCH_FILE));
+
+    if (text === null) return undefined;
+
+    try {
+      const record = z.object({ timestamp: z.string() }).safeParse(JSON.parse(text));
+      const at = record.success ? Date.parse(record.data.timestamp) : Number.NaN;
+
+      return Number.isNaN(at) ? undefined : at;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const oldAt = launchedAt(roots.old);
+  const newAt = launchedAt(roots.new);
+
+  if (oldAt === undefined) return newAt === undefined ? 'undecided' : 'new';
+
+  if (newAt === undefined) return 'old';
+
+  return newAt >= oldAt ? 'new' : 'old';
+}
+
+/**
+ * WorkBuddy keeps its per-user data under a root the app picks, and the
+ * surfaces teamai writes resolve as fixed leaves under it (#1273): the engine
+ * reads `<configDir>/rules`, `<configDir>/agents` and `<configDir>/mcp.json`
+ * (plus `skills/` beside them). `WORKBUDDY_CONFIG_DIR` names that root at
+ * runtime; the fallback is `~/.workbuddy` for WorkBuddy and `~/.workbuddy-ai`
+ * for WorkBuddy AI, its international edition. Those are two products with a
+ * root each, not two generations of one, so both can sit on one machine.
+ *
+ * Which of the two is running comes from `workbuddyLaunchedFrom`: the launch
+ * record is rewritten in the root the app starts from, so the newer one wins
+ * even when the other product left its root behind. When neither root records
+ * a launch, the new root existing still wins, the rule this had before (#1290).
+ *
+ * Only the four default paths swap, so a team that redirected on purpose keeps
+ * its own. `settings` deliberately stays put — the hooks half of #1273 owns it.
+ * Project scope keeps every project path (only `skills` moves there, as
+ * before): its rules and agents live under the project's `.codebuddy/`, which
+ * no root change touches. Returns the same object when no swap fires.
+ */
+function applyWorkBuddyLiveRoot(
   toolPaths: Record<string, z.infer<typeof ToolPathsSchema>>,
   localConfig: { scope?: Scope; projectRoot?: string },
+  at: HomePaths,
 ): z.infer<typeof ToolPathsTableSchema> {
   const workbuddy = toolPaths[WORKBUDDY_TOOL_ID];
 
-  if (!workbuddy || workbuddy.skills !== '.workbuddy/skills') return toolPaths;
+  if (!workbuddy || workbuddy.skills !== `${WORKBUDDY_TOOL_ROOT}/skills`) return toolPaths;
 
-  const baseDir = localConfig.scope === 'project' && localConfig.projectRoot !== undefined
-    ? localConfig.projectRoot
-    : getUserHome();
+  const projectRoot = localConfig.scope === 'project' ? localConfig.projectRoot : undefined;
+  const projectScope = projectRoot !== undefined;
 
-  // The new root present means 5.7+ is the live generation (an upgrade leaves
-  // `.workbuddy/` behind as a leftover the app no longer reads), so it wins
-  // even when both roots exist (#1290).
-  if (fs.existsSync(path.join(baseDir, WORKBUDDY_NEW_GENERATION_ROOT))) {
-    return { ...toolPaths, [WORKBUDDY_TOOL_ID]: { ...workbuddy, skills: `${WORKBUDDY_NEW_GENERATION_ROOT}/skills` } };
+  // `at.home`, not this process's home: `locate` answers about the machine it
+  // was handed, and the swap has to read that machine's `last-launch.json` (#1273).
+  const baseDir = projectRoot ?? at.home;
+  const newRoot = at.path.join(baseDir, WORKBUDDY_AI_ROOT);
+  const oldRoot = at.path.join(baseDir, WORKBUDDY_TOOL_ROOT);
+
+  const launched = workbuddyLaunchedFrom(
+    { old: oldRoot, new: newRoot },
+    (file) => readTextAt(at, file),
+    (dir, file) => at.path.join(dir, file),
+  );
+
+  if (launched !== 'new' && !(launched === 'undecided' && existsAt(at, newRoot))) return toolPaths;
+
+  if (projectScope) {
+    return { ...toolPaths, [WORKBUDDY_TOOL_ID]: { ...workbuddy, skills: `${WORKBUDDY_AI_ROOT}/skills` } };
   }
 
-  return toolPaths;
+  return { ...toolPaths, [WORKBUDDY_TOOL_ID]: moveWorkbuddyUserPaths(workbuddy) };
+}
+
+/**
+ * The WorkBuddy user paths that move with the live root: skills, the MCP file,
+ * and the user rules and agents `userScope` restates for the engine's
+ * `<configDir>/…` leaves. Each value moves only while it still holds its
+ * default, so a team override survives.
+ */
+function moveWorkbuddyUserPaths(
+  workbuddy: z.infer<typeof ToolPathsSchema>,
+): z.infer<typeof ToolPathsSchema> {
+  const moved = (value: string | undefined, leaf: string): string | undefined =>
+    value === `${WORKBUDDY_TOOL_ROOT}/${leaf}` ? `${WORKBUDDY_AI_ROOT}/${leaf}` : value;
+
+  const userScope = workbuddy.userScope;
+
+  if (userScope === undefined) return { ...workbuddy, skills: `${WORKBUDDY_AI_ROOT}/skills` };
+
+  return {
+    ...workbuddy,
+    skills: `${WORKBUDDY_AI_ROOT}/skills`,
+    mcp: moved(workbuddy.mcp, 'mcp.json'),
+    userScope: {
+      ...userScope,
+      rules: userScope.rules === null ? null : moved(userScope.rules, 'rules'),
+      agents: moved(userScope.agents, 'agents'),
+    },
+  };
 }
 
 /**
@@ -3411,10 +3730,11 @@ export function scopedToolPaths(
   localConfig: { scope?: Scope; toolRoots?: Readonly<Record<string, string>> },
   at?: HomePaths,
 ): Record<string, z.infer<typeof ToolPathsSchema>> {
-  const generationAdjusted = applyWorkBuddyGeneration(teamConfig.toolPaths, localConfig);
+  const at0 = at ?? processHomePaths();
+  const liveRootAdjusted = applyWorkBuddyLiveRoot(teamConfig.toolPaths, localConfig, at0);
 
-  if (localConfig.scope !== 'user') return generationAdjusted;
-  const rooted = applyToolRoots(generationAdjusted, localConfig.toolRoots, at);
+  if (localConfig.scope !== 'user') return liveRootAdjusted;
+  const rooted = applyToolRoots(liveRootAdjusted, localConfig.toolRoots, at);
   const out: Record<string, z.infer<typeof ToolPathsSchema>> = {};
 
   for (const [tool, paths] of Object.entries(rooted)) {
@@ -3443,13 +3763,13 @@ export function scopedToolPaths(
 
   if (copilot?.hooks) out[COPILOT_TOOL_ID] = { ...copilot, hooks: `hooks/${path.basename(copilot.hooks)}` };
 
-  // Re-apply the WorkBuddy generation swap after the user-scope merge: a
+  // Re-apply the live-root swap after the user-scope merge: a
   // `userScope.skills` carrying the default `.workbuddy/skills` restores the
-  // unread old path over the adjusted one (#1290).
-  return applyWorkBuddyGeneration(out, localConfig);
+  // other product's path over the live one (#1290).
+  return applyWorkBuddyLiveRoot(out, localConfig, at0);
 }
 
-/** True when the local config is single-repo mode (the business repo is the team repo). */
+/** True when the local config is self mode (the business repo is the team repo). */
 export function isSelfMode(localConfig: { repo: { kind?: string } }): boolean {
   return localConfig.repo.kind === 'self';
 }
@@ -3486,8 +3806,20 @@ export const LEARNINGS_BRANCH = 'teamai-learnings';
 /** Worktree directory name that checks out the learnings orphan branch. */
 export const LEARNINGS_WORKTREE_DIRNAME = 'learnings-wt';
 
+/** The orphan branches teamai keeps team data on, which a workflow step with `deliver: publish` publishes to. */
+export const DATA_BRANCHES = [REPORTS_BRANCH, LEARNINGS_BRANCH] as const;
+
+export type DataBranch = typeof DATA_BRANCHES[number];
+
+export function isDataBranch(branch: string): branch is DataBranch {
+  return DATA_BRANCHES.some((data) => data === branch);
+}
+
 /** Worktree directory (under .teamai) used to stage knowledge PRs off the active tree. */
 export const KNOWLEDGE_WORKTREE_DIRNAME = 'knowledge-wt';
+
+/** Lock filename (beside the knowledge-wt checkout) guarding concurrent knowledge PR writes. */
+export const KNOWLEDGE_LOCK_FILENAME = '.knowledge-lock';
 
 /**
  * Every worktree directory teamai creates. A side branch's `.gitignore` lists
@@ -3519,14 +3851,14 @@ export const BOOTSTRAP_LOCK_FILENAME = '.bootstrap-lock';
 /**
  * Lock filename (in the project data home) serializing writes to the SHARED team
  * clone during pull/push. All worktrees of a repo resolve to the same partition
- * (keyed on projectAnchor), so this lock coordinates a `git pull`/`git push` that
+ * (keyed on repoAnchor), so this lock coordinates a `git pull`/`git push` that
  * could otherwise run concurrently from the main checkout and a worktree and
  * corrupt the shared clone.
  */
 export const SYNC_LOCK_FILENAME = '.sync-lock';
 
 /**
- * Directory holding team knowledge assets (skills/rules/docs/learnings/...).
+ * Directory holding team knowledge resources (skills/rules/docs/learnings/...).
  * All modes read/write knowledge under localConfig.repo.localPath:
  * - git/http: <home>/team-repo
  * - self:     <businessRepoRoot>/.teamai  (committed to main)
@@ -3542,14 +3874,14 @@ export function getKnowledgeDir(localConfig: LocalConfig): string {
  * phase — config.yaml/state.json and the team-repo clone).
  *
  * This is the single source of truth for the machine-data home, sitting beside
- * `getKnowledgeDir` (team knowledge assets) and `resolveBaseDir` (AI-tool
+ * `getKnowledgeDir` (team knowledge resources) and `resolveBaseDir` (AI-tool
  * resource landing = the workspace root). The three are orthogonal:
  * knowledge / resource-landing / machine-data.
  *
  * Today it returns `getTeamaiHome(scope, projectRoot)` — i.e. `<projectRoot>/.teamai`
  * for project scope, `~/.teamai` for user scope. A later phase (P1) redirects the
  * project-scope case to a per-project partition under `~/.teamai/projects/<slug>/`
- * keyed by the shared `projectAnchor`; every consumer already routes through this
+ * keyed by the shared `repoAnchor`; every consumer already routes through this
  * function, so that redirect happens in one place.
  */
 export function getDataHome(localConfig: LocalConfig): string {
@@ -3659,7 +3991,7 @@ export function getTeamaiHome(scope: Scope, projectRoot?: string): string {
  * backup: an older version may have left a secret there that the failed pull
  * must not apply.
  *
- * Normally this is `<teamaiHome>/env`. But in single-repo mode `<teamaiHome>` is
+ * Normally this is `<teamaiHome>/env`. But in self mode `<teamaiHome>` is
  * `<repo>/.teamai`, where `env/` is a committed DIRECTORY holding the shared
  * `env.yaml` — writing a file at `<teamaiHome>/env` there would collide with that
  * directory (EISDIR). So self mode uses `env.local`, which is gitignored (see
@@ -3756,7 +4088,7 @@ export function legacyManagedHooksPath(projectRoot: string): string {
  * - Non-self project scope → HOME + user manifest. `~/.claude` always exists,
  *   so the gate passes; the dispatch runtime identifies the active project via
  *   detectProjectConfig(stdin.cwd), so a projectRoot copy is unnecessary (#264).
- * - Self single-repo mode → projectRoot (its resolveBaseDir). Hooks live in the
+ * - Self mode → projectRoot (its resolveBaseDir). Hooks live in the
  *   business repo's tool dirs and are committed to main so a teammate's clone
  *   carries the session-start hook that self-heals ("clone = initialized").
  * - User scope → HOME (its resolveBaseDir).
@@ -3816,14 +4148,33 @@ export function resolveToolRootDir(
   return recordedToolRootDir(tool, toolRoots, at) ?? at.path.join(at.home, ...defaultRoot.split('/'));
 }
 
+/**
+ * Where the member's recorded root of `tool` sits for the tool itself, which keeps its sessions there: under `at.home`
+ * as `recordedToolRootDir` gives it, or outside it, where teamai syncs none of its other files. Null when none is
+ * recorded or it is ignored.
+ */
+export function recordedToolHomeDir(
+  tool: string,
+  toolRoots: Readonly<Record<string, string>> | undefined,
+  at: HomePaths = processHomePaths(),
+): string | null {
+  const configured = toolRoots?.[tool];
+
+  if (configured === undefined || !(tool in RELOCATABLE_TOOLS)) return null;
+  const resolved = at.path.resolve(expandHomeAt(configured, at));
+
+  return isOutsideUserHome(resolved, at) ? resolved : recordedToolRootDir(tool, toolRoots, at);
+}
+
 /** The member's recorded root of `tool` under `at.home`, or null when none is recorded or it is ignored (and warned). */
 export function recordedToolRootDir(
   tool: string,
   toolRoots: Readonly<Record<string, string>> | undefined,
   at: HomePaths = processHomePaths(),
 ): string | null {
-  const configured = toolRoots?.[tool];
-  const segment = configured ? toolRootSegment(tool, configured, at) : null;
+  const key = toolRootsKeyOf(tool);
+  const configured = toolRoots?.[key];
+  const segment = configured ? toolRootSegment(key, configured, at) : null;
 
   return segment === null ? null : at.path.join(at.home, ...segment.split('/'));
 }
@@ -3840,7 +4191,7 @@ export function recordedToolRootDir(
  * Returns null when there is nothing project-owned to sweep:
  * - user scope (only ever HOME),
  * - project scope without a projectRoot,
- * - self single-repo mode. Self mode's alternate location is HOME, which is
+ * - self mode. Self mode's alternate location is HOME, which is
  *   shared with any user-scope install and its user manifest — a blind
  *   removeAll there would clobber genuine user-scope hooks, so we never sweep
  *   it. (The cross-scope collision itself is tracked separately.)
@@ -3933,34 +4284,6 @@ export interface MRThread {
 export interface MRFetchOptions {
   /** Read the review threads too (default true). */
   discussions?: boolean;
-  /**
-   * The marker `teamai ci extract-mr --comment-marker` posts its comments
-   * with; those are left out of the threads, as comments with the default
-   * `<!-- teamai:` prefix always are.
-   */
-  commentMarker?: string;
-}
-
-/**
- * AI 对单个候选文件的分类结果。
- */
-export interface ClassifiedItem {
-  /** 源文件路径 */
-  sourcePath: string;
-  /** 原始文件内容（前 3000 字） */
-  rawContent: string;
-  /** 知识类型判断 */
-  type: 'rule' | 'doc' | 'learning';
-  /** AI 建议标题 */
-  title: string;
-  /** AI 生成的摘要 */
-  summary: string;
-  /** AI 建议的 tags */
-  tags: string[];
-  /** 分类置信度 0-1 */
-  confidence: number;
-  /** 是否为个人偏好/环境特定配置（true 则过滤，不导入团队库） */
-  isPersonal: boolean;
 }
 
 /**
@@ -3983,66 +4306,6 @@ export interface CodebaseSuggestion {
   action: 'add' | 'update' | 'noop';
   /** 建议写入的 Markdown 内容 */
   content: string;
-}
-
-/**
- * codebase.md lint 检查的单条问题。
- */
-export interface LintIssue {
-  /** 问题严重程度 */
-  severity: 'high' | 'medium' | 'low';
-  /** 问题类型 */
-  category: 'contradiction' | 'outdated' | 'orphan' | 'missing';
-  /** 问题位置（章节名或行号区间） */
-  location: string;
-  /** 问题描述 */
-  description: string;
-  /** 修复建议 */
-  suggestion: string;
-}
-
-/**
- * lintCodebaseMd 的返回结构，包含所有发现的问题与总体摘要。
- */
-export interface LintReport {
-  /** 所有 lint 问题列表 */
-  issues: LintIssue[];
-  /** 一句话总结 */
-  summary: string;
-}
-
-/**
- * 单条 import 会话条目，记录每个候选项的处理状态。
- */
-export interface ImportSessionItem {
-  /** 条目唯一 ID */
-  id: string;
-  /** 来源文件路径（本地文件导入时） */
-  sourcePath?: string;
-  /** MR URL（MR 导入时） */
-  mrUrl?: string;
-  /** 处理状态 */
-  status: 'pending' | 'accepted' | 'skipped' | 'edited';
-  /** AI 生成的 learning 草稿 */
-  learningDraft?: LearningDraft;
-  /** AI 生成的 codebase 变更建议 */
-  codebaseSuggestions?: CodebaseSuggestion[];
-}
-
-/**
- * import 会话的完整状态，持久化到 ~/.teamai/import-session.json 支持 --resume。
- */
-export interface ImportSession {
-  /** 会话唯一 ID */
-  id: string;
-  /** 创建时间（ISO 8601） */
-  createdAt: string;
-  /** 导入模式 */
-  mode: 'local' | 'mr' | 'dir';
-  /** 所有候选条目 */
-  items: ImportSessionItem[];
-  /** 已处理条目数（用于 --resume 进度恢复） */
-  progress: number;
 }
 
 // ─── Webhook types ──────────────────────────────────────

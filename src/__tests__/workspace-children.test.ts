@@ -5,12 +5,12 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TeamaiConfigSchema, type LocalConfig } from '../types.js';
-import { log } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { resetWarnOnce } from '../utils/warn-once.js';
 import { legacyProjectSlug, projectDataHome, projectsRootDir } from '../utils/partition.js';
-import { resolveEntriesFor } from '../namespaced-entries.js';
+import { LayeredEntries } from '../resources/layered-entries.js';
 import { resolveResourceNamespaces } from '../resource-namespaces.js';
-import { mcpEntryReader } from '../resources/mcp.js';
+import { TEAM_MCP_ENTRIES } from '../resources/mcp.js';
 import { mcpRelocated } from '../mcp-reconcile.js';
 import { buildRolePullContext, deliveredSkillSources, resolveDesiredAgents, resolveDesiredRules, resolveDesiredSkills } from '../resources/desired.js';
 import { readTeamSkillIndex, resolveDestination, withSkillFrontmatter } from '../resources/skills.js';
@@ -325,6 +325,25 @@ describe('delivered selection of a workspace with children', () => {
     expect(desired.kind === 'resolved' && desired.items.map((item) => item.name).sort()).toEqual(['a-tool', 'b-tool', 'tagged']);
   });
 
+  it('applies role-required skills to each child before an unfiltered workspace unions them', async () => {
+    fs.rmSync(path.join(repo, 'manifest', 'projects.yaml'));
+    fs.writeFileSync(path.join(repo, 'manifest', 'roles.yaml'), YAML.stringify({
+      version: 1,
+      roles: [{ id: 'developer', resources: { knowledge: [], skills: ['svc-a'] } }],
+    }));
+    skill(repo, 'svc-a', 'a-tool');
+    skill(repo, 'svc-b', 'b-tool');
+    skill(repo, null, 'public-tool');
+    repoChild(path.join(ws, 'svc-a'), { primaryRole: 'developer' });
+    repoChild(path.join(ws, 'svc-b'));
+    const config = TeamaiConfigSchema.parse({ ...teamConfig, sharing: { skills: { roleRequiredNamespaces: ['svc-a', 'svc-b'] } } });
+    const delivered = await readWorkspaceChildren(workspace);
+    const desired = await resolveDesiredSkills(config, delivered, await buildRolePullContext(delivered));
+
+    expect(desired.kind === 'resolved' && desired.items.map((item) => item.name).sort()).toEqual(['a-tool', 'public-tool']);
+    expect([...(await deliveredSkillSources(config, delivered)) ?? []].map((source) => path.basename(source)).sort()).toEqual(['a-tool', 'public-tool']);
+  });
+
   it("delivers the skills of a role copy's role that the workspace or a child excludes, as the role defines them", async () => {
     fs.writeFileSync(path.join(repo, 'manifest', 'roles.yaml'), YAML.stringify({ version: 1, roles: [{ id: 'review', resources: { skills: ['review'], knowledge: ['review'] } }] }));
     skill(repo, 'review', 'rv-tool');
@@ -485,7 +504,7 @@ describe('delivered selection of a workspace with children', () => {
     repoChild(path.join(ws, 'svc-a'), { projects: ['svc-a'], excludedSkills: ['a-only', 'shared'] });
     repoChild(path.join(ws, 'svc-b'), { projects: ['svc-b'] });
 
-    const resolution = await resolveEntriesFor(mcpEntryReader, await readWorkspaceChildren(workspace));
+    const resolution = await LayeredEntries.resolve(TEAM_MCP_ENTRIES, await readWorkspaceChildren(workspace));
 
     expect(resolution.kind).toBe('resolved');
     if (resolution.kind !== 'resolved') return;
@@ -509,7 +528,7 @@ describe('delivered selection of a workspace with children', () => {
     repoChild(path.join(ws, 'svc-a'), { projects: ['svc-a'] });
     repoChild(path.join(ws, 'svc-b'), { projects: ['svc-b'] });
 
-    const resolution = await resolveEntriesFor(mcpEntryReader, await readWorkspaceChildren({ ...workspace, excludedSkills: ['cache'] }));
+    const resolution = await LayeredEntries.resolve(TEAM_MCP_ENTRIES, await readWorkspaceChildren({ ...workspace, excludedSkills: ['cache'] }));
 
     expect(resolution.kind === 'resolved' && resolution.notices.map((notice) => notice.message).join('\n'))
       .not.toContain('server "cache" differs');
@@ -647,6 +666,11 @@ describe('findAncestorWorkspaces', () => {
 });
 
 describe('syncWorkspaceInstructionExcludes', () => {
+  // The excludes name files on this machine, so the sync builds them with
+  // path.join and they carry the platform's separator. Assertions build the
+  // same spelling instead of insisting on '/' as they once did.
+  const underWs = (...parts: string[]) => path.join(ws, ...parts);
+
   it('excludes the workspace instructions in a child, keeps the member\'s own excludes, and takes its own back', async () => {
     const child = path.join(ws, 'svc-a');
     repoChild(child);
@@ -654,17 +678,17 @@ describe('syncWorkspaceInstructionExcludes', () => {
     fs.mkdirSync(path.dirname(settings));
     fs.writeFileSync(settings, JSON.stringify({ permissions: { allow: ['Bash(ls)'] }, claudeMdExcludes: ['/elsewhere/CLAUDE.md'] }));
 
-    const written = await syncWorkspaceInstructionExcludes({ projectRoot: child, settingsFile: settings, previous: [] });
+    const written = await syncWorkspaceInstructionExcludes({ projectRoot: child, folders: ['.claude'], previous: {} });
 
-    const ours = [`${ws}/CLAUDE.md`, `${ws}/.claude/CLAUDE.md`, `${ws}/AGENTS.md`, `${ws}/.claude/rules/**`];
-    expect(written).toEqual(ours);
+    const ours = [underWs('CLAUDE.md'), underWs('.claude', 'CLAUDE.md'), underWs('AGENTS.md'), underWs('.claude', 'rules', '**')];
+    expect(written).toEqual({ '.claude': ours });
     expect(JSON.parse(fs.readFileSync(settings, 'utf8'))).toEqual({
       permissions: { allow: ['Bash(ls)'] },
       claudeMdExcludes: ['/elsewhere/CLAUDE.md', ...ours],
     });
 
     fs.rmSync(path.join(ws, '.teamai'), { recursive: true });
-    expect(await syncWorkspaceInstructionExcludes({ projectRoot: child, settingsFile: settings, previous: written })).toEqual([]);
+    expect(await syncWorkspaceInstructionExcludes({ projectRoot: child, folders: ['.claude'], previous: written })).toEqual({});
     expect(JSON.parse(fs.readFileSync(settings, 'utf8')).claudeMdExcludes).toEqual(['/elsewhere/CLAUDE.md']);
   });
 
@@ -673,14 +697,14 @@ describe('syncWorkspaceInstructionExcludes', () => {
     repoChild(child);
     const settings = path.join(child, '.claude', 'settings.local.json');
     fs.mkdirSync(path.dirname(settings));
-    const owned = [`${ws}/CLAUDE.md`, `${ws}/AGENTS.md`];
-    fs.writeFileSync(settings, JSON.stringify({ claudeMdExcludes: ['/elsewhere/CLAUDE.md', ...owned] }));
+    const owned = { '.claude': [underWs('CLAUDE.md'), underWs('AGENTS.md')] };
+    fs.writeFileSync(settings, JSON.stringify({ claudeMdExcludes: ['/elsewhere/CLAUDE.md', ...owned['.claude']] }));
 
-    expect(await syncWorkspaceInstructionExcludes({ projectRoot: child, settingsFile: settings, previous: owned, withdraw: true })).toEqual([]);
+    expect(await syncWorkspaceInstructionExcludes({ projectRoot: child, folders: ['.claude'], previous: owned, withdraw: true })).toEqual({});
     expect(JSON.parse(fs.readFileSync(settings, 'utf8')).claudeMdExcludes).toEqual(['/elsewhere/CLAUDE.md']);
 
     fs.writeFileSync(settings, '{ not json');
-    expect(await syncWorkspaceInstructionExcludes({ projectRoot: child, settingsFile: settings, previous: owned, withdraw: true })).toEqual(owned);
+    expect(await syncWorkspaceInstructionExcludes({ projectRoot: child, folders: ['.claude'], previous: owned, withdraw: true })).toEqual(owned);
   });
 
   it('does not take ownership of an exclude the member already had, so withdrawing keeps it', async () => {
@@ -688,14 +712,57 @@ describe('syncWorkspaceInstructionExcludes', () => {
     repoChild(child);
     const settings = path.join(child, '.claude', 'settings.local.json');
     fs.mkdirSync(path.dirname(settings));
-    fs.writeFileSync(settings, JSON.stringify({ claudeMdExcludes: [`${ws}/CLAUDE.md`] }));
+    fs.writeFileSync(settings, JSON.stringify({ claudeMdExcludes: [underWs('CLAUDE.md')] }));
 
-    const owned = await syncWorkspaceInstructionExcludes({ projectRoot: child, settingsFile: settings, previous: [] });
+    const owned = await syncWorkspaceInstructionExcludes({ projectRoot: child, folders: ['.claude'], previous: {} });
 
-    expect(owned).toEqual([`${ws}/.claude/CLAUDE.md`, `${ws}/AGENTS.md`, `${ws}/.claude/rules/**`]);
-    expect(await syncWorkspaceInstructionExcludes({ projectRoot: child, settingsFile: settings, previous: owned })).toEqual(owned);
-    await syncWorkspaceInstructionExcludes({ projectRoot: child, settingsFile: settings, previous: owned, withdraw: true });
-    expect(JSON.parse(fs.readFileSync(settings, 'utf8')).claudeMdExcludes).toEqual([`${ws}/CLAUDE.md`]);
+    expect(owned).toEqual({ '.claude': [underWs('.claude', 'CLAUDE.md'), underWs('AGENTS.md'), underWs('.claude', 'rules', '**')] });
+    expect(await syncWorkspaceInstructionExcludes({ projectRoot: child, folders: ['.claude'], previous: owned })).toEqual(owned);
+    await syncWorkspaceInstructionExcludes({ projectRoot: child, folders: ['.claude'], previous: owned, withdraw: true });
+    expect(JSON.parse(fs.readFileSync(settings, 'utf8')).claudeMdExcludes).toEqual([underWs('CLAUDE.md')]);
+  });
+
+  it('excludes them from each Claude-format tool, a Claude instance by the folder of its own settings', async () => {
+    const child = path.join(ws, 'svc-a');
+    repoChild(child);
+    const folders = ['.claude', '.acme-claude'];
+    const files = folders.map((dir) => path.join(child, dir, 'settings.local.json'));
+
+    const owned = await syncWorkspaceInstructionExcludes({ projectRoot: child, folders, previous: {} });
+
+    const ofFolder = (dir: string) => [underWs('CLAUDE.md'), underWs(dir, 'CLAUDE.md'), underWs('AGENTS.md'), underWs(dir, 'rules', '**')];
+    expect(files.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')).claudeMdExcludes)).toEqual([ofFolder('.claude'), ofFolder('.acme-claude')]);
+    expect(owned).toEqual({ '.claude': ofFolder('.claude'), '.acme-claude': ofFolder('.acme-claude') });
+
+    await syncWorkspaceInstructionExcludes({ projectRoot: child, folders, previous: owned, withdraw: true });
+    expect(files.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')).claudeMdExcludes)).toEqual([undefined, undefined]);
+  });
+
+  it('keeps owning the entries of a file a pull skips, so uninstall takes them back', async () => {
+    const child = path.join(ws, 'svc-a');
+    repoChild(child);
+    const folders = ['.claude', '.acme-claude'];
+    const files = folders.map((dir) => path.join(child, dir, 'settings.local.json'));
+    const both = await syncWorkspaceInstructionExcludes({ projectRoot: child, folders, previous: {} });
+
+    // The member stops syncing claude and keeps the instance: the next pull edits only the instance's file.
+    const instanceOnly = await syncWorkspaceInstructionExcludes({ projectRoot: child, folders: ['.acme-claude'], previous: both });
+    await syncWorkspaceInstructionExcludes({ projectRoot: child, folders: Object.keys(instanceOnly), previous: instanceOnly, withdraw: true });
+
+    expect(files.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')).claudeMdExcludes)).toEqual([undefined, undefined]);
+  });
+
+  it("leaves the member's own exclude in one file when teamai owns the same entry in another", async () => {
+    const child = path.join(ws, 'svc-a');
+    repoChild(child);
+    const claude = path.join(child, '.claude', 'settings.local.json');
+    fs.mkdirSync(path.dirname(claude), { recursive: true });
+    fs.writeFileSync(claude, JSON.stringify({ claudeMdExcludes: [underWs('AGENTS.md')] }));
+
+    const owned = await syncWorkspaceInstructionExcludes({ projectRoot: child, folders: ['.claude', '.acme-claude'], previous: {} });
+    await syncWorkspaceInstructionExcludes({ projectRoot: child, folders: Object.keys(owned), previous: owned, withdraw: true });
+
+    expect(JSON.parse(fs.readFileSync(claude, 'utf8')).claudeMdExcludes).toEqual([underWs('AGENTS.md')]);
   });
 
   it('writes nothing in a repo that is not inside a workspace', async () => {
@@ -703,7 +770,7 @@ describe('syncWorkspaceInstructionExcludes', () => {
     repoChild(lone);
     const settings = path.join(lone, '.claude', 'settings.local.json');
 
-    expect(await syncWorkspaceInstructionExcludes({ projectRoot: lone, settingsFile: settings, previous: [] })).toEqual([]);
+    expect(await syncWorkspaceInstructionExcludes({ projectRoot: lone, folders: ['.claude'], previous: {} })).toEqual({});
     expect(fs.existsSync(settings)).toBe(false);
   });
 });

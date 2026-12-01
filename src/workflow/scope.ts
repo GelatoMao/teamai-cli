@@ -13,9 +13,13 @@ import { mergeRequirements, type InEffect, type Setup } from './requirements.js'
 
 /** A workflow inside a run: the top-level one, or the sub-workflow a step runs. */
 export interface Scope {
+  /** The id of the root run, which every workflow inside it reads as `run.id`. */
+  runId: string;
   /** What every step path inside it starts with: '' at the top, `<workflow step path>.` inside a sub-workflow. */
   prefix: string;
   definition: WorkflowDefinition | InlineWorkflow;
+  /** The name of the workflow file its steps belong to: its own, or for an inline workflow the enclosing file's. */
+  workflow: string;
   inputs: RunState['inputs'] | undefined;
   /** For an inline workflow: the enclosing workflows' steps, by id, which its own steps hide. */
   outer?: Record<string, ExpressionStep>;
@@ -36,6 +40,11 @@ export interface Scope {
   setup?: Setup;
   /** The workflow steps under `on_limit: end_turn` this workflow runs inside, outermost first: allowances its prompt turns spend. */
   allowances: GrantedAllowance[];
+  /**
+   * The sourceHash of the workflow folder whose file defines this workflow's steps: the file's own for the top-level and
+   * a named workflow, the enclosing one for an inline workflow and one a `from` step admitted. Absent for a single file.
+   */
+  folder?: string;
 }
 
 /** What a workflow step under `on_limit: end_turn` grants the prompt turns inside it: its `timeout` and `budget`. */
@@ -59,10 +68,14 @@ function allowancesOf(scope: Scope, state: StepState, step: WorkflowStep): Pick<
 
 export function topScope(run: RunState): Scope {
   return {
-    prefix: '', definition: run.definition, inputs: run.inputs, loops: stepLoops(run.definition.steps), defaultModel: run.definition.defaults?.model,
+    runId: run.nestedIn ?? run.id, prefix: '', definition: run.definition, workflow: run.definition.name, inputs: run.inputs, loops: stepLoops(run.definition.steps), defaultModel: run.definition.defaults?.model,
     requires: mergeRequirements(run.definition.defaults?.requires),
-    ...budgetOf(false, run.definition.budget), ...setupOf(run.definition.setup), allowances: [],
+    ...budgetOf(false, run.definition.budget), ...setupOf(run.definition.setup), allowances: [], ...folderOf(run.folder),
   };
+}
+
+function folderOf(folder: string | undefined): Pick<Scope, 'folder'> {
+  return folder === undefined ? {} : { folder };
 }
 
 /**
@@ -74,8 +87,8 @@ export function finallyScope(run: RunState): Scope {
   const steps = run.definition.finally ?? [];
 
   return {
-    prefix: '', definition: { steps }, inputs: run.inputs, outer: expressionSteps(top, statesIn(run, top)), loops: stepLoops(steps),
-    requires: top.requires, budgeted: false, allowances: [],
+    runId: run.nestedIn ?? run.id, prefix: '', definition: { steps }, workflow: top.workflow, inputs: run.inputs, outer: expressionSteps(top, statesIn(run, top)), loops: stepLoops(steps),
+    requires: top.requires, budgeted: false, allowances: [], ...folderOf(top.folder),
   };
 }
 
@@ -106,21 +119,22 @@ export function childScope(run: RunState, scope: Scope, states: StepState[], sta
 
   if (runs?.kind === 'inline') {
     return {
-      prefix: `${state.id}.`, definition: runs.workflow, inputs: scope.inputs, outer: expressionSteps(scope, states, state),
+      runId: scope.runId, prefix: `${state.id}.`, definition: runs.workflow, workflow: scope.workflow, inputs: scope.inputs, outer: expressionSteps(scope, states, state),
       loops: stepLoops(runs.workflow.steps), runner: state, ...itemOf(scope, state), defaultModel: scope.defaultModel,
       requires: mergeRequirements(scope.requires, step.requires),
       ...budgetOf(scope.budgeted || step.budget !== undefined, ownBudget(step)), ...setupOf(scope.setup), ...allowancesOf(scope, state, step),
+      ...folderOf(scope.folder),
     };
   }
 
   const definition = workflowRunBy(run, step, scope.prefix);
 
   return definition && isWorkflowFile(definition) ? {
-    prefix: `${state.id}.`, definition, inputs: state.inputs, loops: stepLoops(definition.steps), runner: state,
+    runId: scope.runId, prefix: `${state.id}.`, definition, workflow: definition.name, inputs: state.inputs, loops: stepLoops(definition.steps), runner: state,
     defaultModel: definition.defaults?.model ?? scope.defaultModel,
     requires: mergeRequirements(scope.requires, step.requires, definition.defaults?.requires),
     ...budgetOf(scope.budgeted || step.budget !== undefined, ownBudget(step), definition.budget), ...setupOf(definition.setup ?? scope.setup),
-    ...allowancesOf(scope, state, step),
+    ...allowancesOf(scope, state, step), ...folderOf(runs?.kind === 'named' ? run.folders?.[runs.name] : scope.folder),
   } : undefined;
 }
 
@@ -149,6 +163,55 @@ export function stepDefinitions(run: Pick<RunState, 'definition' | 'workflows' |
 
     return step;
   };
+}
+
+/**
+ * Whether the step at a path is private: a step of a workflow file with `private: true`, or of any workflow such a step
+ * runs. A private workflow never makes the step that runs it private, nor anything around that step.
+ */
+export function privateSteps(run: Pick<RunState, 'definition' | 'workflows' | 'admitted'>): (path: string) => boolean {
+  return (path) => {
+    let workflow: WorkflowDefinition | InlineWorkflow | undefined = run.definition;
+    let prefix = '';
+
+    for (const segment of path.split('.')) {
+      if (!workflow) return false;
+
+      if (isWorkflowFile(workflow) && workflow.private) return true;
+      const { id } = parseStepPath(segment)[0] ?? { id: segment };
+      const step: WorkflowStep | undefined = workflow.steps.find((item) => item.id === id);
+      workflow = step && workflowRunBy(run, step, prefix);
+      prefix = `${prefix}${segment}.`;
+    }
+
+    return false;
+  };
+}
+
+/** `defaults.scorers.batch` in effect at a step: that of the workflow file it is in, else of the one around that. */
+export function workflowBatch(run: RunState, step: string): boolean | undefined {
+  let workflow: WorkflowDefinition | InlineWorkflow | undefined = run.definition;
+  let batch = run.definition.defaults?.scorers?.batch;
+  let prefix = '';
+
+  for (const segment of step.split('.').slice(0, -1)) {
+    const id = parseStepPath(segment)[0]?.id ?? segment;
+    const parent: WorkflowStep | undefined = workflow?.steps.find((candidate) => candidate.id === id);
+    workflow = parent && workflowRunBy(run, parent, prefix);
+
+    // A workflow file, named or admitted, sets its own; an inline workflow keeps the one around it.
+    if (workflow && isWorkflowFile(workflow)) batch = workflow.defaults?.scorers?.batch ?? batch;
+    prefix = `${prefix}${segment}.`;
+  }
+
+  return batch;
+}
+
+/** The first step of a private workflow in `run` that has not settled, whose work exists only on this machine until it does. */
+export function openPrivateStep(run: RunState): string | undefined {
+  const isPrivate = privateSteps(run);
+
+  return run.steps.find((step) => isPrivate(step.id) && !settled(step))?.id;
 }
 
 /** For each `run.steps` array, its instances by the prefix of the scope they are directly inside. */
@@ -221,7 +284,7 @@ function itemOf(scope: Scope, state: StepState | undefined): Pick<Scope, 'item'>
 
 /** What an expression or template in a scope reads; for `reader`, what that step instance reads. */
 export function contextOf(scope: Scope, states: StepState[], reader?: StepState): TemplateContext {
-  return { inputs: scope.inputs, steps: expressionSteps(scope, states, reader), ...itemOf(scope, reader) };
+  return { inputs: scope.inputs, steps: expressionSteps(scope, states, reader), run: { id: scope.runId }, ...itemOf(scope, reader) };
 }
 
 /**
@@ -241,9 +304,13 @@ function currentStep(step: StepState): ExpressionStep {
 
   if (settled(step)) current.outcome = visibleOutcome(step);
 
+  if (settled(step) && 'failure' in step && step.failure) current.failure = { code: step.failure.code, message: step.failure.message };
+
   if ('end' in step && step.end !== undefined) current.end = step.end;
 
   if ('outputs' in step && step.outputs !== undefined) current.outputs = step.outputs;
+
+  if ('pr' in step && step.pr) current.pr = step.pr;
 
   if ('results' in step && step.results !== undefined) current.results = step.results;
   const branches = 'results' in step ? branchNames(step.results) : undefined;
@@ -258,4 +325,36 @@ function currentStep(step: StepState): ExpressionStep {
   current.passes = passesOf(step);
 
   return current;
+}
+
+/** The scope and definition of the step instance at `path`, or undefined when the run file does not describe it. */
+export function locateStep(run: RunState, path: string): { scope: Scope; step: WorkflowStep } | undefined {
+  const segments = parseStepPath(path);
+  let scope = run.definition.finally?.some((step) => step.id === segments[0]?.id) ? finallyScope(run) : topScope(run);
+
+  for (const [index, segment] of segments.entries()) {
+    const step = scope.definition.steps.find((item) => item.id === segment.id);
+
+    if (!step) return undefined;
+
+    if (index === segments.length - 1) return { scope, step };
+    const instance = `${scope.prefix}${segment.id}${segment.index === undefined ? '' : `[${segment.index}]`}`;
+    const states = statesIn(run, scope);
+    // statesIn holds no for_each item.
+    const state = (segment.index === undefined ? states : run.steps).find((item) => item.id === instance);
+    const child = state && childScope(run, scope, states, state, step);
+
+    if (!child) return undefined;
+    scope = child;
+  }
+
+  return undefined;
+}
+
+/** The step instance at `path` and what its lease's templates read, or undefined when the run holds no such instance. */
+export function leaseContext(run: RunState, path: string): { step: WorkflowStep; context: TemplateContext; requires: InEffect } | undefined {
+  const located = locateStep(run, path);
+  const state = run.steps.find((item) => item.id === path);
+
+  return located && state ? { step: located.step, context: contextOf(located.scope, statesIn(run, located.scope), state), requires: mergeRequirements(located.scope.requires, located.step.requires) } : undefined;
 }

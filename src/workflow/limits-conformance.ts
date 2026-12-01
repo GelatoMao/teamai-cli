@@ -1,5 +1,15 @@
 /** Conformance scenarios for what a step requires, its env and secrets, its setup, and the run's deadlines and budgets. */
-import { PARALLEL_ROOTS, controlsYaml, bothSkillProfiles, type ConformanceScenario } from './conformance-interpreter.js';
+import { DRIVER_PROFILES, PROFILES_UNDER_TEST, PARALLEL_ROOTS, controlsYaml, bothSkillProfiles, type ConformanceRefusal, type ConformanceScenario, type DriverProfile } from './conformance-interpreter.js';
+import type { DriverCan } from './requirements.js';
+
+/** The same refusal from each profile under test that reports no tokens, so a budget holds its prompts from them. */
+function tokenless(refusal: ConformanceRefusal): Partial<Record<DriverProfile, ConformanceRefusal>> {
+  return Object.fromEntries(PROFILES_UNDER_TEST.flatMap((profile) => {
+    const can: DriverCan = DRIVER_PROFILES[profile].can;
+
+    return can.tokens === true ? [] : [[profile, refusal]];
+  }));
+}
 
 export const limitsConformanceScenarios: ConformanceScenario[] = [];
 
@@ -67,7 +77,7 @@ limitsConformanceScenarios.push(
       { kind: 'next', saveAs: 'held', as: 'external', expect: { data: { wait: {
         held: [{ step: 'deploy', reason: 'step "deploy" needs env, which this driver does not declare', missing: ['env'] }],
       } } } },
-      { kind: 'next', saveAs: 'deploy', as: 'local', absent: ['env', 'unenforced'], expect: { data: { lease: {
+      { kind: 'next', saveAs: 'deploy', as: 'local', absent: ['env.CONFORMANCE_TOKEN', 'unenforced'], expect: { data: { lease: {
         step: 'deploy', requires: { env: ['CONFORMANCE_TOKEN'] }, envScope: { provide: ['CONFORMANCE_TOKEN'], withhold: [] },
       } } } },
     ],
@@ -275,6 +285,30 @@ limitsConformanceScenarios.push(
   },
 );
 
+// Each call may take up to 1.5 s on the CLI runner and still land between the deadlines the scenario checks.
+const QUEUED_STEP = controlsYaml(`  - id: slow
+    command: echo slow
+    timeout: 5s
+  - id: other
+    needs: []
+    command: echo other`);
+
+limitsConformanceScenarios.push({
+  name: 'a lease its driver lists queued counts its timeout from that call, which answers its deadline',
+  workflowName: 'build', yaml: QUEUED_STEP,
+  operations: [
+    { kind: 'next', saveAs: 'slow', expect: { data: { lease: { step: 'slow' } } } },
+    { kind: 'next', saveAs: 'other', running: ['slow'], expect: { data: { lease: { step: 'other' } } } },
+    { kind: 'advance', ms: 2000 },
+    { kind: 'next', saveAs: 'listed', running: ['slow', 'other'], queued: ['slow'], cancelled: [], deadlines: ['slow'], expect: { data: { wait: {} } } },
+    { kind: 'advance', ms: 3500 },
+    { kind: 'next', saveAs: 'kept', running: ['slow', 'other'], cancelled: [], deadlines: [], expect: { data: { wait: {} } } },
+    { kind: 'advance', ms: 2000 },
+    { kind: 'next', saveAs: 'expired', running: ['slow', 'other'], cancelled: ['slow'], expect: { data: {} } },
+  ],
+  expectState: { steps: [{ id: 'slow', status: 'failed', failure: { code: 'timeout' } }, { id: 'other', status: 'leased' }] },
+});
+
 const BUDGETED = (tokens: number, steps: string): string => controlsYaml(steps).replace('steps:\n', `budget: { tokens: ${tokens} }\nsteps:\n`);
 
 limitsConformanceScenarios.push(
@@ -307,7 +341,7 @@ limitsConformanceScenarios.push(
     ],
     expectState: { status: 'failed', steps: [{ id: 'a', status: 'succeeded' }, { id: 'b', status: 'cancelled', failure: { code: 'budget_exceeded' } }] },
     expectRecord: { failure: { code: 'budget_exceeded' } },
-    refusedBy: bothSkillProfiles({ at: 'a', expect: { data: { wait: { held: [{ step: 'a', missing: ['tokens'] }, { step: 'b', missing: ['tokens'] }] } } } }),
+    refusedBy: tokenless({ at: 'a', expect: { data: { wait: { held: [{ step: 'a', missing: ['tokens'] }, { step: 'b', missing: ['tokens'] }] } } } }),
   },
 );
 

@@ -5,24 +5,24 @@ import { builtinSkillsTarget } from '../../builtin-skills.js';
 import type { DeliveryRecorder } from '../../git-exclude-delivered.js';
 import { SHARED_AGENT_SKILLS_PATH } from '../../locate.js';
 import { keepsTrackedCopy } from '../../resources/delivered-copies.js';
-import {
-  allowsSkillDirectory, CODEX_TOOL, describeSkippedSkillDirectory, findSkillDirectoryBlock, skillTargetsFor,
-} from '../../resources/skills.js';
+import { readsCodexSharedSkills, skillTargetsFor } from '../../resources/skills.js';
+import { allowsSkillDirectory, describeSkippedSkillDirectory, findSkillDirectoryBlock } from '../../skill-directory.js';
 import { isAgentExcluded, scopedToolPaths, type LocalConfig, type TeamaiConfig } from '../../types.js';
-import { pathExists, readFileSafe, writeFileAtomic } from '../../utils/fs.js';
+import { pathExists, writeFileAtomic } from '../../utils/fs.js';
 import { warnOnce } from '../../utils/warn-once.js';
 import { DefaultWorkflows } from '../../default-workflows.js';
-import { SessionShare } from '../../session-share.js';
+import { RESOURCE_LAYOUTS, Resources } from '../../resources/resolver.js';
 import { shareBlock } from '../../skill-content.js';
 import { listCachedWorkflows, loadWorkflowTree, startingAlias } from '../cache.js';
 import { generatedSkillAt, readGenerated } from './generated-marker.js';
 import { renderWorkflowSkill, type AdvertisedWorkflow } from './render.js';
+import { readRegularFile } from '@teamai/shared/regular-file';
 
 /**
  * Every runnable `invoke: allow` or `ask` workflow, a cached team file or teamai's default, each with its alias only when
  * the alias starts it. The cache is what `start` resolves from, so no skill names a workflow that cannot start.
- * `teamai-share-learnings`, teamai's or a team copy of it under that name or alias, is left out while `share` is withheld, since its learning
- * step runs `share`.
+ * `teamai-share-learnings`, teamai's or a team copy of it under that name or alias, and any workflow that runs it, is left
+ * out while `share` is withheld, since its learning step runs `share`.
  */
 async function advertisedWorkflows(teamConfig: TeamaiConfig, localConfig: LocalConfig): Promise<AdvertisedWorkflow[]> {
   const advertised: AdvertisedWorkflow[] = [];
@@ -35,11 +35,13 @@ async function advertisedWorkflows(teamConfig: TeamaiConfig, localConfig: LocalC
     if (invoke !== 'allow' && invoke !== 'ask') continue;
     const alias = await startingAlias(localConfig, definition);
 
-    if (!sharing && (name === SessionShare.SHARE_LEARNINGS || alias === SessionShare.SHARE_LEARNINGS)) continue;
+    if (!sharing && (name === DefaultWorkflows.SHARE_LEARNINGS || alias === DefaultWorkflows.SHARE_LEARNINGS)) continue;
+
+    const tree = await loadWorkflowTree(localConfig, cached);
 
     // No skill for a workflow `start` refuses: a workflow it runs is missing, runs in a cycle, or does not take its inputs.
-    if ('failed' in await loadWorkflowTree(localConfig, cached)) continue;
-    const workflow: AdvertisedWorkflow = { name, description, invoke, source, skill: skillName(name, alias) };
+    if ('failed' in tree || (!sharing && Object.hasOwn(tree.workflows, DefaultWorkflows.SHARE_LEARNINGS))) continue;
+    const workflow: AdvertisedWorkflow = { name, description, invoke, source, skill: await skillName(name, alias) };
 
     if (alias !== undefined) workflow.alias = alias;
     advertised.push(workflow);
@@ -52,10 +54,11 @@ async function advertisedWorkflows(teamConfig: TeamaiConfig, localConfig: LocalC
  * The skill of workflow `name`: `workflow-<alias>` when `alias` starts it, so people meet it by the name the team chose;
  * else a name teamai ships a default under keeps that name, whoever's file runs; else `workflow-<name>`.
  */
-function skillName(name: string, alias: string | undefined): string {
+async function skillName(name: string, alias: string | undefined): Promise<string> {
   if (alias !== undefined) return `${WORKFLOW_SKILL_PREFIX}${alias}`;
+  const shipped = await Resources.resolve(RESOURCE_LAYOUTS.workflows, name, { teamai: DefaultWorkflows.layer });
 
-  return DefaultWorkflows.named(name) ? name : `${WORKFLOW_SKILL_PREFIX}${name}`;
+  return shipped.kind === 'resolved' ? name : `${WORKFLOW_SKILL_PREFIX}${name}`;
 }
 
 /**
@@ -108,7 +111,7 @@ async function plan(teamConfig: TeamaiConfig, localConfig: LocalConfig): Promise
     const ownsShared = async (dir: string): Promise<boolean> => await allowsSkillDirectory(guardBase, dir)
       && (!await pathExists(dir) || (await generatedSkillAt(dir)).kind === 'ours');
 
-    for (const dir of [target.skillsDir, ...tool === CODEX_TOOL ? [path.join(guardBase, SHARED_AGENT_SKILLS_PATH)] : []]) {
+    for (const dir of [target.skillsDir, ...readsCodexSharedSkills(tool) ? [path.join(guardBase, SHARED_AGENT_SKILLS_PATH)] : []]) {
       if (!roots.has(dir)) roots.set(dir, { dir, guardBase });
     }
 
@@ -129,8 +132,8 @@ function shadowed({ tool, workflow, dir }: Pick<Placement, 'tool' | 'workflow' |
 
 function keptEdited(file: string, workflow: string, advertised: boolean): string {
   return advertised
-    ? `Kept ${file}: it was generated from workflows/${workflow}.yaml and edited since, so teamai pull no longer updates it. Delete it to receive the current one, or remove its teamai-generated metadata to keep it as your own.`
-    : `Kept ${file}: it was generated from workflows/${workflow}.yaml and edited since, and that workflow no longer offers a skill, so teamai pull left it. Delete it, or remove its teamai-generated metadata to keep it as your own.`;
+    ? `Kept ${file}: it was generated from workflow ${workflow} and edited since, so teamai pull no longer updates it. Delete it to receive the current one, or remove its teamai-generated metadata to keep it as your own.`
+    : `Kept ${file}: it was generated from workflow ${workflow} and edited since, and that workflow no longer offers a skill, so teamai pull left it. Delete it, or remove its teamai-generated metadata to keep it as your own.`;
 }
 
 /**
@@ -147,7 +150,7 @@ async function place({ tool, workflow, skill, dir, guardBase, content }: Placeme
   }
 
   const file = path.join(dir, 'SKILL.md');
-  const existing = await readFileSafe(file);
+  const existing = await readRegularFile(file, 'utf8').catch(() => null);
   const generated = existing === null ? null : readGenerated(existing);
 
   if (generated?.kind === 'theirs' || (generated === null && await pathExists(dir))) {

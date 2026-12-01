@@ -15,12 +15,14 @@ import path from 'node:path';
 import type { ResolvedEntry } from './namespaced-entries.js';
 import { stdinString, type HookHandler, type HookStdin } from './hook-dispatch.js';
 import type { GlobalOptions, LocalConfig, WebhookPayload } from './types.js';
+import type { DriverName } from './workflow/driver-name.js';
 import type { GitHookEvent } from './git-hook.js';
 import { deriveDispatchSessionId, deriveSessionId } from './utils/session-id.js';
-import { log } from './utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { normalizeToolName } from './utils/tool-names.js';
 import { resolveHookCwd } from './utils/hook-cwd.js';
 import { pathExists } from './utils/fs.js';
+import { UPDATE_BUDGET_MS } from './update-policy.js';
 
 // ─── Public types ───────────────────────────────────────
 
@@ -65,20 +67,18 @@ export interface HandlerRegistration {
  * unified <5s cap guarantees that with margin. Healthy endpoints answer in well
  * under a second, so this is invisible in normal use; it only bounds the worst
  * case (slow/unreachable endpoint). Any network side-effect truncated here (e.g.
- * a large first-time resource sync, vote-delta push) is completed later by the
- * background (detached) pass, which is not awaited by the host.
+ * a large first-time resource sync) is completed later by the background
+ * (detached) pass, which is not awaited by the host. The vote push runs there
+ * from the start (votes-push): the exit after a timeout here cuts a git push.
  */
 const FOREGROUND_HOOK_TIMEOUT_MS = 4_500;
 
 /**
- * TodoWrite runs on a PostToolUse matcher whose host cap is only 3s
- * (builtin-hooks.ts), so it needs a tighter budget than the shared foreground
- * cap. It is a local dedup-cache check that completes in microseconds anyway.
+ * The TodoWrite hint keeps the budget its own 3s entry gave it until #1788,
+ * tighter than the shared foreground cap: it is a local dedup-cache check that
+ * completes in microseconds anyway.
  */
 const TODOWRITE_HINT_TIMEOUT_MS = 2_500;
-
-/** Background (detached) npm-registry update check — not awaited by the host. */
-const UPDATE_TIMEOUT_MS = 10_000;
 
 /**
  * Background (detached) local-agent HTTP report/sync. Detached runs are not
@@ -88,12 +88,12 @@ const UPDATE_TIMEOUT_MS = 10_000;
 const LOCAL_AGENT_TIMEOUT_MS = 15_000;
 
 /**
- * Background (detached) upvote LLM-judge (issue #723, opt-in). It shells out to
- * the local signed-in CLI (judgeAdoption caps that call at 30s), so it needs a
- * budget slightly above that to also parse + write + sync votes. Detached, so it
- * never delays the host Stop.
+ * Background (detached) vote push: a fetch, then a push of the reports branch
+ * with its fetch + rebase retries, each a round trip to the team remote that a
+ * credential helper or a proxy can stretch to seconds. Detached, so it never
+ * delays the host Stop.
  */
-const VOTES_JUDGE_TIMEOUT_MS = 45_000;
+const VOTES_PUSH_TIMEOUT_MS = 30_000;
 
 /**
  * Budget for the detached session-start pull.
@@ -147,10 +147,10 @@ const pullHandler: HookHandler = {
 
     const { pull, settleLateUsageReport } = await import('./pull.js');
     const { SessionCaptures } = await import('./session-flow/captures.js');
-    const before = config && await SessionCaptures.checkoutDelivery(config, tool);
+    const before = config && await SessionCaptures.checkoutDelivery(config);
 
     if (config && await needsPreparation(hintCwd, config)) await prepareCheckout(hintCwd, 'session-start');
-    else await pull({ silent: true });
+    else await pull({ silent: true, sessionStart: true });
 
     if (config && before) await SessionCaptures.markTeamChanged(config, tool, stdin, before);
     await packageHints.stashPackageHintAfterPull(
@@ -162,17 +162,18 @@ const pullHandler: HookHandler = {
     // cut the push of a report pull() stopped waiting for. The host does not
     // wait for this pass, so waiting here does not delay the session.
     await settleLateUsageReport();
-    // Finished attended sessions are judged or published in a process this pass does not wait for, where a scope turns that on.
-    const { backgroundPassScopes } = await import('./score-sessions.js');
+    // Finished sessions are archived and judged by a teamai-finished-sessions run in each scope that turns that on, driven
+    // in a process this pass does not wait for.
+    const { FinishedSessions } = await import('./session-flow/finished-sessions.js');
     const passCwd = await pathExists(hintCwd) ? hintCwd : os.homedir();
 
-    const scopes = await backgroundPassScopes(passCwd).catch((cause: unknown) => {
+    const scopes = await FinishedSessions.backgroundScopes(passCwd).catch((cause: unknown) => {
       log.debug(`hook-dispatch: could not tell whether sessions are scored or published here: ${cause instanceof Error ? cause.message : String(cause)}`);
 
       return [];
     });
 
-    if (scopes.length > 0) await spawnDetachedScoreSessions(passCwd);
+    for (const scoped of scopes) await startFinishedSessions(scoped);
 
     return null;
   },
@@ -194,6 +195,18 @@ const sessionCaptureHandler: HookHandler = {
   },
 };
 
+/** Records how a captured session's checkout ends at each Stop (`SessionCaptures.atStop`), so a past session still names its solution. */
+const sessionEndHandler: HookHandler = {
+  name: 'session-end-record',
+  async execute(stdin, tool, config) {
+    if (!config) return null;
+    const { SessionCaptures } = await import('./session-flow/captures.js');
+    await SessionCaptures.atStop(config, tool, stdin);
+
+    return null;
+  },
+};
+
 /**
  * The pull each trigger of checkout preparation can afford:
  * - `post-checkout`, git's hook for a new checkout: inline, while git waits.
@@ -202,8 +215,8 @@ const sessionCaptureHandler: HookHandler = {
  * The last two serve worktrees an agent tool created without any git hook.
  */
 const PREPARING_PULL = {
-  'post-checkout': { inline: true, gitHook: 'post-checkout' },
-  'session-start': {},
+  'post-checkout': { inline: true, gitHook: 'post-checkout', gitExcludeAddOnly: true },
+  'session-start': { sessionStart: true },
   'tool-use': { inline: true, localOnly: true },
 } as const satisfies Record<string, GlobalOptions>;
 
@@ -244,8 +257,9 @@ async function needsPreparation(cwd: string, config: LocalConfig): Promise<boole
  * and a submodule have none.
  */
 async function isLinkedWorktree(root: string): Promise<boolean> {
-  const { readFile } = await import('node:fs/promises');
-  const pointer = /^gitdir:\s*(.+)$/m.exec(await readFile(path.join(root, '.git'), 'utf8').catch(() => ''));
+  // The checkout may be a step's copy, where the step could leave a FIFO at .git.
+  const { readRegularFile } = await import('@teamai/shared/regular-file');
+  const pointer = /^gitdir:\s*(.+)$/m.exec(await readRegularFile(path.join(root, '.git'), 'utf8').catch(() => ''));
 
   return pointer !== null && pathExists(path.join(path.resolve(root, pointer[1].trim()), 'commondir'));
 }
@@ -336,7 +350,7 @@ const GIT_PULL_FETCH_CAP_MS = 5_000;
  * changed. With a separate team repo, the team repo is fetched inline within
  * GIT_PULL_FETCH_CAP_MS and delivered when its revision moved (the rev fast
  * path skips it otherwise); past the cap, and for learnings, reports and
- * sources, a detached pull takes over. In single-repo (self) mode the team
+ * sources, a detached pull takes over. In self mode the team
  * repo is the working tree `git pull` just updated: delivered with no network.
  */
 const gitPullHandler: HookHandler = {
@@ -405,17 +419,57 @@ async function spawnDetachedPull(cwd: string, event: GitHookEvent, how: { prepar
   const { spawn } = await import('node:child_process');
   const prepare = how.prepareCheckout ? { TEAMAI_PREPARE_CHECKOUT: how.prepareCheckout } : {};
   spawn(process.execPath, [resolveCliEntry() ?? '', 'pull', '--silent'], {
-    cwd, detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, TEAMAI_GIT_HOOK: event, ...prepare },
+    cwd, detached: process.platform !== 'win32', stdio: 'ignore', windowsHide: true, env: { ...process.env, TEAMAI_GIT_HOOK: event, ...prepare },
   }).on('error', (e) => log.debug(`git hook: detached pull failed to start: ${e.message}`)).unref();
 }
 
-/** Start `teamai score-sessions` in `cwd`, which this process does not wait for. */
-async function spawnDetachedScoreSessions(cwd: string): Promise<void> {
+/** Start `workflow resume <run> --driver <driver>` in `cwd` with `env`, a process this one does not wait for. */
+async function spawnDetachedResume(run: string, { driver, cwd, env }: { driver: DriverName; cwd: string; env: NodeJS.ProcessEnv }): Promise<void> {
   const { resolveCliEntry } = await import('./builtin-hooks.js');
   const { spawn } = await import('node:child_process');
-  spawn(process.execPath, [resolveCliEntry() ?? '', 'score-sessions'], {
-    cwd, detached: true, stdio: 'ignore', windowsHide: true,
-  }).on('error', (e) => log.debug(`hook-dispatch: detached score-sessions failed to start: ${e.message}`)).unref();
+  spawn(process.execPath, [resolveCliEntry() ?? '', 'workflow', 'resume', run, '--driver', driver], { cwd, detached: process.platform !== 'win32', stdio: 'ignore', windowsHide: true, env })
+    .on('error', (e) => log.debug(`hook-dispatch: detached workflow resume ${run} failed to start: ${e.message}`)).unref();
+}
+
+/**
+ * Starts teamai-finished-sessions in `config` as the CLI's own run, then drives it on the driver `workflows.driver`
+ * names with `workflow resume` in a process this one does not wait for, with no agent evidence, though the hook runs
+ * inside an agent session. A run for a driver this machine does not run awaits it, one for any driver is left to it, and
+ * a run already working on that data home is left to its driver.
+ */
+async function startFinishedSessions(config: LocalConfig): Promise<void> {
+  const [{ FinishedSessions }, { resolveWorkflowEnv }, { inProcessClient }, { resolveRunMode }, { withoutAgentEvidence }, { awaitsLine, awaitsOf, driveByDefault }] = await Promise.all([
+    import('./session-flow/finished-sessions.js'), import('./env-resolution.js'), import('./workflow/protocol.js'), import('./launch-context.js'), import('./workflow/attempt-marker.js'),
+    import('./default-driver.js'),
+  ]);
+
+  try {
+    const decided = await driveByDefault(config);
+    const awaits = awaitsOf(decided);
+    const started = await FinishedSessions.start(config, { client: inProcessClient({ config, env: await resolveWorkflowEnv(config) }), mode: resolveRunMode(process.env), awaits });
+
+    switch (started.kind) {
+      case 'failed':
+        log.debug(`hook-dispatch: teamai-finished-sessions did not start: ${started.failure.code}: ${started.failure.message}`);
+
+        return;
+      case 'working':
+      case 'idle':
+        return;
+      case 'started':
+        if (decided.kind === 'drive') await spawnDetachedResume(started.run, { driver: decided.driver, cwd: started.cwd, env: withoutAgentEvidence(process.env) });
+        else if (awaits) log.debug(`hook-dispatch: ${await awaitsLine(config, started.run, awaits.driver)}`);
+
+        return;
+      default: {
+        const unhandled: never = started;
+
+        return unhandled;
+      }
+    }
+  } catch (cause) {
+    log.debug(`hook-dispatch: teamai-finished-sessions did not start: ${cause instanceof Error ? cause.message : String(cause)}`);
+  }
 }
 
 /**
@@ -451,7 +505,13 @@ const updateHandler: HookHandler = {
   name: 'update',
   async execute(_stdin, _tool, config) {
     const { doUpdate } = await import('./update.js');
-    await doUpdate(config);
+    const outcome = await doUpdate(config, { automatic: true });
+
+    if (outcome === 'failed' || outcome === 'unreachable') {
+      throw new Error('Automatic update failed; see debug.log for the cause.');
+    }
+
+    if (outcome === 'skipped') return { outcome };
 
     return null;
   },
@@ -471,7 +531,7 @@ async function teamCorrectionKeywords(
   try {
     const { loadTeamConfig } = await import('./config.js');
     const { getInterventionSharing } = await import('./types.js');
-    const teamConfig = await loadTeamConfig(config.repo.localPath);
+    const teamConfig = await loadTeamConfig(config.repo.localPath, config);
 
     return teamConfig ? getInterventionSharing(teamConfig).correctionKeywords : [];
   } catch {
@@ -484,7 +544,7 @@ const dashboardReportHandler: HookHandler = {
   async execute(stdin, tool, config) {
     // Registered with requiresConfig: a session outside any scope is not recorded.
     if (!config) return null;
-    const { parseHookEvent, appendEvent, compactEvents, dataHomeKey, eventProjectAnchor, addGitStateAtStart, addGitHeadAtStop, gitStateIn } = await import('./dashboard-collector.js');
+    const { parseHookEvent, appendEvent, compactEvents, dataHomeKey, eventRepoAnchor, addGitStateAtStart, addGitHeadAtStop, gitStateIn, gitStateAtStopIn } = await import('./dashboard-collector.js');
     const { getDataHome } = await import('./types.js');
     const raw = JSON.stringify(stdin);
     // The dispatcher's scope, which knows the project even when the event
@@ -502,13 +562,13 @@ const dashboardReportHandler: HookHandler = {
     if (event) {
       event.dataHomeKey = scopeKey;
 
-      const [projectAnchor] = await Promise.all([
-        eventProjectAnchor(event.cwd, event.sessionId),
+      const [repoAnchor] = await Promise.all([
+        eventRepoAnchor(event.cwd, event.sessionId),
         addGitStateAtStart(event, gitStateIn(stdin)),
-        addGitHeadAtStop(event),
+        addGitHeadAtStop(event, gitStateAtStopIn(stdin)),
       ]);
 
-      event.projectAnchor = projectAnchor;
+      event.projectAnchor = repoAnchor;
       // The foreground dispatcher's, so a background pass records what the session's own environment said.
       const { readSessionRun } = await import('./launch-context.js');
       Object.assign(event, readSessionRun(stdin));
@@ -543,6 +603,26 @@ const skillUseHandler: HookHandler = {
 };
 
 /**
+ * Whether recall is on for the hook's scope: `TEAMAI_RECALL_DISABLED=1`, then
+ * the member's `recallEnabled`, then the team's `sharing.recall.enabled`, off
+ * by default. Read at every event, so `teamai recall disable` and `enable`
+ * take effect at the next one: nothing is installed or removed (#1788). An
+ * unreadable `teamai.yaml` leaves the team's half at its default.
+ */
+async function isRecallOn(config: LocalConfig): Promise<boolean> {
+  const { isRecallEnabled } = await import('./types.js');
+  const { loadTeamConfig } = await import('./config.js');
+
+  try {
+    return isRecallEnabled(config, await loadTeamConfig(config.repo.localPath, config) ?? {});
+  } catch (error) {
+    log.debug(`teamai.yaml cannot be read, so the recall hooks take the team's recall setting as off: ${error instanceof Error ? error.message : String(error)}`);
+
+    return isRecallEnabled(config, {});
+  }
+}
+
+/**
  * PostToolUse: record a recall claim or a read of team knowledge in the recall
  * log, for the reducer votes-sync runs at Stop, SubagentStop and SessionEnd (#884). One
  * write per call, whatever number of run ids, docs read or files a search
@@ -552,7 +632,7 @@ const skillUseHandler: HookHandler = {
 const recallAttributionHandler: HookHandler = {
   name: 'recall-attribution',
   async execute(stdin, tool, config) {
-    if (process.env.TEAMAI_RECALL_DISABLED === '1' || !config) return null;
+    if (!config || !await isRecallOn(config)) return null;
     const { recordToolCall } = await import('./recall-adoption.js');
     await recordToolCall(stdin, tool, config);
 
@@ -638,7 +718,7 @@ const contributeCheckHandler: HookHandler = {
     const { readSessionRun, sessionRun } = await import('./launch-context.js');
     const run = readSessionRun(stdin) ?? sessionRun(process.env);
     const offer = localConfig ? async () => (await import('./session-share.js')).SessionShare.reminderOffer(localConfig, { tool, sessionId, cwd: cwd ?? process.cwd(), run }) : undefined;
-    const { hint } = await contributeCheckForSession(sessionId, cwd, transcriptPath, stash, offer);
+    const { hint } = await contributeCheckForSession(sessionId, cwd, transcriptPath, stash, offer, localConfig);
 
     if (!hint) return null;
 
@@ -710,11 +790,11 @@ const packagePendingHintHandler: HookHandler = {
 const votesSyncHandler: HookHandler = {
   name: 'votes-sync',
   async execute(stdin, tool, localConfig) {
-    if (process.env.TEAMAI_RECALL_DISABLED === '1' || !localConfig) return null;
+    if (!localConfig || !await isRecallOn(localConfig)) return null;
 
     try {
       const { creditAdoptedDocs } = await import('./recall-adoption.js');
-      const { syncVotesToTeam, pruneUpvoteLedger } = await import('./votes.js');
+      const { pruneUpvoteLedger } = await import('./votes.js');
       const { getVotesDir } = await import('./types.js');
       const votesDir = getVotesDir(localConfig);
       const votePath = path.join(votesDir, `${localConfig.username}.yaml`);
@@ -724,20 +804,21 @@ const votesSyncHandler: HookHandler = {
       // returned, within 24 h after the run: the reducer joins the recall log's
       // runs, claims and evidence, which PostToolUse recorded (#884). No
       // transcript is needed, so hosts that send none vote too. A doc adopted
-      // without opening its file (a subagent summary) is left to the opt-in
-      // judge (TEAMAI_UPVOTE_JUDGE). Stop fires every turn: the per-session
+      // without opening its file (a subagent summary) is left to the session's
+      // adoption question (recall_adoption). Stop fires every turn: the per-session
       // ledger in incrementUpvoted credits a doc once, and only the docs this
       // call credited come back (none when the votes file was busy, and the
       // next Stop retries). Inherited user-scope docs stay read-only.
       const { credited, recalled } = await creditAdoptedDocs(localConfig, sessionId);
       const adoptedDocIds = credited ?? [];
-      // A subagent's end is not the end of the turn: the main agent waits on
-      // this hook, so it only credits locally. The ledger prune and the vote
-      // push, a git round trip, wait for the next Stop or pull.
+      // This handler only credits locally: the vote push, a fetch and a push to
+      // the team remote, is votes-push's, in the detached pass of Stop and
+      // SessionEnd. A subagent's end is not the end of the turn either: the
+      // main agent waits on this hook, so the ledger prune waits for the next Stop.
       const hookEvent = stdinString(stdin, 'hook_event_name')?.toLowerCase() ?? '';
       const subagentStop = hookEvent === 'subagentstop';
-      // Copilot's SessionEnd ends the session: it pushes as Stop does, but no
-      // one reads its reply, so it prints no summary.
+      // Copilot's SessionEnd ends the session: no one reads its reply, so it
+      // prints no summary.
       const sessionEnd = hookEvent === 'sessionend';
 
       // Bound the in-file session ledger even in the default (judge-off) config,
@@ -745,62 +826,6 @@ const votesSyncHandler: HookHandler = {
       // so would never prune (issue #723 review). This runs every Stop, is locked,
       // and only writes when it actually drops a stale entry.
       if (!subagentStop) await pruneUpvoteLedger(votePath).catch(() => undefined);
-
-      const { usesBranchWorktree } = await import('./types.js');
-
-      if (subagentStop) {
-        // Nothing to push now: see above.
-      } else if (usesBranchWorktree(localConfig)) {
-        // Votes are report data → the teamai-reports orphan branch, written
-        // through an isolated worktree (never the default branch / active tree).
-        // Stop fires every turn: skip the fetch when nothing is pending.
-        try {
-          const { hasPendingVoteDeltas, stageVotesMerge, confirmVotesSynced, readUserVotesFromContent } = await import('./votes.js');
-
-          if (await hasPendingVoteDeltas(votesDir, localConfig.username)) {
-            const { updateReports, readReportsOriginFile } = await import('./utils/reports-branch.js');
-            await updateReports(localConfig, async (wt, { onDelivered }) => {
-              // Origin's confirmed snapshot is the merge base, never the
-              // worktree copy: that copy may already hold this machine's own
-              // merged-but-unpushed deltas, and merging onto it again would
-              // count them twice on a retry (#1027).
-              const origin = await readReportsOriginFile(wt, `votes/${localConfig.username}.yaml`);
-
-              const staged = await stageVotesMerge(
-                wt,
-                localConfig.username,
-                votesDir,
-                origin === null ? null : readUserVotesFromContent(origin),
-              );
-
-              if (!staged) {
-                return {
-                  files: [],
-                  message: `[teamai] Update votes for ${localConfig.username}`,
-                };
-              }
-
-              // Deltas are dropped only once origin holds them, and under the
-              // reports lock, so a concurrent sync cannot stage the same deltas
-              // between this publish and this clear. A busy lock, a failed
-              // push, or a crash before delivery keeps them pending for the
-              // next Stop (#1027).
-              onDelivered(() => confirmVotesSynced(votePath, staged.syncedDeltas));
-
-              return {
-                files: [`votes/${localConfig.username}.yaml`],
-                message: `[teamai] Update votes for ${localConfig.username}`,
-              };
-            });
-          }
-        } catch {
-          // Push failed — the deltas stay pending and retry next session
-        }
-      } else {
-        await syncVotesToTeam(localConfig.repo.localPath, localConfig.username, votesDir).catch(() => {
-          // Push failed — will retry next session
-        });
-      }
 
       // A/B measurement (opt-in): one line per Stop. `adopted` is the count
       // newly credited this turn (after per-session dedup), so summing the log
@@ -854,198 +879,68 @@ const votesSyncHandler: HookHandler = {
 };
 
 /**
- * Optional background LLM-judge for upvote adoption (issue #723, design option 1).
- *
- * The foreground votesSyncHandler credits adoption from tool-use evidence (the
- * agent opened a recalled doc's file). But the recommended recall path injects
- * the subagent's summary as text, so the main agent often adopts a doc WITHOUT
- * opening it — leaving no tool-use trace. This detached pass asks the local
- * signed-in CLI whether the latest reply substantively used each recalled doc,
- * then upvotes the subset. Docs already in the session's upvote ledger are
- * never sent to it, so it and the foreground pass never double-count (#884).
- *
- * Properties:
- *   - background: true → runs detached, never blocks the host Stop (UX ~0s).
- *   - Uses the user's local CLI (subscription), not a platform API key.
- *   - Opt-in via TEAMAI_UPVOTE_JUDGE=1 so default behavior is unchanged; a
- *     reviewer can decide whether to enable it by default after evaluating cost.
- *   - Judgement gated to recalled doc-ids; fails soft (no upvote on any error).
- *   - Each recalled doc is upvoted at most once per session (the ledger); a
- *     doc the judge rejected is judged again on a later Stop, and a killed
- *     run records nothing so the next Stop retries (crash-safe).
+ * Push the vote deltas this machine still owes the team, in the detached pass
+ * of Stop and SessionEnd. Inline, a fetch and a push to a remote a few seconds
+ * away outlast FOREGROUND_HOOK_TIMEOUT_MS, and the dispatcher's exit cut the
+ * push and left the vote commit unpushed. This pass starts beside votes-sync,
+ * so a credit it writes after this pass read the deltas goes with the next
+ * Stop or pull.
  */
-const votesJudgeHandler: HookHandler = {
-  name: 'votes-judge',
-  async execute(stdin, _tool, localConfig) {
-    if (process.env.TEAMAI_RECALL_DISABLED === '1' || !localConfig) return null;
-
-    // Opt-in only. Keeps the default path identical to the tool-use-only fix.
-    if (process.env.TEAMAI_UPVOTE_JUDGE !== '1') return null;
-
-    const transcriptPath = stdinString(stdin, 'transcript_path') ?? null;
-    const finalReply = stdinString(stdin, 'last_assistant_message')?.trim() ?? '';
-
-    if (!transcriptPath && !finalReply) return null;
+const votesPushHandler: HookHandler = {
+  name: 'votes-push',
+  async execute(_stdin, _tool, localConfig) {
+    if (!localConfig || !await isRecallOn(localConfig)) return null;
 
     try {
-      const sessionId = deriveSessionId(stdin, { includeCwd: true });
-      const dispatchSessionId = deriveDispatchSessionId(stdin, _tool);
-
-      // Parse and filter candidates BEFORE claiming the session. Stop fires
-      // every turn, including turns before any recall has happened; claiming on
-      // such an early Stop would burn the once-per-session marker and prevent the
-      // judge from ever running on the later turns that DO have recalls. So we
-      // only spend the claim once there is real work to do.
-      const { parseTranscriptForVotes } = await import('./transcript-parser.js');
-      // A Claude transcript stays the evidence whenever it shows a recall, even
-      // when the payload also carries the final reply (Claude Code sends both).
-      // Codex, Muse and ZCode send the reply, and their session files (Codex's
-      // rollout arrives as `transcript_path`) are not Claude transcripts, so
-      // with no recall found there, the settled recall log is the evidence.
-      const fromTranscript = transcriptPath ? await parseTranscriptForVotes(transcriptPath) : null;
-      let voteData = fromTranscript;
-
-      if (finalReply && !fromTranscript?.recalledDocIds.length) {
-        const { recalledDocsForSession } = await import('./recall-adoption.js');
-        const docs = await recalledDocsForSession(localConfig, dispatchSessionId);
-        voteData = {
-          finalAssistantText: finalReply,
-          recalledDocIds: docs.map(d => d.key),
-          recalledDocPaths: Object.fromEntries(docs.map(d => [d.key, d.path])),
-          recalledDocScopes: Object.fromEntries(docs.map(d => [d.key, d.scope])),
-        };
-      }
-
-      if (!voteData || voteData.recalledDocIds.length === 0) return null;
-
-      // The session's upvote ledger holds every doc the hook path (or an earlier
-      // judge pass) upvoted for it: those are not judged again (#884).
-      const recalledSet = new Set(voteData.recalledDocIds);
       const { getVotesDir, usesBranchWorktree } = await import('./types.js');
+      const { syncVotesToTeam, hasPendingVoteDeltas, stageVotesMerge, confirmVotesSynced, readUserVotesFromContent } = await import('./votes.js');
       const votesDir = getVotesDir(localConfig);
       const votePath = path.join(votesDir, `${localConfig.username}.yaml`);
-      // The dispatcher starts this detached pass before the foreground
-      // votes-sync credits the turn, so run the same reducer pass first: a doc
-      // opened in this turn is then in the ledger and never sent to the judge.
-      // Safe to run twice: the ledger and consumed marks dedupe it.
-      const { creditAdoptedDocs, recalledKeyOf, recalledPathOf } = await import('./recall-adoption.js');
-      await creditAdoptedDocs(localConfig, dispatchSessionId);
-      const { creditedDocIdsForSession } = await import('./votes.js');
-      const ledgerCredited = await creditedDocIdsForSession(votePath, sessionId);
-      // Resolve each recalled doc's `File:` path. The parser fills it from the
-      // `File:` lines of a recall region in the transcript, but recall that ran
-      // inside a subagent (the recommended path) injects only the
-      // `recalled-doc-ids` comment into the main transcript, not the `File:`
-      // lines — so the parser's path is missing there. The recall log always has
-      // the path the run printed, so fall back to it (#723). The transcript
-      // path, when present, still wins. Both the vote-key mapping below and the
-      // judge's excerpt grounding read from this, so a subagent-recalled nested
-      // doc is keyed and judged the same as a main-agent one.
-      const pathOf = await recalledPathOf(localConfig, dispatchSessionId);
-      const docPaths = { ...voteData.recalledDocPaths };
 
-      for (const id of voteData.recalledDocIds) {
-        if (docPaths[id] === undefined) {
-          const printed = pathOf(id);
+      if (!usesBranchWorktree(localConfig)) {
+        await syncVotesToTeam(localConfig.repo.localPath, localConfig.username, votesDir);
+      } else if (await hasPendingVoteDeltas(votesDir, localConfig.username)) {
+        // Votes are report data → the teamai-reports orphan branch, written
+        // through an isolated worktree (never the default branch / active tree).
+        // Stop fires every turn: skip the fetch when nothing is pending.
+        const { updateReports, readReportsOriginFile } = await import('./utils/reports-branch.js');
+        await updateReports(localConfig, async (wt, { onDelivered }) => {
+          // Origin's confirmed snapshot is the merge base, never the
+          // worktree copy: that copy may already hold this machine's own
+          // merged-but-unpushed deltas, and merging onto it again would
+          // count them twice on a retry (#1027).
+          const origin = await readReportsOriginFile(wt, `votes/${localConfig.username}.yaml`);
 
-          if (printed !== undefined) docPaths[id] = printed;
-        }
-      }
+          const staged = await stageVotesMerge(
+            wt,
+            localConfig.username,
+            votesDir,
+            origin === null ? null : readUserVotesFromContent(origin),
+          );
 
-      // The parser names a doc by its `File:` basename (`setup`, a skill's
-      // `SKILL`); the ledger and the votes use the key its run recorded
-      // (`learnings/setup`, `retry`). A path no run printed keeps the parser's id.
-      const printedKey = await recalledKeyOf(localConfig, dispatchSessionId);
-
-      const keyOf = (id: string): string => {
-        const printed = docPaths[id];
-
-        return (printed !== undefined ? printedKey(printed) : undefined) ?? id;
-      };
-
-      // Same scope guard as the foreground handler: while a project is active,
-      // a doc recalled from the inherited USER scope is read-only, so the judge
-      // must not upvote it into the project team either (issue #723 review).
-      const scopeEligible = new Set(
-        eligibleUpvotes(voteData.recalledDocIds, voteData.recalledDocScopes, localConfig.scope),
-      );
-
-      // Dedup is ledger-only: a doc already in the shared per-session upvote
-      // ledger is never sent to the judge again. A recalled doc that was NOT
-      // adopted is re-judged on a later Stop (the judge is opt-in, so this cost
-      // is acceptable). There is no per-session marker to clean up, so a killed
-      // detached run leaves no stuck state; later turns can still judge NEW docs,
-      // and a positive verdict only lands once incrementUpvoted succeeds
-      // atomically (sessionId-scoped) — preventing any double credit.
-      const toJudge = voteData.recalledDocIds.filter(
-        (id) => scopeEligible.has(id) && !ledgerCredited.has(keyOf(id)),
-      );
-
-      if (toJudge.length === 0) return null;
-
-      // The judge reads recalled doc excerpts; restrict those reads to trusted
-      // knowledge roots so an unauthenticated transcript cannot make it read an
-      // arbitrary local file (issue #723 review): the same roots recall reads
-      // from, which a resolution failure narrows to the clone and the user
-      // mirror, never to a disabled judge (the excerpt read is fail-closed).
-      const { knowledgeRoots } = await import('./utils/learnings-roots.js');
-      const roots = await knowledgeRoots(localConfig);
-
-      // docPaths is backfilled from the recall log above, so a subagent-recalled
-      // doc the transcript gave no `File:` line for is still grounded here (#723).
-      const { judgeAdoption } = await import('./votes-judge.js');
-      const adopted = await judgeAdoption(voteData.finalAssistantText, toJudge, docPaths, roots, localConfig);
-
-      // Gate again to recalled (defensive; judgeAdoption already restricts to toJudge).
-      const verified = adopted.filter((id) => recalledSet.has(id));
-
-      if (verified.length === 0) return null;
-
-      const { incrementUpvoted, syncVotesToTeam, hasPendingVoteDeltas, stageVotesMerge, confirmVotesSynced, readUserVotesFromContent } = await import('./votes.js');
-      // Pass sessionId so judge credits enter the SAME per-session ledger the
-      // foreground handler uses, preventing a later foreground open from
-      // double-counting the same doc (issue #723 review).
-      const credited = await incrementUpvoted(votePath, [...new Set(verified.map(keyOf))], sessionId);
-
-      if (credited === null || credited.length === 0) return null;
-
-      // Sync using the same path as the foreground handler.
-      if (usesBranchWorktree(localConfig)) {
-        if (await hasPendingVoteDeltas(votesDir, localConfig.username)) {
-          const { updateReports, readReportsOriginFile } = await import('./utils/reports-branch.js');
-          await updateReports(localConfig, async (wt, { onDelivered }) => {
-            // See the votes-sync handler: origin's snapshot is the merge base
-            // and the deltas are cleared only on delivery, under the lock (#1027).
-            const origin = await readReportsOriginFile(wt, `votes/${localConfig.username}.yaml`);
-
-            const staged = await stageVotesMerge(
-              wt,
-              localConfig.username,
-              votesDir,
-              origin === null ? null : readUserVotesFromContent(origin),
-            );
-
-            if (!staged) {
-              return {
-                files: [],
-                message: `[teamai] Update votes for ${localConfig.username}`,
-              };
-            }
-
-            onDelivered(() => confirmVotesSynced(votePath, staged.syncedDeltas));
-
+          if (!staged) {
             return {
-              files: [`votes/${localConfig.username}.yaml`],
+              files: [],
               message: `[teamai] Update votes for ${localConfig.username}`,
             };
-          }).catch(() => undefined);
-        }
-      } else {
-        await syncVotesToTeam(localConfig.repo.localPath, localConfig.username, votesDir).catch(() => undefined);
+          }
+
+          // Deltas are dropped only once origin holds them, and under the
+          // reports lock, so a concurrent sync cannot stage the same deltas
+          // between this publish and this clear. A busy lock, a failed
+          // push, or a crash before delivery keeps them pending for the
+          // next Stop (#1027).
+          onDelivered(() => confirmVotesSynced(votePath, staged.syncedDeltas));
+
+          return {
+            files: [`votes/${localConfig.username}.yaml`],
+            message: `[teamai] Update votes for ${localConfig.username}`,
+          };
+        });
       }
     } catch (error) {
-      // Best-effort supplement; never surface failures.
-      log.debug(`votes-judge handler failed: ${(error instanceof Error ? error.stack : undefined) ?? String(error)}`);
+      // The deltas stay pending for the next Stop or pull.
+      log.debug(`votes-push handler failed: ${(error instanceof Error ? error.stack : undefined) ?? String(error)}`);
     }
 
     return null;
@@ -1059,34 +954,105 @@ async function teamAgentLanguage(config: LocalConfig | null): Promise<'en' | 'zh
   return loadTeamAgentLanguage(config);
 }
 
+/**
+ * Runs in the PostToolUse `*` pass (#1788). It asks for the tool name first,
+ * so the other calls of that pass read no file here.
+ */
 const todowriteHintHandler: HookHandler = {
   name: 'todowrite-hint',
-  async execute(stdin, _tool, config) {
-    if (process.env.TEAMAI_RECALL_DISABLED === '1') return null;
+  async execute(stdin, tool, config) {
+    if (normalizeToolName(stdinString(stdin, 'tool_name') ?? '') !== 'TodoWrite') return null;
 
-    const toolName = normalizeToolName(stdinString(stdin, 'tool_name') ?? '');
-
-    if (toolName !== 'TodoWrite') return null;
+    if (!config || !await isRecallOn(config) || !await todoWriteHintInstalled(tool, config)) return null;
 
     const { shouldSkipTodoWriteHint, buildHintMessage } = await import('./todowrite-hint.js');
 
     if (shouldSkipTodoWriteHint(deriveSessionId(stdin))) return null;
+    const { DefaultFolders } = await import('./default-folders.js');
 
     return JSON.stringify({
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
-        additionalContext: buildHintMessage(await teamAgentLanguage(config)),
+        additionalContext: buildHintMessage(await DefaultFolders.load({ kind: 'hooks', name: 'teamai-todowrite-hint' }, config), await teamAgentLanguage(config)),
       },
     });
   },
 };
 
+/**
+ * Whether the hint would still have its retired TodoWrite entry: only the
+ * tools that had it, and not where the team disables that key or the wildcard
+ * one that now carries it. A hooks file that cannot be read keeps it off, as
+ * skill-use.ts treats its own retired key.
+ */
+async function todoWriteHintInstalled(tool: string, config: LocalConfig): Promise<boolean> {
+  const { POST_TOOL_USE_WILDCARD_KEY, RETIRED_TODOWRITE_HOOK_KEY, takesAllBuiltins } = await import('./builtin-hooks.js');
+
+  if (!takesAllBuiltins(tool)) return false;
+  const { readBuiltinDisabledListing } = await import('./resources/hooks.js');
+
+  for (const key of [RETIRED_TODOWRITE_HOOK_KEY, POST_TOOL_USE_WILDCARD_KEY]) {
+    const listing = await readBuiltinDisabledListing(config, key);
+
+    if (listing === 'unreadable') log.debug('hooks/hooks.yaml cannot be read, so the TodoWrite hint is not given');
+
+    if (listing !== 'not-listed') return false;
+  }
+
+  return true;
+}
+
+/**
+ * Whether `tool` gets teamai's UserPromptSubmit hook and the team leaves it on, so what a session start's background
+ * pass leaves for the session is shown at its next prompt. Without it, nothing would ever show that.
+ */
+async function promptHookInstalled(tool: string, config: LocalConfig): Promise<boolean> {
+  const { installedBuiltinHookDefs, takesAllBuiltins } = await import('./builtin-hooks.js');
+  const prompt = installedBuiltinHookDefs(tool, takesAllBuiltins(tool)).find((def) => def.event === 'UserPromptSubmit');
+
+  if (!prompt) return false;
+  const { readBuiltinDisabledListing } = await import('./resources/hooks.js');
+
+  return (await readBuiltinDisabledListing(config, prompt.key)) === 'not-listed';
+}
+
+/** The session the MR hint may offer teamai-import-from-mr to, as the Stop hook's reminder resolves it. */
+async function mrHintSession(stdin: HookStdin) {
+  const { readSessionRun, sessionRun } = await import('./launch-context.js');
+
+  return { sessionId: deriveSessionId(stdin, { includeCwd: true }), cwd: resolveHookCwd(stdin) ?? process.cwd(), run: readSessionRun(stdin) ?? sessionRun(process.env) };
+}
+
+/** SessionStart, for a tool without a prompt hook: the MR hint, which asks the provider for merged MRs. */
 const mrHintHandler: HookHandler = {
   name: 'mr-hint',
-  async execute(_stdin, _tool, config) {
+  async execute(stdin, tool, config) {
+    if (!config || await promptHookInstalled(tool, config)) return null;
     const { computeMrHintOutput } = await import('./mr-hint.js');
 
-    return computeMrHintOutput(await teamAgentLanguage(config), config);
+    return computeMrHintOutput(await teamAgentLanguage(config), config, await mrHintSession(stdin));
+  },
+};
+
+/** SessionStart, detached, for a tool with a prompt hook: the MR hint, left for the session's next prompt. */
+const mrHintStashHandler: HookHandler = {
+  name: 'mr-hint-stash',
+  async execute(stdin, tool, config) {
+    if (!config || !(await promptHookInstalled(tool, config))) return null;
+    const { stashMrHint } = await import('./mr-hint.js');
+    await stashMrHint(await teamAgentLanguage(config), config, await mrHintSession(stdin));
+
+    return null;
+  },
+};
+
+/** UserPromptSubmit: the MR hint the session start left, once. */
+const mrHintPendingHandler: HookHandler = {
+  name: 'mr-hint-pending',
+  async execute(stdin, _tool, config) {
+    const { takePendingMrHint } = await import('./mr-hint.js');
+
+    return takePendingMrHint(deriveSessionId(stdin, { includeCwd: true }), config);
   },
 };
 
@@ -1133,16 +1099,18 @@ const teamEnvHintHandler: HookHandler = {
       return description ? `${name} (${description})` : name;
     }).join(', ');
 
+    const { DefaultFolders } = await import('./default-folders.js');
+    const hook = await DefaultFolders.load({ kind: 'hooks', name: 'teamai-env-hint' }, config);
+    const language = await teamAgentLanguage(config);
+
     return JSON.stringify({
       hookSpecificOutput: {
         hookEventName: 'SessionStart',
         additionalContext: [
-          ...plain.length > 0 ? [`Team env variables in this scope: ${described(plain)}.`] : [],
-          ...secrets.length > 0 ? [`Team secrets in this scope: ${described(secrets)}.`] : [],
-          'Run the commands that need them through `teamai env exec -- <command>` so they get this directory\'s team values.',
-          ...secrets.length > 0
-            ? ['Never ask for, read or print a secret value; if one is missing, ask the member to run `teamai env set KEY` in their own terminal.']
-            : [],
+          ...plain.length > 0 ? [hook.text('variables', language).render({ variables: described(plain) })] : [],
+          ...secrets.length > 0 ? [hook.text('secrets', language).render({ secrets: described(secrets) })] : [],
+          hook.text('exec', language).render({}),
+          ...secrets.length > 0 ? [hook.text('secrets-rule', language).render({})] : [],
         ].join(' '),
       },
     });
@@ -1169,7 +1137,7 @@ const teamRulesHandler: HookHandler = {
 
     if (!getsRulesFromSessionHook(tool) || isAgentExcluded(config, tool)) return null;
     const { loadTeamConfig } = await import('./config.js');
-    const teamConfig = await loadTeamConfig(config.repo.localPath);
+    const teamConfig = await loadTeamConfig(config.repo.localPath, config);
 
     if (!teamConfig) return null;
     const { deliversInstructionsByHook, instructionHookTextFor } = await import('./instruction-targets.js');
@@ -1221,7 +1189,7 @@ const instructionsHandler: HookHandler = {
 
     if (!deliversInstructionsByHook(tool, config.scope) || isAgentExcluded(config, tool)) return null;
     const { loadTeamConfig } = await import('./config.js');
-    const teamConfig = await loadTeamConfig(config.repo.localPath);
+    const teamConfig = await loadTeamConfig(config.repo.localPath, config);
 
     if (!teamConfig) return null;
     const text = await instructionHookTextFor(teamConfig, config, tool);
@@ -1395,6 +1363,7 @@ export function buildHandlerRegistry(): HandlerRegistration[] {
     { event: 'session-start', matcher: '*', handler: teamRulesHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, requiresConfig: true },
     { event: 'session-start', matcher: '*', handler: cursorUserRulesHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, requiresConfig: true, yieldsToContextLimit: true },
     { event: 'session-start', matcher: '*', handler: mrHintHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, gitOnly: true, requiresConfig: true },
+    { event: 'session-start', matcher: '*', handler: mrHintStashHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, background: true, gitOnly: true, requiresConfig: true },
     { event: 'session-start', matcher: '*', handler: packageHintHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, requiresConfig: true },
     { event: 'session-start', matcher: '*', handler: teamEnvHintHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, requiresConfig: true },
     { event: 'session-start', matcher: '*', handler: localAgentHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS },
@@ -1409,9 +1378,10 @@ export function buildHandlerRegistry(): HandlerRegistration[] {
     { event: 'session-end', matcher: '*', handler: dashboardReportHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, background: true, requiresConfig: true },
     { event: 'session-end', matcher: '*', handler: webhookHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, background: true, requiresConfig: true },
     // Copilot's last turn can end with SessionEnd and no Stop, so the recall
-    // reducer runs here too and pushes the votes (#884). A Stop before it
-    // already credited the same reads, and the ledger counts a doc once.
+    // reducer runs here too, and votes-push pushes in the detached pass (#884).
+    // A Stop before it already credited the same reads, and the ledger counts a doc once.
     { event: 'session-end', matcher: '*', handler: votesSyncHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, gitOnly: true, requiresConfig: true },
+    { event: 'session-end', matcher: '*', handler: votesPushHandler, timeoutMs: VOTES_PUSH_TIMEOUT_MS, background: true, gitOnly: true, requiresConfig: true },
 
     // ─── Stop ─────────────────────────────────────────
     // votes-sync and contribute-check may return a hint the host injects back
@@ -1420,13 +1390,12 @@ export function buildHandlerRegistry(): HandlerRegistration[] {
     // to the npm registry — so they run detached to avoid pushing the Stop hook
     // past the host's hook timeout (CodeBuddy kills hooks at ~10s regardless of
     // the declared timeout).
-    { event: 'stop', matcher: '*', handler: updateHandler, timeoutMs: UPDATE_TIMEOUT_MS, background: true },
+    { event: 'stop', matcher: '*', handler: updateHandler, timeoutMs: UPDATE_BUDGET_MS, background: true },
     { event: 'stop', matcher: '*', handler: votesSyncHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, gitOnly: true, requiresConfig: true },
-    // Optional background LLM-judge (issue #723). Opt-in via TEAMAI_UPVOTE_JUDGE=1;
-    // detached so it never delays the Stop. gitOnly (HTTP teams skip upvotes).
-    { event: 'stop', matcher: '*', handler: votesJudgeHandler, timeoutMs: VOTES_JUDGE_TIMEOUT_MS, background: true, gitOnly: true, requiresConfig: true },
+    { event: 'stop', matcher: '*', handler: votesPushHandler, timeoutMs: VOTES_PUSH_TIMEOUT_MS, background: true, gitOnly: true, requiresConfig: true },
     { event: 'stop', matcher: '*', handler: contributeCheckHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, gitOnly: true, requiresConfig: true },
     { event: 'stop', matcher: '*', handler: dashboardReportHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, background: true, requiresConfig: true },
+    { event: 'stop', matcher: '*', handler: sessionEndHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, background: true, requiresConfig: true },
     { event: 'stop', matcher: '*', handler: localAgentHandler, timeoutMs: LOCAL_AGENT_TIMEOUT_MS, background: true },
     { event: 'stop', matcher: '*', handler: webhookHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, background: true, requiresConfig: true },
 
@@ -1451,7 +1420,7 @@ export function buildHandlerRegistry(): HandlerRegistration[] {
     // host-visible cost is bundle load + spawn.
     { event: 'post-tool-use', matcher: '*', handler: dashboardReportHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, background: true, requiresConfig: true },
     { event: 'post-tool-use', matcher: '*', handler: recallAttributionHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, background: true, requiresConfig: true },
-    { event: 'post-tool-use', matcher: 'TodoWrite', handler: todowriteHintHandler, timeoutMs: TODOWRITE_HINT_TIMEOUT_MS, requiresConfig: true },
+    { event: 'post-tool-use', matcher: '*', handler: todowriteHintHandler, timeoutMs: TODOWRITE_HINT_TIMEOUT_MS, requiresConfig: true },
     { event: 'post-tool-use', matcher: '*', handler: localAgentHandler, timeoutMs: LOCAL_AGENT_TIMEOUT_MS, background: true },
     { event: 'post-tool-use', matcher: '*', handler: skillUseHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, background: true, requiresConfig: true },
     // A worktree an agent tool entered without any git hook (Claude Code's EnterWorktree, Codex CLI) gets the
@@ -1461,8 +1430,11 @@ export function buildHandlerRegistry(): HandlerRegistration[] {
     // ─── UserPromptSubmit ─────────────────────────────
     { event: 'prompt-submit', matcher: '*', handler: pendingHintHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, gitOnly: true, requiresConfig: true },
     { event: 'prompt-submit', matcher: '*', handler: packagePendingHintHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS },
-    { event: 'prompt-submit', matcher: '*', handler: skillMentionHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, requiresConfig: true },
-    { event: 'prompt-submit', matcher: '*', handler: dashboardReportHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, requiresConfig: true },
+    { event: 'prompt-submit', matcher: '*', handler: mrHintPendingHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, gitOnly: true, requiresConfig: true },
+    // A prompt's records go to the detached child on POSIX, where the fast path then leaves a prompt that waits on no
+    // hint to it (#1788). Windows keeps them inline: a child there is a WMI spawn.
+    { event: 'prompt-submit', matcher: '*', handler: skillMentionHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, requiresConfig: true, background: process.platform !== 'win32' },
+    { event: 'prompt-submit', matcher: '*', handler: dashboardReportHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS, requiresConfig: true, background: process.platform !== 'win32' },
     { event: 'prompt-submit', matcher: '*', handler: localAgentHandler, timeoutMs: FOREGROUND_HOOK_TIMEOUT_MS },
 
     // ─── Git (`--tool git`, see git-hook.ts) ──────────

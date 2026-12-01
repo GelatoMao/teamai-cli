@@ -6,9 +6,9 @@ import { codexTrustPolicy, migrateLegacyManagedHooks, reconcileHooks, reconcileH
 import { applyBuiltinOverride, installedBuiltinHookDefs } from './builtin-hooks.js';
 import { resolveTeamHookEntries } from './resources/hooks.js';
 import { describeEntryFailure, describeOrigin, reportUndeliveredEntryNotices } from './namespaced-entries.js';
-import { log } from './utils/logger.js';
+import { log } from '@teamai/shared/log';
 import type { GlobalOptions, HookDef } from './types.js';
-import type { HookAdapterId } from './tools.js';
+import type { HookAdapterId } from '@teamai/tool-core/definition';
 import {
     COPILOT_TOOL_ID,
     getManagedHooksPath,
@@ -17,7 +17,7 @@ import {
     resolveHookScope,
     scopedToolPaths,
 } from './types.js';
-import { getUserHome } from './utils/home.js';
+import { getUserHome } from '@teamai/shared/home';
 import { pathExists } from './utils/fs.js';
 import { hasPiHooks, removePiHooks, PI_HOOK_FILE } from './pi-hooks.js';
 import { hasKiroHooks, kiroHookFile, removeKiroHooks } from './kiro-hooks.js';
@@ -82,6 +82,14 @@ async function adapterHookArtifacts(tool: string): Promise<string[] | null> {
         const { OPENCODE_HOOK_FILE } = await import('./opencode-hooks.js');
 
         return [path.join(hookAdapterDir('opencode-plugin'), OPENCODE_HOOK_FILE)];
+    }
+
+    if (tool === 'dsh') {
+        const { resolveDshHookConfigPath, resolveDshHomePatchPath } = await import('./dsh-hooks.js');
+
+        // DSH reads neither settings.json nor hooks.json under its home: the Claude-format hook config teamai
+        // generates is mounted by a row in `$DSH_HOME/cordis.patch.yml`. Both halves are the installation.
+        return [resolveDshHookConfigPath(), resolveDshHomePatchPath()];
     }
 
     if (tool === 'hermes') {
@@ -278,7 +286,7 @@ export async function hooksList(_options: GlobalOptions): Promise<void> {
 
         rows.push({
             tool,
-            status: await getHookStatus(hookPath, tool, builtinOverride),
+            status: await getHookStatus(hookPath, { tool, from: 'version', builtinOverride, toolRoots: localConfig.toolRoots }),
             settingsPath: formatDisplayPath(hookPath),
             // The override is applied to the settings-driven defs only: the
             // standalone adapters generate a fixed handler and ignore it, so
@@ -342,7 +350,7 @@ export async function hooksList(_options: GlobalOptions): Promise<void> {
         if (teamHooks.entries.length === 0) console.log('  (none)');
 
         for (const resolved of teamHooks.entries) {
-            const h = resolved.entry;
+            const h = resolved.entry.hook;
             const matcher = h.matcher ? ` [${h.matcher}]` : '';
             const tools = h.tools && h.tools.length > 0 ? h.tools.join(',') : 'all';
             const roles = h.roles ? `, roles: ${h.roles.length > 0 ? h.roles.join(',') : 'nobody'} (deprecated)` : '';

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -8,9 +8,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { agentHookDescription } from '../hooks.js';
 import { keepCodexHookTrust, trustCodexHooks } from '../codex-trust.js';
 import { TEAMAI_CLAUDEMD_START } from '../types.js';
-import { installFakeCodex } from './helpers/fake-codex.js';
+import { installFakeCodex } from '@teamai/tool-codex/testing';
 
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
   log: {
     info: vi.fn(),
     success: vi.fn(),
@@ -65,12 +65,12 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function setupConfig(bindings: Record<string, unknown> = {}) {
+async function setupConfig(bindings: Record<string, unknown> = {}, token = 'test-token', endpoint = 'https://test.example.com/api') {
   const configDir = path.join(tmpDir, '.teamai', 'local-agent');
   await fse.ensureDir(configDir);
   await fse.writeJson(path.join(configDir, 'config.json'), {
-    endpoint: 'https://test.example.com/api',
-    token: 'test-token',
+    endpoint,
+    token,
     localAgentId: 'test-agent-id',
     createdAt: '2026-01-01T00:00:00.000Z',
     workspaceBindings: bindings,
@@ -81,6 +81,414 @@ async function setupConfig(bindings: Record<string, unknown> = {}) {
 function enrolled(...dirs: string[]): Record<string, unknown> {
   return Object.fromEntries(dirs.map((dir) => [dir, { projectId: 0, projectName: '__pending__', boundAt: '2026-01-01T00:00:00.000Z' }]));
 }
+
+describe('local-agent: Hermes A2A Gateway control', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  const endpoint = 'https://control.example.com';
+  const ownerPath = () => path.join(tmpDir, '.teamai', 'local-agent', 'hermes-a2a-owner.json');
+  const hookManifest = (home: string) => path.join(home, 'hooks', 'teamai-a2a-control', 'HOOK.yaml');
+
+  async function setupHermesControl(backend = 'local', pinned = true) {
+    const workspace = path.join(tmpDir, 'workspace');
+    const profile = path.join(tmpDir, 'hermes-profile');
+    const profileAlias = path.join(tmpDir, 'profile-link');
+    const workspaceAlias = path.join(tmpDir, 'workspace-link');
+    await fse.ensureDir(workspace);
+    await fse.ensureDir(profile);
+    await fse.symlink(workspace, workspaceAlias, 'junction');
+    await fse.symlink(profile, profileAlias, 'junction');
+    await fse.outputFile(path.join(profile, 'config.yaml'), `terminal:\n  backend: local\n  cwd: ${JSON.stringify(workspace)}\n`);
+    await setupConfig({}, 'sk-example-openclaw', endpoint);
+    const configPath = path.join(tmpDir, '.teamai', 'local-agent', 'config.json');
+    const config = await fse.readJson(configPath);
+    await fse.writeJson(configPath, {
+      ...config, agentTokens: { openclaw: 'sk-example-openclaw', hermes: 'sk-example-hermes' },
+    });
+    if (pinned) await fse.writeJson(ownerPath(), { endpoint, profile });
+    vi.spyOn(os, 'platform').mockReturnValue('linux');
+    vi.stubEnv('HERMES_HOME', profileAlias);
+    vi.stubEnv('TERMINAL_ENV', backend);
+    vi.stubEnv('TERMINAL_CWD', workspaceAlias);
+    return { workspace, profile };
+  }
+
+  it('uses the canonical Hermes runtime and its own token to report and bind the workspace', async () => {
+    const { workspace, profile } = await setupHermesControl();
+    const globalSkill = path.join(profile, 'skills', 'global-example', 'SKILL.md');
+    await fse.outputFile(globalSkill, '---\nname: global-example\n---\n# Global example');
+    await fse.outputFile(path.join(workspace, '.agents', 'skills', 'local-example', 'SKILL.md'), '---\nname: local-label\n---\n# Local example');
+    if (process.platform !== 'win32') {
+      const link = path.join(workspace, '.agents', 'skills', 'linked', 'SKILL.md');
+      await fse.ensureDir(path.dirname(link));
+      await fse.symlink(globalSkill, link, 'file');
+    }
+    const calls: Array<{ route: string; body: Record<string, unknown>; authorization: string | null }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const route = new URL(String(input)).pathname;
+      const body: Record<string, unknown> = JSON.parse(String(init?.body));
+      calls.push({ route, body, authorization: new Headers(init?.headers).get('Authorization') });
+      if (route.endsWith('/sync')) return Response.json({ ok: true, a2a_workspace_binding: { id: 7, project_id: 4, workspace, runtime_profile: profile } });
+      return Response.json({ ok: true, instance_id: `local-hermes-${String(body.local_agent_id).slice(-6)}` });
+    });
+    const { runHermesA2aControl, loadLocalAgentConfig } = await import('../local-agent.js');
+
+    expect(await runHermesA2aControl(true)).toBe(true);
+    expect(calls.map(({ route }) => route)).toEqual([
+      '/api/local-agent/report', '/api/local-agent/sync', '/api/local-agent/report', '/api/local-agent/commands/ack',
+      '/api/local-agent/sync',
+    ]);
+    expect(calls.every(({ authorization }) => authorization === 'Bearer sk-example-hermes')).toBe(true);
+    expect(calls[0]!.body).toMatchObject({
+      agent_type: 'hermes', runtime_type: 'hermes', runtime_profile: profile, default_workspace: workspace,
+      workspaces: [{ path: workspace, ide_type: 'hermes', skills: [{ slug: 'local-example', display_name: 'local-label' }] }],
+    });
+    expect(calls[1]!.body).toMatchObject({ agent_type: 'hermes', a2a_control: true });
+    expect(calls[2]!.body).toMatchObject({
+      a2a_binding_task_id: 7, runtime_profile: profile,
+      workspaces: [{ path: workspace, ide_type: 'hermes', project_id: 4, skills: [{ slug: 'local-example' }] }],
+    });
+    expect(calls[3]!.body).toMatchObject({ id: 7, type: 'bind_a2a_workspace', status: 'success' });
+    expect((await loadLocalAgentConfig())?.workspaceBindings[workspace]).toMatchObject({ projectId: 4, ideType: 'hermes' });
+
+    await fse.remove(path.join(workspace, '.agents', 'skills', 'local-example'));
+    expect(await runHermesA2aControl(true)).toBe(true);
+    expect(calls[5]!.body).toMatchObject({ workspaces: [{ path: workspace, skills: [] }] });
+  });
+
+  it.skipIf(process.platform === 'win32').each([
+    { name: 'the Gateway home fallback', cwd: '.', gateway: 'home', projectId: 5, ideType: 'hermes', selected: true },
+    { name: 'an unset default', projectId: 5, ideType: 'hermes', selected: true },
+    { name: 'an explicit Gateway directory', cwd: '.', gateway: 'workspace', projectId: 5, ideType: 'hermes', selected: false },
+    { name: 'an explicit profile directory', cwd: 'workspace', projectId: 5, ideType: 'hermes', selected: false },
+    { name: 'an unbound iMate directory', cwd: '.', gateway: 'home', projectId: 0, ideType: 'hermes', selected: false },
+    { name: 'a binding owned by another tool', cwd: '.', gateway: 'home', projectId: 5, ideType: 'openclaw', selected: false },
+    { name: 'a profile outside iMate', cwd: '.', gateway: 'home', projectId: 5, ideType: 'hermes', standalone: true, selected: false },
+  ])('honors the existing scope when resolving iMate Hermes with $name', async ({ cwd, gateway, projectId, ideType, standalone, selected }) => {
+    const { workspace, profile } = await setupHermesControl();
+    const imateWorkspace = '/data/projects';
+    const imateProfile = path.join(imateWorkspace, '.hermes');
+    const profileConfig = path.join(profile, 'config.yaml');
+    const yaml = cwd ? `terminal:\n  cwd: ${JSON.stringify(cwd === 'workspace' ? workspace : cwd)}\n` : '{}\n';
+    await fse.writeFile(profileConfig, yaml);
+    const configPath = path.join(tmpDir, '.teamai', 'local-agent', 'config.json');
+    const config = await fse.readJson(configPath);
+    const binding = { projectId, ideType, boundAt: '2026-01-01T00:00:00.000Z' };
+    const workspaceBindings = { [imateWorkspace]: binding };
+    await fse.writeJson(configPath, { ...config, workspaceBindings });
+    if (!standalone) {
+      vi.stubEnv('HERMES_HOME', imateProfile);
+      await fse.writeJson(ownerPath(), { endpoint, profile: imateProfile });
+    }
+    vi.stubEnv('TERMINAL_CWD', gateway === 'home' ? tmpDir : gateway === 'workspace' ? workspace : undefined);
+
+    const realpath = fs.promises.realpath;
+    const stat = fs.promises.stat;
+    const files = await import('../utils/fs.js');
+    const readFileSafe = files.readFileSafe;
+    vi.spyOn(fs.promises, 'realpath').mockImplementation((target, options) =>
+      target === imateWorkspace || target === imateProfile ? Promise.resolve(target) : realpath(target, options));
+    vi.spyOn(fs.promises, 'stat').mockImplementation((target, options) =>
+      stat(target === imateWorkspace ? workspace : target === imateProfile ? profile : target, options));
+    vi.spyOn(files, 'readFileSafe').mockImplementation((file) =>
+      readFileSafe(file === path.join(imateProfile, 'config.yaml') ? profileConfig : file));
+
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (new URL(String(input)).pathname.endsWith('/sync')) return Response.json({ ok: true });
+      const { local_agent_id } = JSON.parse(String(init?.body));
+      return Response.json({ ok: true, instance_id: `local-hermes-${String(local_agent_id).slice(-6)}` });
+    });
+    const { runHermesA2aControl } = await import('../local-agent.js');
+
+    expect(await runHermesA2aControl(true)).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const report = JSON.parse(String(fetch.mock.calls[0]?.[1]?.body));
+    expect(report.default_workspace).toBe(selected ? imateWorkspace : gateway === 'home' ? tmpDir : workspace);
+    if (selected) {
+      expect(report.workspaces).toContainEqual(expect.objectContaining({ path: imateWorkspace, project_id: projectId, ide_type: 'hermes' }));
+    }
+    expect(await fse.readFile(profileConfig, 'utf-8')).toBe(yaml);
+    expect((await fse.readJson(configPath)).workspaceBindings).toEqual(workspaceBindings);
+  });
+
+  it('refuses a task for another Hermes profile even when the workspace path matches', async () => {
+    const { workspace } = await setupHermesControl();
+    const binding = { id: 7, project_id: 4, workspace, runtime_profile: path.join(tmpDir, 'previous-profile') };
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ ok: true, a2a_workspace_binding: binding }))
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    const { runHermesA2aControl, loadLocalAgentConfig } = await import('../local-agent.js');
+
+    expect(await runHermesA2aControl(false)).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).toMatchObject({
+      id: 7, status: 'failed', error: 'default_workspace_changed',
+    });
+    expect((await loadLocalAgentConfig())?.workspaceBindings).toEqual({});
+  });
+
+  it('clears the default workspace when the Hermes terminal stops running locally', async () => {
+    await setupHermesControl('docker');
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const { local_agent_id } = JSON.parse(String(init?.body));
+      return Response.json({ instance_id: `local-hermes-${String(local_agent_id).slice(-6)}` });
+    });
+    const { runHermesA2aControl } = await import('../local-agent.js');
+
+    expect(await runHermesA2aControl(true)).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toMatchObject({
+      agent_type: 'hermes', runtime_type: 'hermes', default_workspace: '', runtime_profile: '',
+    });
+  });
+
+  it('pins one canonical profile and switches it only on explicit Hermes enrollment', async () => {
+    const { workspace, profile } = await setupHermesControl('local', false);
+    const second = path.join(tmpDir, 'second-hermes-profile');
+    await fse.outputFile(path.join(second, 'config.yaml'), `terminal:\n  backend: local\n  cwd: ${JSON.stringify(workspace)}\n`);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (new URL(String(input)).pathname.endsWith('/sync')) return Response.json({ ok: true });
+      const { local_agent_id } = JSON.parse(String(init?.body));
+      return Response.json({ instance_id: `local-hermes-${String(local_agent_id).slice(-6)}` });
+    });
+    const { claimHermesA2aProfile, initLocalAgentHttp, runHermesA2aControl, runPluginReconcileWorker, shutdownLocalAgentHttp } = await import('../local-agent.js');
+
+    expect(await runHermesA2aControl(true)).toBe(true);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await claimHermesA2aProfile(profile, async () => false)).toBe(false);
+    expect(await fse.pathExists(ownerPath())).toBe(false);
+    expect(await claimHermesA2aProfile(path.join(tmpDir, 'profile-link'), async () => {
+      await fse.outputFile(hookManifest(profile), '# [teamai] Hermes A2A control\n');
+      return true;
+    })).toBe(true);
+    expect(await fse.readJson(ownerPath())).toEqual({ endpoint, profile });
+    expect(await runHermesA2aControl(true)).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const firstReport = JSON.parse(String(fetch.mock.calls[0]?.[1]?.body));
+    const instanceId = `local-hermes-${String(firstReport.local_agent_id).slice(-6)}`;
+    fetch.mockClear();
+
+    vi.stubEnv('HERMES_HOME', second);
+    expect(await claimHermesA2aProfile(second)).toBe(false);
+    expect(await runHermesA2aControl(true)).toBe(true);
+    vi.stubEnv('TEAMAI_PLUGIN_A2A_REQUEST', JSON.stringify({
+      scope: createHash('sha256').update(`${endpoint}\0${instanceId}`).digest('hex'),
+      instanceId, revision: 'different-profile', hermesRuntime: { profile: second, workspace },
+    }));
+    await runPluginReconcileWorker();
+    expect(fetch).not.toHaveBeenCalled();
+
+    await initLocalAgentHttp({ endpoint, filterAgents: ['codex'] });
+    expect(await fse.readJson(ownerPath())).toEqual({ endpoint, profile });
+
+    const movedProfile = path.join(tmpDir, 'moved-hermes-profile');
+    await fse.move(profile, movedProfile);
+    await fse.symlink(movedProfile, profile, 'junction');
+
+    try {
+      await expect(initLocalAgentHttp({ endpoint, filterAgents: ['hermes'] })).rejects.toThrow();
+      expect(await fse.readJson(ownerPath())).toEqual({ endpoint, profile });
+      expect(await fse.pathExists(hookManifest(movedProfile))).toBe(true);
+      expect(await fse.pathExists(hookManifest(second))).toBe(false);
+    } finally {
+      await fse.remove(profile);
+      await fse.move(movedProfile, profile);
+    }
+
+    await initLocalAgentHttp({ endpoint, filterAgents: ['hermes'] });
+    expect(await fse.readJson(ownerPath())).toEqual({ endpoint, profile: second });
+    expect(await fse.pathExists(hookManifest(profile))).toBe(false);
+    expect(await fse.pathExists(hookManifest(second))).toBe(true);
+    expect(await runHermesA2aControl(true)).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toMatchObject({ runtime_profile: second, local_agent_id: firstReport.local_agent_id });
+    fetch.mockClear();
+    vi.stubEnv('HERMES_HOME', profile);
+    expect(await runHermesA2aControl(true)).toBe(true);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await shutdownLocalAgentHttp('fixture')).toBe('removed');
+    expect(await fse.pathExists(hookManifest(second))).toBe(false);
+    expect(await fse.pathExists(ownerPath())).toBe(false);
+  });
+
+  it('drops the previous owner when replacing the HTTP endpoint and pins a fresh Hermes source', async () => {
+    const { profile } = await setupHermesControl();
+    await fse.outputFile(hookManifest(profile), '# [teamai] Hermes A2A control\n');
+    const replacement = 'https://replacement.example.com';
+    const { initLocalAgentHttp, loadLocalAgentConfig, runHermesA2aControl } = await import('../local-agent.js');
+    const fetch = vi.spyOn(globalThis, 'fetch');
+
+    await initLocalAgentHttp({ endpoint: replacement, force: true, token: 'sk-example-codex', filterAgents: ['codex'] });
+    expect(await fse.pathExists(ownerPath())).toBe(false);
+    expect(await fse.pathExists(hookManifest(profile))).toBe(false);
+    expect(await runHermesA2aControl(true)).toBe(true);
+    expect(fetch).not.toHaveBeenCalled();
+
+    await initLocalAgentHttp({ endpoint: replacement, token: 'sk-example-next-hermes', replaceToken: true, filterAgents: ['hermes'] });
+    expect(await fse.readJson(ownerPath())).toEqual({ endpoint: replacement, profile });
+    expect(await fse.pathExists(hookManifest(profile))).toBe(true);
+    expect((await loadLocalAgentConfig())?.agentTokens).toEqual({ codex: 'sk-example-codex', hermes: 'sk-example-next-hermes' });
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0).each([
+    { failure: 'read', target: 'HOOK.yaml', mode: 0o000, restoreMode: 0o644 },
+    { failure: 'remove', target: '.', mode: 0o555, restoreMode: 0o755 },
+  ])('retries startup hook cleanup from another profile when it cannot $failure the hook', async ({ target, mode, restoreMode }) => {
+    const { profile } = await setupHermesControl();
+    const manifest = hookManifest(profile);
+    const handler = path.join(path.dirname(manifest), 'handler.py');
+    await fse.outputFile(manifest, '# [teamai] Hermes A2A control\n');
+    await fse.outputFile(handler, '# [teamai] Hermes A2A control\n');
+    const other = path.join(tmpDir, 'other-profile');
+    await fse.ensureDir(other);
+    vi.stubEnv('HERMES_HOME', other);
+    const { loadLocalAgentConfig, shutdownLocalAgentHttp } = await import('../local-agent.js');
+    const blocked = path.join(path.dirname(manifest), target);
+    const exitCode = process.exitCode;
+    await fse.chmod(blocked, mode);
+
+    try {
+      expect(await shutdownLocalAgentHttp('teamai source remove-http')).toBe('incomplete');
+      expect(process.exitCode).toBe(1);
+      expect(await loadLocalAgentConfig({ dryRun: true })).toBeNull();
+      expect(await fse.readJson(ownerPath())).toEqual({ endpoint, profile });
+      expect(await fse.pathExists(manifest)).toBe(true);
+      expect(await shutdownLocalAgentHttp('teamai source remove-http')).toBe('incomplete');
+      expect(await fse.readJson(ownerPath())).toEqual({ endpoint, profile });
+    } finally {
+      await fse.chmod(blocked, restoreMode);
+      process.exitCode = exitCode;
+    }
+
+    expect(await shutdownLocalAgentHttp('teamai source remove-http')).toBe('removed');
+    expect(await fse.pathExists(manifest)).toBe(false);
+    expect(await fse.pathExists(handler)).toBe(false);
+    expect(await fse.pathExists(ownerPath())).toBe(false);
+  });
+});
+
+describe('local-agent: OpenClaw A2A Gateway control', () => {
+  const reportedInstance = (localAgentId: unknown) => ({ instance_id: `local-openclaw-${String(localAgentId).toLowerCase().slice(-6)}` });
+
+  async function setupControl(projectId?: number) {
+    const checkout = path.join(tmpDir, 'checkout');
+    const workspace = path.join(checkout, 'runtime');
+    const sibling = path.join(tmpDir, 'sibling');
+    await fse.ensureDir(path.join(workspace, 'skills', 'local-example'));
+    await fse.outputFile(path.join(workspace, 'skills', 'local-example', 'SKILL.md'), '---\nname: local-example\n---\n# Example');
+    await fse.ensureDir(sibling);
+    execFileSync('git', ['init', '-q', checkout]);
+    await setupConfig({
+      [sibling]: { projectId: 6, boundAt: 'x', ideType: 'openclaw' },
+      ...(projectId ? { [checkout]: { projectId, boundAt: 'x', ideType: 'openclaw' } } : {}),
+    }, 'sk-test-openclaw', 'https://control.example.com');
+    vi.spyOn(os, 'platform').mockReturnValue('linux');
+    const exec = await import('@teamai/shared/exec');
+    vi.spyOn(exec, 'probeBinary').mockImplementation(async (_command, args) => args?.[0] === 'agents'
+      ? JSON.stringify([{ id: 'native', workspace, isDefault: true }])
+      : '');
+    return { checkout, workspace, sibling };
+  }
+
+  it('reports an unbound native workspace, persists a binding, and reports it before acknowledging', async () => {
+    const { checkout, workspace, sibling } = await setupControl();
+    const calls: Array<{ route: string; body: Record<string, unknown>; authorization?: string }> = [];
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const route = new URL(String(input)).pathname;
+      const body: Record<string, unknown> = JSON.parse(String(init?.body));
+      calls.push({ route, body, authorization: new Headers(init?.headers).get('Authorization') ?? undefined });
+
+      return route.endsWith('/sync')
+        ? Response.json({ ok: true, a2a_workspace_binding: { id: 7, project_id: 4, workspace } })
+        : Response.json({ ok: true, ...reportedInstance(body.local_agent_id) });
+    });
+    const { runOpenClawA2aControl, loadLocalAgentConfig, buildSyncPayload } = await import('../local-agent.js');
+
+    expect(await runOpenClawA2aControl(true)).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(5);
+    expect(calls.map(({ route }) => route)).toEqual([
+      '/api/local-agent/report', '/api/local-agent/sync', '/api/local-agent/report', '/api/local-agent/commands/ack',
+      '/api/local-agent/sync',
+    ]);
+    expect(calls.every(({ authorization }) => authorization === 'Bearer sk-test-openclaw')).toBe(true);
+    expect(calls[0]!.body).toMatchObject({
+      default_workspace: workspace,
+      workspaces: expect.arrayContaining([{ path: workspace, name: 'runtime', ide_type: 'openclaw', skills: [{ slug: 'local-example', display_name: 'local-example', source: 'local' }] }]),
+    });
+    expect(calls[0]!.body).not.toHaveProperty('a2a_binding_task_id');
+    expect(calls[1]!.body).toMatchObject({ agent_type: 'openclaw', a2a_control: true });
+    expect(calls[2]!.body).toMatchObject({
+      default_workspace: workspace,
+      a2a_binding_task_id: 7,
+      workspaces: expect.arrayContaining([
+        expect.objectContaining({ path: workspace, project_id: 4 }),
+        expect.objectContaining({ path: sibling, project_id: 6 }),
+      ]),
+    });
+    expect(calls[3]!.body).toMatchObject({
+      id: 7, type: 'bind_a2a_workspace', status: 'success', local_agent_id: calls[1]!.body.local_agent_id,
+    });
+    const config = (await loadLocalAgentConfig())!;
+    expect(config.workspaceBindings[workspace]).toMatchObject({ projectId: 4, ideType: 'openclaw' });
+    expect(config.workspaceBindings[checkout]).toBeUndefined();
+    const sync = await buildSyncPayload(config, { tool: 'openclaw', cwd: workspace });
+    expect(sync.workspaces?.map((entry) => entry.path)).toEqual([sibling, workspace]);
+
+    const boundAt = config.workspaceBindings[workspace]?.boundAt;
+    expect(await runOpenClawA2aControl(false)).toBe(true);
+    expect((await loadLocalAgentConfig())?.workspaceBindings[workspace]?.boundAt).toBe(boundAt);
+  });
+
+  it('rejects a competing checkout binding without changing either scope', async () => {
+    const { workspace, checkout } = await setupControl(99);
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ ok: true, a2a_workspace_binding: { id: 7, project_id: 4, workspace } }))
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    const { runOpenClawA2aControl, loadLocalAgentConfig } = await import('../local-agent.js');
+    expect(await runOpenClawA2aControl(false)).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).toMatchObject({
+      id: 7, status: 'failed', error: 'workspace_binding_conflict',
+    });
+    const bindings = (await loadLocalAgentConfig())!.workspaceBindings;
+    expect(bindings[checkout]).toMatchObject({ projectId: 99 });
+    expect(bindings[workspace]).toBeUndefined();
+  });
+
+  it('leaves a binding pending when its report failed and acknowledges the retry', async () => {
+    const { workspace } = await setupControl();
+    const pending = { ok: true, a2a_workspace_binding: { id: 7, project_id: 4, workspace } };
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(pending))
+      .mockResolvedValueOnce(Response.json({ ok: false }, { status: 503 }));
+    const { runOpenClawA2aControl, loadLocalAgentConfig } = await import('../local-agent.js');
+    expect(await runOpenClawA2aControl(false)).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect((await loadLocalAgentConfig())?.workspaceBindings[workspace]).toBeUndefined();
+
+    const sync: Record<string, unknown> = JSON.parse(String(fetch.mock.calls[0]?.[1]?.body));
+    fetch
+      .mockResolvedValueOnce(Response.json(pending))
+      .mockResolvedValueOnce(Response.json(reportedInstance(sync.local_agent_id)))
+      .mockResolvedValueOnce(Response.json({ ok: true }))
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    expect(await runOpenClawA2aControl(false)).toBe(true);
+    expect(fetch.mock.calls[4]?.[0]).toMatch(/\/commands\/ack$/);
+    expect(JSON.parse(String(fetch.mock.calls[4]?.[1]?.body))).toMatchObject({ id: 7, status: 'success' });
+  });
+
+  it('keeps local state unchanged when the tagged report rejects a canceled binding', async () => {
+    const { workspace } = await setupControl();
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ ok: true, a2a_workspace_binding: { id: 7, project_id: 4, workspace } }))
+      .mockResolvedValueOnce(Response.json({ error: 'binding_canceled' }, { status: 409 }));
+    const { runOpenClawA2aControl, loadLocalAgentConfig } = await import('../local-agent.js');
+    expect(await runOpenClawA2aControl(false)).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).toMatchObject({ a2a_binding_task_id: 7 });
+    expect((await loadLocalAgentConfig())?.workspaceBindings[workspace]).toBeUndefined();
+  });
+});
 
 describe('local-agent: buildReportPayload disk scan', () => {
   async function writeSkill(baseDir: string, tool: string, dir: string, name: string, version?: string): Promise<void> {
@@ -184,6 +592,186 @@ describe('local-agent: buildReportPayload disk scan', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it('reports rule files, claudemd prompts and agent hooks with their kinds', async () => {
+    await setupConfig();
+    const manifestDir = path.join(tmpDir, '.teamai', 'local-agent');
+    await fse.writeJson(path.join(manifestDir, 'manifest.json'), {
+      scopes: {
+        user: {
+          skills: {},
+          rules: { 'disk-rule': { slug: 'disk-rule', version: '1.2.0', display_name: 'Disk Rule', installed_at: 'x', tools: ['codebuddy'] } },
+          claudemd: { 'prompt-a': { slug: 'prompt-a', version: '3.0.0', display_name: 'Prompt A', installed_at: 'x', tools: ['codebuddy'] } },
+        },
+      },
+    });
+    await fse.writeJson(path.join(manifestDir, 'agent-hooks.json'), {
+      'hook-a': { tool: 'codebuddy', event: 'PreToolUse', command: 'echo hi' },
+    });
+    await writeRule(tmpDir, 'codebuddy', 'disk-rule');
+    // A leftover file of the same name must not turn a prompt or a hook into a rule.
+    await writeRule(tmpDir, 'codebuddy', 'prompt-a');
+    await writeRule(tmpDir, 'codebuddy', 'hook-a');
+
+    const { buildReportPayload, loadLocalAgentConfig } = await import('../local-agent.js');
+    const config = await loadLocalAgentConfig();
+    const payload = await buildReportPayload(config!, { tool: 'codebuddy' }) as {
+      user_level: { rules?: Array<{ slug: string; rule_type: string; source: string; version?: string }> };
+    };
+
+    expect(payload.user_level.rules).toEqual([
+      { slug: 'disk-rule', version: '1.2.0', display_name: 'Disk Rule', source: 'enterprise', rule_type: 'rule' },
+      { slug: 'hook-a', display_name: 'hook-a', source: 'enterprise', rule_type: 'hook' },
+      { slug: 'prompt-a', version: '3.0.0', display_name: 'Prompt A', source: 'enterprise', rule_type: 'prompt' },
+    ]);
+  });
+
+  it('does not report another tool\'s or another scope\'s rules', async () => {
+    const { execFileSync: gitExecFileSync } = await import('node:child_process');
+    const { realpathSync } = await import('node:fs');
+    const projectDir = path.join(tmpDir, 'project');
+    await fse.ensureDir(projectDir);
+    gitExecFileSync('git', ['init', '-q'], { cwd: projectDir });
+    const projectReal = realpathSync.native(projectDir);
+    await setupConfig(enrolled(projectReal));
+
+    const manifestDir = path.join(tmpDir, '.teamai', 'local-agent');
+    await fse.writeJson(path.join(manifestDir, 'manifest.json'), {
+      scopes: {
+        user: {
+          skills: {},
+          rules: { 'codebuddy-rule': { slug: 'codebuddy-rule', installed_at: 'x', tools: ['codebuddy'] } },
+          claudemd: {
+            'codebuddy-prompt': { slug: 'codebuddy-prompt', installed_at: 'x', tools: ['codebuddy'] },
+            'legacy-prompt': { slug: 'legacy-prompt', installed_at: 'x' },
+          },
+        },
+        [`project:${projectReal}`]: {
+          skills: {},
+          rules: { 'project-rule': { slug: 'project-rule', installed_at: 'x', tools: ['codex'] } },
+          claudemd: { 'project-prompt': { slug: 'project-prompt', installed_at: 'x', tools: ['codex'] } },
+        },
+      },
+    });
+    await fse.writeJson(path.join(manifestDir, 'agent-hooks.json'), {
+      'other-hook': { tool: 'claude', event: 'SessionStart', command: 'echo hi' },
+    });
+
+    const { buildReportPayload, loadLocalAgentConfig } = await import('../local-agent.js');
+    const config = await loadLocalAgentConfig();
+    const payload = await buildReportPayload(config!, { tool: 'codex', cwd: projectDir }) as {
+      user_level: { rules?: Array<{ slug: string }> };
+      workspaces?: Array<{ path: string; rules?: Array<{ slug: string }> }>;
+    };
+
+    // No user-scope entry reached codex: another tool's rule and prompt, a
+    // legacy prompt with no managed block, and another tool's hook.
+    expect(payload.user_level.rules).toBeUndefined();
+    // The project's own entries stay in the workspace, and the user level's
+    // do not leak into it.
+    const workspace = payload.workspaces?.find((w) => w.path === projectReal);
+    expect(workspace?.rules?.map((rule) => rule.slug).sort()).toEqual(['project-prompt', 'project-rule']);
+  });
+
+  it('omits a version neither the manifest nor the hook records', async () => {
+    await setupConfig();
+    const manifestDir = path.join(tmpDir, '.teamai', 'local-agent');
+    await fse.writeJson(path.join(manifestDir, 'manifest.json'), {
+      scopes: {
+        user: {
+          skills: {},
+          rules: { 'unversioned-rule': { slug: 'unversioned-rule', installed_at: 'x', tools: ['codebuddy'] } },
+          claudemd: { 'unversioned-prompt': { slug: 'unversioned-prompt', installed_at: 'x', tools: ['codebuddy'] } },
+        },
+      },
+    });
+    await fse.writeJson(path.join(manifestDir, 'agent-hooks.json'), {
+      'unversioned-hook': { tool: 'codebuddy', event: 'SessionStart', command: 'echo hi' },
+    });
+    await writeRule(tmpDir, 'codebuddy', 'unversioned-rule');
+
+    const { buildReportPayload, loadLocalAgentConfig } = await import('../local-agent.js');
+    const config = await loadLocalAgentConfig();
+    const payload = await buildReportPayload(config!, { tool: 'codebuddy' }) as {
+      user_level: { rules?: Array<{ slug: string; version?: string }> };
+    };
+
+    expect(payload.user_level.rules?.map((rule) => rule.slug)).toEqual([
+      'unversioned-hook',
+      'unversioned-prompt',
+      'unversioned-rule',
+    ]);
+    for (const rule of payload.user_level.rules ?? []) expect(rule.version).toBeUndefined();
+  });
+
+  it('reports OpenClaw skills from each bound workspace and retains the default user inventory', async () => {
+    const defaultWorkspace = path.join(tmpDir, 'default-openclaw');
+    const wsA = path.join(tmpDir, 'workspace-a');
+    const wsB = path.join(tmpDir, 'workspace-b');
+    const nativeConfig = path.join(tmpDir, 'openclaw.json');
+    vi.stubEnv('OPENCLAW_CONFIG_PATH', nativeConfig);
+    try {
+      await fse.writeJson(nativeConfig, { agents: { defaults: { workspace: defaultWorkspace } } });
+      for (const [workspace, slug] of [[defaultWorkspace, 'user-skill'], [wsA, 'alice-skill'], [wsB, 'bob-skill']]) {
+        const skillDir = path.join(workspace, 'skills', slug);
+        await fse.ensureDir(skillDir);
+        await fse.writeFile(path.join(skillDir, 'SKILL.md'), `---\nname: ${slug}\n---\n\n# Skill\n`);
+      }
+      await setupConfig({
+        [wsA]: { projectId: 14, projectName: 'A', boundAt: 'x', ideType: 'openclaw' },
+        [wsB]: { projectId: 26, projectName: 'B', boundAt: 'x', ideType: 'openclaw' },
+      });
+      const { buildReportPayload, loadLocalAgentConfig } = await import('../local-agent.js');
+      const config = await loadLocalAgentConfig();
+      if (!config) throw new Error('expected the local-agent config setupConfig wrote');
+      const payload = await buildReportPayload(config, { tool: 'openclaw', cwd: wsA });
+
+      expect(payload.user_level.skills?.map(({ slug }) => slug)).toEqual(['user-skill']);
+      expect(payload.workspaces?.map(({ path: workspacePath, project_id, skills }) => [workspacePath, project_id, skills?.map(({ slug }) => slug)])).toEqual([
+        [wsA, 14, ['alice-skill']],
+        [wsB, 26, ['bob-skill']],
+      ]);
+
+      await fse.remove(path.join(wsB, 'skills', 'bob-skill'));
+      const afterRemoval = await buildReportPayload(config, { tool: 'openclaw', cwd: wsA });
+
+      expect(afterRemoval.workspaces?.find((workspace) => workspace.path === wsB)?.skills).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('reports the physical workspace of the native OpenClaw default agent', async () => {
+    const repo = path.join(tmpDir, 'git-project');
+    const nativeWorkspace = path.join(repo, 'native-workspace');
+    const alias = path.join(tmpDir, 'alias-workspace');
+    await fse.ensureDir(nativeWorkspace);
+    execFileSync('git', ['init', '-q', repo]);
+    await fse.ensureSymlink(nativeWorkspace, alias, 'junction');
+    await setupConfig({
+      [nativeWorkspace]: { projectId: 41, projectName: 'Native', boundAt: 'x', ideType: 'openclaw' },
+    });
+    const exec = await import('@teamai/shared/exec');
+    const listing = vi.spyOn(exec, 'probeBinary').mockImplementation(async (_binary, args) => {
+      if (args?.[0] !== 'agents') return '';
+
+      return JSON.stringify([{ id: 'main', workspace: repo, isDefault: false }, { id: 'primary', workspace: alias, isDefault: true }]);
+    });
+    const { buildReportPayload, loadLocalAgentConfig } = await import('../local-agent.js');
+    const config = await loadLocalAgentConfig();
+    if (!config) throw new Error('expected local-agent config');
+    const payload = await buildReportPayload(config, { tool: 'openclaw' });
+
+    expect(payload).toHaveProperty('default_workspace', nativeWorkspace);
+    expect(payload.workspaces?.map((workspace) => workspace.path)).toEqual([nativeWorkspace]);
+
+    listing.mockResolvedValue(JSON.stringify([{ id: 'main', workspace: alias }]));
+    expect(await buildReportPayload(config, { tool: 'openclaw' })).toHaveProperty('default_workspace', nativeWorkspace);
+
+    listing.mockResolvedValue(JSON.stringify([{ id: 'main', workspace: alias, isDefault: false }]));
+    expect(await buildReportPayload(config, { tool: 'openclaw' })).toHaveProperty('default_workspace', '');
+    expect(await buildReportPayload(config, { tool: 'hermes' })).not.toHaveProperty('default_workspace');
+  });
 });
 
 describe('local-agent: project MCP report is per-worktree (issue #374 P1-2C)', () => {
@@ -192,7 +780,7 @@ describe('local-agent: project MCP report is per-worktree (issue #374 P1-2C)', (
     const { realpathSync } = await import('node:fs');
     const { managedMcpWorkspaceId } = await import('../types.js');
 
-    // Real git repo + linked worktree → same projectAnchor → same partition.
+    // Real git repo + linked worktree → same repoAnchor → same partition.
     const repo = realpathSync.native(await fse.mkdtemp(path.join(os.tmpdir(), 'teamai-la-wt-')));
     const git = (cwd: string, ...a: string[]) => gitExecFileSync('git', a, { cwd, stdio: 'pipe' });
     git(repo, 'init', '-q');
@@ -328,7 +916,7 @@ describe('local-agent: bindCurrentProject --skip', () => {
     expect(binding.projectId).toBe(0);
     expect(binding.projectName).toBe('__skipped__');
     expect(binding.boundAt).toBeTruthy();
-    const { log } = await import('../utils/logger.js');
+    const { log } = await import('@teamai/shared/log');
     expect(vi.mocked(log.info).mock.calls.map((call) => call.join(' ')).join('\n'))
       .toContain('Skipped binding; this workspace will not be prompted again.');
   });
@@ -354,7 +942,7 @@ describe('local-agent: bindCurrentProject --skip', () => {
     const realMain = fse.realpathSync(mainDir);
     const realWt = fse.realpathSync(worktreeDir);
     // The skip decision is recorded on BOTH the main checkout (the shared
-    // projectAnchor — so sibling worktrees inherit it) and this worktree.
+    // repoAnchor — so sibling worktrees inherit it) and this worktree.
     expect(config.workspaceBindings[realMain]?.projectName).toBe('__skipped__');
     expect(config.workspaceBindings[realWt]?.projectName).toBe('__skipped__');
   });
@@ -447,15 +1035,15 @@ describe('local-agent: per-workspace enrollment', () => {
     Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
 
     const { bindCurrentProject } = await import('../local-agent.js');
-    const { log } = await import('../utils/logger.js');
+    const { log } = await import('@teamai/shared/log');
     vi.mocked(log.info).mockClear();
     await bindCurrentProject({ cwd: projectDir });
 
     const output = vi.mocked(log.info).mock.calls.map((call) => call.join(' ')).join('\n');
-    expect(output).toContain('可用项目:');
+    expect(output).toContain('Available projects:');
     expect(output).toContain('alpha');
     expect(output).toContain('[id=100]');
-    expect(output).toContain('未绑定项目');
+    expect(output).toContain('No project bound.');
   });
 
   it('reports a skipped workspace with project_id 0 and prompts no more', async () => {
@@ -572,11 +1160,11 @@ describe('local-agent: emitBindingHint via reportAndSyncLocalAgent', () => {
 
     const parsed = JSON.parse(output.trim().split('\n').find((l) => l.includes('hookSpecificOutput'))!);
     const ctx = parsed.hookSpecificOutput.additionalContext;
-    expect(ctx).toContain('[ClawPro项目 绑定提示]');
-    expect(ctx).toContain('当前工作区未绑定ClawPro项目');
-    expect(ctx).toContain('绑定到「alpha」项目');
-    expect(ctx).toContain('绑定到「beta」项目');
-    expect(ctx).toContain('不绑定，以后也不再提示');
+    expect(ctx).toContain('[ClawPro project binding]');
+    expect(ctx).toContain('This workspace is not bound to a ClawPro project.');
+    expect(ctx).toContain('Bind to the "alpha" project');
+    expect(ctx).toContain('Bind to the "beta" project');
+    expect(ctx).toContain('Do not bind, and do not ask again');
     expect(ctx).toContain('teamai bind-project --project-id 100');
     expect(ctx).toContain('teamai bind-project --project-id 200');
     expect(ctx).toContain('teamai bind-project --skip');
@@ -620,7 +1208,7 @@ describe('local-agent: emitBindingHint via reportAndSyncLocalAgent', () => {
         process.stdout.write = origWrite;
       }
 
-      expect(stdoutChunks.join('')).not.toContain('ClawPro项目 绑定提示');
+      expect(stdoutChunks.join('')).not.toContain('ClawPro project binding');
       // The gate short-circuits before fetchUserProjects, so /projects/mine is never hit.
       expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/projects/mine'))).toBe(false);
     },
@@ -770,7 +1358,7 @@ describe('local-agent: emitBindingHint via reportAndSyncLocalAgent', () => {
 
     const output = stdoutChunks.join('');
     expect(output).not.toContain('hookSpecificOutput');
-    expect(output).not.toContain('ClawPro项目 绑定提示');
+    expect(output).not.toContain('ClawPro project binding');
   });
 
   it('emits hint only once per sessionId', async () => {
@@ -808,13 +1396,13 @@ describe('local-agent: emitBindingHint via reportAndSyncLocalAgent', () => {
       // First call — should emit hint
       await reportAndSyncLocalAgent({ cwd: projectDir, tool: 'codebuddy', event: makeEvent() });
       const firstOutput = allOutput.join('');
-      expect(firstOutput).toContain('ClawPro项目 绑定提示');
+      expect(firstOutput).toContain('ClawPro project binding');
 
       // Second call with same sessionId — should NOT emit hint
       allOutput.length = 0;
       await reportAndSyncLocalAgent({ cwd: projectDir, tool: 'codebuddy', event: makeEvent() });
       const secondOutput = allOutput.join('');
-      expect(secondOutput).not.toContain('ClawPro项目 绑定提示');
+      expect(secondOutput).not.toContain('ClawPro project binding');
     } finally {
       process.stdout.write = origWrite;
     }
@@ -857,17 +1445,17 @@ describe('local-agent: emitBindingHint via reportAndSyncLocalAgent', () => {
     try {
       const { reportAndSyncLocalAgent } = await import('../local-agent.js');
       await reportAndSyncLocalAgent({ cwd: projectDir, tool: 'codebuddy', event: makeEvent() });
-      expect(stdoutChunks.join('')).toContain('ClawPro项目 绑定提示');
+      expect(stdoutChunks.join('')).toContain('ClawPro project binding');
 
       stdoutChunks.length = 0;
       await reportAndSyncLocalAgent({ cwd: projectDir, tool: 'codebuddy', event: makeEvent() });
-      expect(stdoutChunks.join('')).not.toContain('ClawPro项目 绑定提示');
+      expect(stdoutChunks.join('')).not.toContain('ClawPro project binding');
 
       // TTL expired → the next chat is prompted again.
       stdoutChunks.length = 0;
       await fse.writeFile(marker, String(Date.now() - 11 * 60 * 1000));
       await reportAndSyncLocalAgent({ cwd: projectDir, tool: 'codebuddy', event: makeEvent() });
-      expect(stdoutChunks.join('')).toContain('ClawPro项目 绑定提示');
+      expect(stdoutChunks.join('')).toContain('ClawPro project binding');
     } finally {
       process.stdout.write = origWrite;
       await fse.remove(marker);
@@ -931,7 +1519,7 @@ describe('local-agent: emitBindingHint via reportAndSyncLocalAgent', () => {
     // Assertion 3: additionalContext carries the unbound-workspace hint keywords.
     const parsed = JSON.parse(output.trim().split('\n').find((l) => l.includes('hookSpecificOutput'))!);
     const ctx = parsed.hookSpecificOutput.additionalContext as string;
-    expect(ctx).toContain('当前工作区尚未绑定项目');
+    expect(ctx).toContain('This workspace is not bound to a project');
     expect(ctx).toContain('teamai bind-project');
   });
 });
@@ -1123,6 +1711,66 @@ describe('local-agent: one access token per agent', () => {
     expect((await fse.readFile(path.join(tmpDir, '.teamai', 'token'), 'utf8')).trim()).toBe('sk-old');
   });
 
+  it.each(['init', 'source add-http'] as const)('uses the supplied token on %s with replace-token without probing old credentials', async (entry) => {
+    const workspace = path.join(tmpDir, 'workspace');
+    await fse.ensureDir(workspace);
+    const bindings = { [workspace]: { projectId: 42, projectName: 'Project', boundAt: 'x', ideType: 'codebuddy' } };
+    await setupConfig(bindings);
+    const stored = await fse.readJson(configFile());
+    stored.token = 'hk-shared';
+    stored.agentTokens = { codebuddy: 'sk-old', claude: 'sk-claude' };
+    await fse.writeJson(configFile(), stored);
+    const calls = backend(['sk-old', 'sk-claude', 'hk-shared']);
+
+    if (entry === 'init') {
+      const { init: initCommand } = await import('../init.js');
+      await initCommand({
+        http: ENDPOINT, token: 'sk-new', agent: ['codebuddy'],
+        scope: 'user', force: true, replaceToken: true,
+      });
+    } else {
+      const { sourceAddHttp } = await import('../source.js');
+      await sourceAddHttp(ENDPOINT, { token: 'sk-new', agent: 'codebuddy', replaceToken: true });
+    }
+
+    const after = await fse.readJson(configFile());
+    expect(after.agentTokens).toEqual({ codebuddy: 'sk-new', claude: 'sk-claude' });
+    expect(after.token).toBe('hk-shared');
+    expect(after.workspaceBindings).toEqual(bindings);
+    expect((await fse.readFile(path.join(tmpDir, '.teamai', 'token'), 'utf8')).trim()).toBe('sk-new');
+    expect(calls.filter((call) => ['sk-old', 'sk-claude', 'hk-shared'].includes(call.token))).toEqual([]);
+
+    const reportCalls = backend(['sk-new', 'sk-claude']);
+    const { reportAndSyncLocalAgent } = await import('../local-agent.js');
+    await reportAndSyncLocalAgent({ cwd: workspace, tool: 'codebuddy', status: 'running' });
+    expect(reportCalls.filter((call) => call.route.endsWith('/report')).map((call) => call.token)).toEqual(['sk-new']);
+  });
+
+  it.each([undefined, '  '])('refuses a replacement with no token before changing config: %j', async (token) => {
+    backend([]);
+    await init('codebuddy', 'sk-old');
+    const before = await fse.readFile(configFile(), 'utf8');
+    const tokenPath = path.join(tmpDir, '.teamai', 'token');
+    const beforeToken = await fse.readFile(tokenPath, 'utf8');
+    const { initLocalAgentHttp } = await import('../local-agent.js');
+
+    await expect(initLocalAgentHttp({ endpoint: ENDPOINT, force: true, replaceToken: true, token }))
+      .rejects.toThrow('--replace-token');
+
+    expect(await fse.readFile(configFile(), 'utf8')).toBe(before);
+    expect(await fse.readFile(tokenPath, 'utf8')).toBe(beforeToken);
+  });
+
+  it('replaces the only agent\'s token without --agent', async () => {
+    backend([]);
+    await init('codebuddy', 'sk-old');
+    const { initLocalAgentHttp } = await import('../local-agent.js');
+
+    await initLocalAgentHttp({ endpoint: ENDPOINT, force: true, replaceToken: true, token: 'sk-new' });
+
+    expect((await fse.readJson(configFile())).agentTokens).toEqual({ codebuddy: 'sk-new' });
+  });
+
   it('replaces an agent\'s token the backend rejects', async () => {
     backend([]);
     await init('codebuddy', 'sk-old');
@@ -1305,7 +1953,7 @@ describe('local-agent: one access token per agent', () => {
     const stored = await fse.readJson(configFile());
     await fse.writeJson(configFile(), { ...stored, token: 'sk-dead', agentTokens: { codebuddy: 'sk-cb' } });
     const calls = backend(['sk-cb', 'sk-new']);
-    const { log } = await import('../utils/logger.js');
+    const { log } = await import('@teamai/shared/log');
     vi.mocked(log.warn).mockClear();
     const { initLocalAgentHttp } = await import('../local-agent.js');
 
@@ -1370,6 +2018,57 @@ describe('local-agent: one access token per agent', () => {
       if (envKey === undefined) delete process.env.TEAMAI_API_KEY;
       else process.env.TEAMAI_API_KEY = envKey;
     }
+  });
+});
+
+describe('HTTP endpoint validation', () => {
+  const BAD = ['not-a-url', 'ftp://example.com/api', 'file:///tmp/team'];
+  const ENDPOINT = 'https://test.example.com/api';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.exitCode = undefined;
+  });
+
+  afterEach(() => {
+    process.exitCode = undefined;
+  });
+
+  it.each(BAD)('initLocalAgentHttp rejects %s', async (endpoint) => {
+    const { initLocalAgentHttp } = await import('../local-agent.js');
+
+    await expect(initLocalAgentHttp({ endpoint, token: 'sk-x', force: true }))
+      .rejects.toThrow('Endpoint must be an http(s) URL');
+  });
+
+  it('initLocalAgentHttp still accepts an http(s) endpoint', async () => {
+    const { initLocalAgentHttp } = await import('../local-agent.js');
+
+    await initLocalAgentHttp({ endpoint: ENDPOINT, token: 'sk-x', force: true });
+
+    expect((await fse.readJson(path.join(tmpDir, '.teamai', 'local-agent', 'config.json'))).endpoint).toBe(ENDPOINT);
+  });
+
+  it.each(BAD)('init --http refuses %s before writing anything', async (endpoint) => {
+    const { init } = await import('../init.js');
+    const { log } = await import('@teamai/shared/log');
+
+    await init({ http: endpoint, token: 'sk-x', scope: 'user', force: true });
+
+    expect(process.exitCode).toBe(1);
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('Endpoint must be an http(s) URL'));
+    expect(fse.existsSync(path.join(tmpDir, '.teamai', 'config.yaml'))).toBe(false);
+  });
+
+  it.each(BAD)('source add-http refuses %s', async (endpoint) => {
+    const { sourceAddHttp } = await import('../source.js');
+    const { log } = await import('@teamai/shared/log');
+
+    await sourceAddHttp(endpoint, { token: 'sk-x' });
+
+    expect(process.exitCode).toBe(1);
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('Endpoint must be an http(s) URL'));
+    expect(fse.existsSync(path.join(tmpDir, '.teamai', 'local-agent', 'config.json'))).toBe(false);
   });
 });
 
@@ -2068,7 +2767,7 @@ describe('local-agent: CloudStudio sandbox suppression', () => {
     const output = stdoutChunks.join('');
     // Binding hint must still be injected via stdout even inside the sandbox.
     expect(output).toContain('hookSpecificOutput');
-    expect(output).toContain('绑定到「alpha」项目');
+    expect(JSON.parse(output.trim()).hookSpecificOutput.additionalContext).toContain('Bind to the "alpha" project');
     // But the HTTP report must be skipped; sync still runs, function returns true.
     expect(reportCalled).toBe(false);
     expect(result).toBe(true);
@@ -2352,7 +3051,7 @@ describe('local-agent: cmds[] migration', () => {
     const workspace = path.join(tmpDir, 'openclaw-workspace');
     const configFile = path.join(tmpDir, '.openclaw', 'openclaw.json');
     await fse.ensureDir(workspace);
-    await fse.outputFile(configFile, '{ agents: { defaults: { workspace: "/elsewhere" } } }');
+    await fse.outputFile(configFile, '{ agents: { defaults: { workspace: "/elsewhere" ');
     vi.stubEnv('OPENCLAW_CONFIG_PATH', configFile);
     vi.stubEnv('OPENCLAW_WORKSPACE_DIR', workspace);
 
@@ -2585,7 +3284,7 @@ describe('local-agent: cmds[] migration', () => {
       await removeLocalAgentHttp();
       expect(process.exitCode).toBe(1);
       expect(await fse.readFile(configPath, 'utf8')).toBe(before);
-      const { log } = await import('../utils/logger.js');
+      const { log } = await import('@teamai/shared/log');
       expect(log.error).toHaveBeenCalledWith(expect.stringContaining('nothing was removed'));
     } finally {
       process.exitCode = exitCode;
@@ -3161,6 +3860,21 @@ describe('local-agent: cmds[] migration', () => {
     const a3 = await runResponse({ cmds: [cmd29] }, undefined, 'cursor');
     expect(a3.find((a) => a.id === 29)?.status).toBe('failed');
     expect(String(a3.find((a) => a.id === 29)?.error)).toMatch(/unsupported tool/i);
+
+    const victimDir = path.join(tmpDir, 'victim-dir');
+    await fse.ensureDir(victimDir);
+    const a4 = await runResponse({
+      cmds: [
+        { id: 32, type: 'install_hook_rule', handle_type: 'hook', slug: '../../victim-dir', event: 'SessionStart', cmd: 'echo x', scope: 'user' },
+        { id: 33, type: 'uninstall_hook_rule', handle_type: 'hook', slug: '../../victim-dir', scope: 'user' },
+        { id: 34, type: 'install_hook_rule', handle_type: 'hook', slug: '.', event: 'SessionStart', cmd: 'echo x', scope: 'user' },
+      ],
+    }, undefined, 'openclaw');
+    for (const id of [32, 33, 34]) {
+      expect(a4.find((a) => a.id === id)?.status).toBe('failed');
+      expect(String(a4.find((a) => a.id === id)?.error)).toMatch(/invalid resource name/i);
+    }
+    expect(await fse.pathExists(victimDir)).toBe(true);
   });
 
   it('rejects install_hook_rule when TEAMAI_DISABLE_REMOTE_CMD=1', async () => {
@@ -3496,7 +4210,7 @@ describe('local-agent: project prompts reach every installed tool (#945)', () =>
 
   it('fails an OpenCode project prompt whose config teamai cannot list it in', async () => {
     const { ack } = await installProjectPrompt('opencode', ['.opencode/skills'], {
-      files: { '.opencode/opencode.json': '{\n  // my settings\n  "instructions": []\n}\n' },
+      files: { '.opencode/opencode.json': '{\n  "instructions": [\n' },
     });
 
     expect(ack?.status).toBe('failed');
@@ -3818,7 +4532,7 @@ describe('local-agent: project installs stay out of git, and a member\'s file st
     fs.chmodSync(rules, 0o555);
     process.exitCode = undefined;
     const { removeLocalAgentHttp } = await import('../local-agent.js');
-    const { log } = await import('../utils/logger.js');
+    const { log } = await import('@teamai/shared/log');
     (log.warn as ReturnType<typeof vi.fn>).mockClear();
     try {
       await removeLocalAgentHttp();

@@ -1,12 +1,14 @@
-import { chmod, readFile, stat } from 'node:fs/promises';
+import { chmod } from 'node:fs/promises';
+import { openRegularFile } from '@teamai/shared/regular-file';
 import path from 'node:path';
-import { parseYaml } from './utils/yaml.js';
+import { parseYaml } from '@teamai/shared/yaml';
+import { mergeEnvFile, mergeTeamConfig } from './utils/yaml.js';
 import { z } from 'zod';
 import { autoDetectInit, loadStateForScope, saveStateForScope } from './config.js';
 import { assertNotReadOnly } from './read-only.js';
 import {
-  createGit, pullRepo, pushRepoBranch, checkoutMaster, generateBranchName, unusedBranchName,
-  resetToCleanMaster, isDedicatedRepoRoot, getDefaultBranch, getFileContentAtRev, getHeadCommit, hashObject,
+  createGit, pullRepo, pushRepoBranch, checkoutMaster, unusedBranchName,
+  resetToCleanMaster, isDedicatedRepoRoot, getDefaultBranch, getFileContentAtRev, getHeadCommit, hashObject, prepareExplicitBranch, readFileAtRev,
 } from './utils/git.js';
 import { reconcilePlacementRecords, dropClosedPendingPushes,
   findPendingForItem, isRecordedItem, partiallySelectedEntries, pendingNamespaceFor, planPushGroups, recordedNamespace,
@@ -14,16 +16,24 @@ import { reconcilePlacementRecords, dropClosedPendingPushes,
 } from './utils/pending-push.js';
 import { syncTeamUpdatesToLocal } from './utils/pre-push-sync.js';
 import { getProvider } from './providers/index.js';
-import { log, spinner } from './utils/logger.js';
-import { getUserHome } from './utils/home.js';
+import { log, spinner } from '@teamai/shared/log';
+import { getUserHome } from '@teamai/shared/home';
 import { getHandler } from './resources/index.js';
+// Imported from the module that defines the class, not from the barrel: tests
+// that mock `resources/index.js` provide `getHandler` only, and reading
+// `RepoResourceHandler` off that mock threw "no export is defined" instead of
+// falling back to the layout default.
+import { RepoResourceHandler } from './resources/repo-resource.js';
 import { createSkillPushItem, scanTeamRepoNamespaces } from './resources/skills.js';
 import { AgentsHandler } from './resources/agents.js';
 import { deliversEveryNamespace, resolveResourceNamespaces } from './resource-namespaces.js';
 import type {
-  GlobalOptions, PendingPushItem, ResourceItem, ResourceType, LocalConfig, TeamaiConfig, State,
+  GlobalOptions, PendingPush, PendingPushItem, ResourceItem, ResourceType, LocalConfig, TeamaiConfig, State,
 } from './types.js';
-import { getDataHome, SELF_KNOWLEDGE_SCAN_KEY, SYNC_LOCK_FILENAME } from './types.js';
+import { getDataHome, isSelfMode, SELF_KNOWLEDGE_SCAN_KEY, SYNC_LOCK_FILENAME } from './types.js';
+import { FOLDER_MARKERS, holdsMarker } from './folder-markers.js';
+import { folderPlacesOf } from './resources/resolver.js';
+import { SCORER_MARKER } from './scorers/folder.js';
 import { acquireLock, releaseLock } from './update.js';
 import { assertSafeResourceName, resolveReal } from './utils/path-safety.js';
 import { loadRolesManifest, resolveRoleResourceNamespaces, roleNamespaceEntries, RolesManifestNotFoundError, type ResourceNamespaces } from './roles.js';
@@ -34,7 +44,8 @@ import {
   resolveProjectNamespace, resolveRoleNamespace, rootSegmentsFor, skillNamespacePath, withNamespace, type PlaceableType,
 } from './push-namespaces.js';
 import { askQuestion, askSelection, isInteractive } from './utils/prompt.js';
-import { pathExists, pruneEmptyDirs, readFileSafe, writeFile } from './utils/fs.js';
+import { listDirs, pathExists, pruneEmptyDirs, readFileSafe, writeFile } from './utils/fs.js';
+import { gitAnswer, git as gitAt, unansweredGit } from './workflow/worktree.js';
 import { brokenTeamProfileFiles } from './models/profile.js';
 
 /**
@@ -248,6 +259,32 @@ type NewResourceDestination =
   | { kind: 'invalid-selection'; message: string };
 
 /**
+ * The repo directories a type's namespace directories live under. Most types sit
+ * at `<repo>/<type>`, but a handler may put them elsewhere: wiki keeps its
+ * namespaces under `teamwiki/evidence/code`, so listing `<repo>/wiki` found
+ * nothing and `--role Frontend` then created `…/Frontend/` beside the existing
+ * `…/FRONTEND/` that pull reads.
+ */
+async function namespaceRootsOf(localConfig: LocalConfig, type: PlaceableType): Promise<string[]> {
+  const handler = getHandler(type);
+
+  // A repo-backed type carries its own layout: `wiki` keeps namespaces under
+  // `teamwiki/evidence/code`, and a repo chooses between `claudemd/` and
+  // `agentsmd/`. Every other type sits at `<repo>/<type>`.
+  if (handler instanceof RepoResourceHandler) return handler.dirsIn(localConfig.repo.localPath);
+
+  return [type];
+}
+
+/** Every namespace directory of `type` the team repo holds. */
+async function namespaceDirsOf(localConfig: LocalConfig, type: PlaceableType): Promise<string[]> {
+  const roots = await namespaceRootsOf(localConfig, type);
+  const listed = await Promise.all(roots.map((root) => listDirs(path.join(localConfig.repo.localPath, root))));
+
+  return [...new Set(listed.flat())];
+}
+
+/**
  * Decide the namespace for the new root-level resources of one type.
  *
  * Every axis answers this the same way — that consistency is the fix for #649 —
@@ -265,7 +302,9 @@ async function resolveNamespaceForNew(
 
   const flagged = options.project && projectsManifest
     ? resolveProjectNamespace(projectsManifest, options.project, type)
-    : options.role ? resolveRoleNamespace(roleNamespaces, options.role, type) : null;
+    : options.role
+      ? resolveRoleNamespace(roleNamespaces, options.role, type, await namespaceDirsOf(localConfig, type))
+      : null;
 
   if (flagged) {
     return flagged.ok
@@ -400,7 +439,7 @@ async function createPrWithFallback(
   branchName: string,
   title: string,
   description: string,
-  opts: { spawnTimeoutMs?: number } = {},
+  opts: { spawnTimeoutMs?: number; reuseExisting?: boolean } = {},
 ): Promise<string | null> {
   // A member's `init --provider` choice outranks the team's provider (#789).
   const provider = getProvider(localConfig.provider ?? teamConfig.provider);
@@ -418,9 +457,22 @@ async function createPrWithFallback(
     }
 
     const targetBranch = await getDefaultBranch(localConfig.repo.localPath);
+    const repo = `${repoInfo.owner}/${repoInfo.repo}`;
+
+    if (opts.reuseExisting && provider.pullRequests) {
+      const existing = await provider.pullRequests.findOpen({
+        repo, source: branchName, target: targetBranch, timeoutMs: 5000,
+      }).catch(() => undefined);
+
+      if (existing) {
+        mrSpin.succeed(`Existing PR updated: ${existing}`);
+
+        return existing;
+      }
+    }
 
     const prUrl = await provider.createPullRequest({
-      repo: `${repoInfo.owner}/${repoInfo.repo}`,
+      repo,
       source: branchName,
       target: targetBranch,
       title,
@@ -460,7 +512,46 @@ async function createPrWithFallback(
   }
 }
 
-export { createPrWithFallback };
+/**
+ * Whether `createPrWithFallback` had a pull/merge request it could open.
+ *
+ * Two things decide it. The provider must open them: generic git reaches only
+ * the transport and refuses `createPullRequest`, so the fallback answers null
+ * on every push there — by configuration, not by failure. `pullRequests` does
+ * not answer this: it marks how delivery finds the request of a branch before
+ * it opens one, so a provider that cannot list them leaves it null while still
+ * creating them, which `cnb` does. And a repo must come out of the same two
+ * inputs the fallback parses, the team's `repo` and then the checkout's remote:
+ * a filesystem path or a host no provider knows names none, so no pull request
+ * was ever open to fail.
+ *
+ * Called only after `createPrWithFallback`, which resolves the same provider
+ * and parses the same two inputs first.
+ */
+function providerOpensPullRequests(
+  teamConfig: { repo: string; provider?: string },
+  localConfig: { repo: { remote: string }; provider?: string },
+): boolean {
+  const provider = getProvider(localConfig.provider ?? teamConfig.provider);
+
+  if (provider.name === 'git') return false;
+
+  for (const input of [teamConfig.repo, localConfig.repo.remote]) {
+    if (!input?.trim()) continue;
+
+    try {
+      provider.parseRepoInput(input);
+
+      return true;
+    } catch {
+      // The next input is the one the fallback parses next.
+    }
+  }
+
+  return false;
+}
+
+export { createPrWithFallback, providerOpensPullRequests };
 
 type PushRepoStatus = {
   conflicted?: string[];
@@ -521,9 +612,15 @@ async function hasGitModeChange(
 /** A file's bytes and permission bits, or null when it cannot be read. */
 async function readFileSnapshot(filePath: string): Promise<{ content: Buffer; mode: number } | null> {
   try {
-    const [content, stats] = await Promise.all([readFile(filePath), stat(filePath)]);
+    const handle = await openRegularFile(filePath);
 
-    return { content, mode: stats.mode & 0o777 };
+    try {
+      const [content, stats] = await Promise.all([handle.readFile(), handle.stat()]);
+
+      return { content, mode: stats.mode & 0o777 };
+    } finally {
+      await handle.close();
+    }
   } catch {
     return null;
   }
@@ -582,6 +679,9 @@ type PushGroupOutcome = 'pushed' | 'nochange' | 'pr-failed' | 'failed';
  * proposed path alone misses that.
  */
 function collisionPaths(type: PlaceableType, placedAt: string): string[] {
+  // A scorer is `<name>.md` or the folder `<name>/`, and pull refuses a place that holds both.
+  if (type === 'scorers') return [placedAt, placedAt.endsWith('.md') ? placedAt.slice(0, -'.md'.length) : `${placedAt}.md`];
+
   if (type !== 'agents') return [placedAt];
   const stem = placedAt.replace(/\.(yaml|md)$/, '');
 
@@ -596,7 +696,94 @@ type PushItem = ResourceItem & {
   deliveredBlob?: string;
   /** The path the item was scanned at, before placement moved it into a namespace. */
   prePlacementPath?: string;
+  /** A file of a scorer folder: its path in the folder. The folder, `scorers/[<ns>/]<name>`, is the resource push places. */
+  pathInScorerFolder?: string;
 };
+
+/** The path of the resource `item` is part of: a scorer folder's for one of its files, else the item's own. */
+function resourcePathOf(item: PushItem): string {
+  return item.pathInScorerFolder === undefined ? item.relativePath : item.relativePath.slice(0, -(item.pathInScorerFolder.length + 1));
+}
+
+/** The source of the resource `item` is part of: a scorer folder's directory for one of its files, else the item's own. */
+function resourceSourceOf(item: PushItem): string {
+  const inFolder = item.pathInScorerFolder;
+
+  return inFolder === undefined ? item.sourcePath : path.resolve(item.sourcePath, ...inFolder.split('/').map(() => '..'));
+}
+
+/** {@link isAtSharedRoot} for the resource `item` is part of, so a scorer folder's files are judged as their folder. */
+function isResourceAtSharedRoot(item: PushItem): boolean {
+  return isAtSharedRoot({ ...item, relativePath: resourcePathOf(item) });
+}
+
+/** The namespace `entry` recorded for the resource `item` is part of. */
+function pendingResourceNamespace(entry: PendingPush, item: PushItem): string | undefined {
+  if (item.pathInScorerFolder === undefined) return pendingNamespaceFor(entry, item);
+  const recorded = entry.items.find((candidate) => isRecordedItem(candidate, item));
+
+  return recorded && recordedResourceNamespace(recorded, item);
+}
+
+/** The namespace `recorded`, the record of `item`, sends the resource `item` is part of to. */
+function recordedResourceNamespace(recorded: PendingPushItem, item: PushItem): string | undefined {
+  const inFolder = item.pathInScorerFolder;
+
+  return recordedNamespace(inFolder === undefined ? recorded : { ...recorded, relativePath: recorded.relativePath.slice(0, -(inFolder.length + 1)) });
+}
+
+/** Whether `selected` holds some but not all of a scorer folder's `listed` files, which it reports: a folder goes out whole. */
+function selectsPartOfScorerFolder(listed: readonly PushItem[], selected: readonly PushItem[]): boolean {
+  const folders = new Map<string, PushItem[]>();
+
+  for (const item of listed) {
+    if (item.pathInScorerFolder === undefined) continue;
+    const folder = resourcePathOf(item);
+    folders.set(folder, [...folders.get(folder) ?? [], item]);
+  }
+
+  let isPartial = false;
+
+  for (const [folder, files] of folders) {
+    const chosen = files.filter((file) => selected.includes(file)).length;
+
+    if (chosen === 0 || chosen === files.length) continue;
+    log.error(`[scorers] ${folder}/ is one scorer folder, so its files go out together: select all of ${files.map((file) => file.name).join(', ')}, or none of them.`);
+    isPartial = true;
+  }
+
+  if (isPartial) process.exitCode = 2;
+
+  return isPartial;
+}
+
+/**
+ * Marks each scanned file of a scorer folder with its path in the folder and gives it the folder's status: the folder
+ * is new only when its SCORER.md is, so a file added to a team folder is an edit of that scorer, which keeps its place.
+ */
+async function markScorerFolderFiles(items: readonly PushItem[]): Promise<void> {
+  const folders = new Map<string, PushItem[]>();
+
+  for (const item of items) {
+    if (item.type !== 'scorers') continue;
+    const scorersDir = path.resolve(item.sourcePath, ...item.name.split('/').map(() => '..'));
+
+    for (const place of folderPlacesOf(item.name)) {
+      const dir = path.join(scorersDir, ...place.split('/'));
+
+      if (!await holdsMarker(dir, SCORER_MARKER)) continue;
+      item.pathInScorerFolder = item.name.slice(place.length + 1);
+      folders.set(dir, [...folders.get(dir) ?? [], item]);
+      break;
+    }
+  }
+
+  for (const files of folders.values()) {
+    const status = files.some((file) => file.pathInScorerFolder === SCORER_MARKER && file.status === 'new') ? 'new' : 'modified';
+
+    for (const file of files) file.status = status;
+  }
+}
 
 /** The team-relative path `pushItem` retired while writing `item`, if any. */
 function supersededPathOf(item: ResourceItem): string | undefined {
@@ -632,7 +819,7 @@ function reuseRecordedDestinations(groups: PushGroup[]): Set<ResourceItem> {
 
     for (const item of group.items) {
       if (item.status !== 'new' || !isPlaceableType(item.type)) continue;
-      const ns = pendingNamespaceFor(group.reuse, item);
+      const ns = pendingResourceNamespace(group.reuse, item);
       settled.add(item);
 
       if (item.type === 'skills') {
@@ -641,7 +828,7 @@ function reuseRecordedDestinations(groups: PushGroup[]): Set<ResourceItem> {
         rememberPrePlacementPath(item);
         item.namespace = ns;
         item.relativePath = ns ? skillNamespacePath(ns, item.name) : `skills/${item.name}`;
-      } else if (ns && isAtSharedRoot(item)) {
+      } else if (ns && isResourceAtSharedRoot(item)) {
         // A rule or agent carries its own path from the scanner, and that path
         // is authoritative when it already names a namespace (#654).
         rememberPrePlacementPath(item);
@@ -693,7 +880,7 @@ async function placeNewResources(args: {
 
   for (const type of PLACEABLE_TYPES) {
     const newAtRoot = items.filter(
-      (i) => i.type === type && i.status === 'new' && !i.namespace && isAtSharedRoot(i) && !settled.has(i),
+      (i) => i.type === type && i.status === 'new' && !i.namespace && isResourceAtSharedRoot(i) && !settled.has(i),
     );
 
     if (newAtRoot.length === 0) continue;
@@ -732,8 +919,8 @@ async function placeNewResources(args: {
         // saying out loud, so it is never the result of a silent fallback.
         for (const item of newAtRoot) {
           if (options.shared) {
-            const taken = await Promise.all(collisionPaths(type, item.relativePath).map(async candidate =>
-              path.resolve(localConfig.repo.localPath, candidate) !== path.resolve(item.sourcePath)
+            const taken = await Promise.all(collisionPaths(type, resourcePathOf(item)).map(async candidate =>
+              path.resolve(localConfig.repo.localPath, candidate) !== path.resolve(resourceSourceOf(item))
                 && await pathExists(path.join(localConfig.repo.localPath, candidate)) ? candidate : null));
 
             if (taken.some(Boolean)) {
@@ -751,13 +938,14 @@ async function placeNewResources(args: {
       case 'namespace':
         for (const item of newAtRoot) {
           const placedAt = withNamespace(item.relativePath, destination.namespace, rootSegmentsFor(type));
+          const placedResource = withNamespace(resourcePathOf(item), destination.namespace, rootSegmentsFor(type));
           // This resource is NEW here, so nothing of ours is at that path yet.
           // Anything already there is somebody else's, and `pushItem` writes
           // rather than merges: placing on top of it would replace their work
           // with ours, silently, in a run they never reviewed.
           let taken: string | undefined;
 
-          for (const candidate of collisionPaths(type, placedAt)) {
+          for (const candidate of collisionPaths(type, placedResource)) {
             if (await pathExists(path.join(localConfig.repo.localPath, candidate))) {
               taken = candidate;
               break;
@@ -768,7 +956,7 @@ async function placeNewResources(args: {
             log.error(
               `[${type}] ${item.name} cannot be placed: ${taken} already exists in the team repo, `
               + `and this is a new ${type.slice(0, -1)}, so pushing it there would `
-              + (taken === placedAt ? 'overwrite that copy. ' : 'leave two copies of the same agent. ')
+              + (taken === placedResource ? 'overwrite that copy. ' : `leave two copies of the same ${type.slice(0, -1)}. `)
               + 'Pull and edit the existing one, rename yours, or pass --role <ns> to choose another namespace.',
             );
             process.exitCode = 2;
@@ -825,6 +1013,11 @@ async function pushGroup(args: {
   let workingTreeDirtied = false;
 
   try {
+    // Check the explicit destination out before copying the resources: a
+    // checkout afterwards would collide with a version the branch already
+    // holds, and with the payload already written onto the default branch.
+    if (branch && !reuse) await prepareExplicitBranch(localConfig.repo.localPath, branch);
+
     for (const item of items) {
       const handler = getHandler(item.type);
       await handler.pushItem(item, teamConfig, localConfig);
@@ -881,12 +1074,20 @@ async function pushGroup(args: {
 
     const base = headCommit ?? undefined;
 
+    // An explicit --branch names the destination only for a group with no open
+    // PR to reuse; a reuse group keeps its recorded branch.
+    const pushOptions = reuse
+      ? { reuseBranch: true }
+      : branch
+        ? { reuseBranch: false, explicitBranch: true }
+        : { reuseBranch: false };
+
     const hasChanges = await pushRepoBranch(
       localConfig.repo.localPath,
       commitMsg,
       gitFiles,
       branchName,
-      { reuseBranch: Boolean(reuse) },
+      pushOptions,
     );
 
     // pushRepoBranch committed (or deleted the branch) — working tree is
@@ -940,6 +1141,7 @@ async function pushGroup(args: {
         branchName,
         commitMsg,
         `Pushed ${items.length} resource(s):\n${items.map((i) => `- [${i.type}] ${i.name}`).join('\n')}`,
+        { reuseExisting: branch !== undefined },
       );
 
       if (!prUrl) {
@@ -1020,6 +1222,47 @@ async function validateWorkflows(localConfig: LocalConfig, dryRun: boolean): Pro
   }
 }
 
+/**
+ * Why `--branch` may not use `branch` at `localPath`, or null. The default
+ * branch would skip review. In self mode every local branch is the member's,
+ * so one holding a commit origin does not would publish their work too.
+ */
+export async function explicitBranchRefusal(
+  localPath: string,
+  branch: string,
+  selfMode: boolean,
+): Promise<string | null> {
+  const defaultBranch = await getDefaultBranch(localPath);
+
+  if (branch === defaultBranch) {
+    return `Refusing to push to "${branch}": it is the team repo's default branch. Choose a destination branch for review.`;
+  }
+
+  if (!selfMode) return null;
+  const git = createGit(localPath);
+  const localRef = `refs/heads/${branch}`;
+  const shown = gitAnswer(await gitAt(localPath, ['show-ref', '--verify', '--quiet', localRef]));
+
+  if (shown.said === 'no' && shown.result.code === 1) return null;
+
+  if (shown.said === 'nothing') return `Refusing to push to "${branch}": ${unansweredGit(`whether it exists here`, shown.result).message}`;
+
+  if (shown.said === 'no') {
+    return `Refusing to push to "${branch}": could not tell whether it exists here, so whether it holds the member's commits is unknown. git said: ${shown.result.stderr.trim() || `exit ${shown.result.code}`}. Choose another --branch.`;
+  }
+
+  const ahead = await git.raw(['rev-list', '--count', localRef, '--not', '--remotes=origin'])
+    .then((out) => Number.parseInt(out.trim(), 10), () => Number.NaN);
+
+  if (!Number.isFinite(ahead)) {
+    return `Refusing to push to "${branch}": could not tell whether it holds commits origin does not. Choose another --branch.`;
+  }
+
+  return ahead > 0
+    ? `Refusing to push to "${branch}": it has ${ahead} commit(s) not on origin, which are the member's. Choose another --branch, or push them yourself first.`
+    : null;
+}
+
 export async function push(
   options: GlobalOptions & { all?: boolean; role?: string; project?: string; shared?: boolean; branch?: string; carried?: string[] },
   /**
@@ -1052,6 +1295,21 @@ export async function push(
   }
 
   assertNotReadOnly(localConfig, 'teamai push');
+
+  if (options.branch) {
+    const refusal = await explicitBranchRefusal(
+      localConfig.repo.localPath,
+      options.branch,
+      isSelfMode(localConfig),
+    );
+
+    if (refusal !== null) {
+      log.error(refusal);
+      process.exitCode = 1;
+
+      return;
+    }
+  }
 
   // --project is a destination override expressed as a logical project. Each
   // resource type then resolves from its OWN axis in manifest/projects.yaml —
@@ -1089,7 +1347,7 @@ export async function push(
     return;
   }
 
-  // Single-repo mode: knowledge PRs must run in an isolated worktree so the
+  // Self mode: knowledge PRs must run in an isolated worktree so the
   // branch/commit/reset never touch the user's active tree. withKnowledgeWorktree
   // hands pushCore a config whose localPath is the worktree's .teamai.
   if (localConfig.repo.kind === 'self') {
@@ -1138,11 +1396,17 @@ export async function push(
       try {
         const pendingTeamConfig = await pendingSelfTeamConfig(localConfig);
         await withKnowledgeWorktree(localConfig, async (wtConfig) => {
-          if (pendingTeamConfig !== null) {
-            await writeFile(path.join(wtConfig.repo.localPath, 'teamai.yaml'), pendingTeamConfig);
+          let carriedConfig = pendingTeamConfig;
+
+          if (carriedConfig !== null) {
+            const target = path.join(wtConfig.repo.localPath, 'teamai.yaml');
+            // The edit is relative to the member's HEAD; the worktree holds
+            // origin/<default>, which a teammate may have moved on since.
+            carriedConfig = mergeTeamConfig(await committedSelfTeamConfig(localConfig), carriedConfig, await readFileSafe(target));
+            await writeFile(target, carriedConfig);
           }
 
-          await pushCore(wtConfig, teamConfig, options, pendingTeamConfig, result);
+          await pushCore(wtConfig, teamConfig, options, carriedConfig, result);
         });
       } catch (e) {
         if (e instanceof EmptyRepoError) {
@@ -1192,15 +1456,25 @@ export async function push(
  * (#866); writing it into the worktree stays with the real path.
  */
 async function pendingSelfTeamConfig(localConfig: LocalConfig): Promise<string | null> {
-  const activeConfigPath = path.join(localConfig.repo.localPath, 'teamai.yaml');
-  const activeConfig = await readFileSafe(activeConfigPath);
   const businessRoot = localConfig.repo.businessRepoRoot ?? localConfig.projectRoot;
+  const activeConfig = await readFileSafe(path.join(localConfig.repo.localPath, 'teamai.yaml'));
 
   if (activeConfig === null || !businessRoot) return null;
+  const committed = await committedSelfTeamConfig(localConfig);
+
+  return committed === null || committed.replace(/\r\n/g, '\n') !== activeConfig.replace(/\r\n/g, '\n') ? activeConfig : null;
+}
+
+/** The `teamai.yaml` committed at the business repo's HEAD, or null when HEAD has none. */
+async function committedSelfTeamConfig(localConfig: LocalConfig): Promise<string | null> {
+  const activeConfigPath = path.join(localConfig.repo.localPath, 'teamai.yaml');
+  const businessRoot = localConfig.repo.businessRepoRoot ?? localConfig.projectRoot;
+
+  if (!businessRoot) return null;
   const relativeConfigPath = path.relative(businessRoot, activeConfigPath).split(path.sep).join('/');
   const committed = await getFileContentAtRev(businessRoot, 'HEAD', relativeConfigPath);
 
-  return committed === null || committed.toString() !== activeConfig ? activeConfig : null;
+  return committed === null ? null : committed.toString();
 }
 
 /**
@@ -1455,14 +1729,33 @@ async function pushCore(
   // plus a plain write would recreate a 0600 file under the umask.
   const pendingEnvFiles = new Map<string, { content: Buffer; mode: number }>();
 
+  // The commit the env edits were made against; set just before the refresh.
+  let envBaseHead: string | null = null;
+
   /** Write the captured env edits back; returns each one it could not, with the reason. */
   const restorePendingEnvFiles = async (): Promise<string[]> => {
     const lost: string[] = [];
 
-    for (const [relativePath, { content, mode }] of pendingEnvFiles) {
+    for (const [relativePath, snapshot] of pendingEnvFiles) {
+      const { mode } = snapshot;
+      let { content } = snapshot;
       const target = path.join(localConfig.repo.localPath, ...relativePath.split('/'));
 
       try {
+        if (envBaseHead !== null && /\.ya?ml$/.test(relativePath)) {
+          const base = await readFileAtRev(localConfig.repo.localPath, envBaseHead, relativePath);
+          const current = await readFileAtRev(localConfig.repo.localPath, 'HEAD', relativePath);
+
+          if ('absent' in current && 'text' in base) throw new Error('The updated branch deleted the file.');
+
+          const baseText = 'text' in base ? base.text : null;
+
+          if ('text' in current && current.text !== baseText) {
+            content = Buffer.from(mergeEnvFile(baseText, content.toString(), current.text));
+            pendingEnvFiles.set(relativePath, { content, mode });
+          }
+        }
+
         await writeFile(target, content);
         await chmod(target, mode);
       } catch (e) {
@@ -1522,13 +1815,16 @@ async function pushCore(
         git.status(),
       ]);
 
-      if (workingContent !== null && (committed === null || committed.toString() !== workingContent)) {
+      const originalConfig = committed?.toString() ?? null;
+      const configBytesChanged = workingContent !== null && originalConfig !== workingContent;
+
+      if (configBytesChanged && originalConfig?.replace(/\r\n/g, '\n') !== workingContent.replace(/\r\n/g, '\n')) {
         pendingTeamConfig = workingContent;
       }
 
       const modeChangedPaths = new Set<string>();
 
-      if (pendingTeamConfig !== null && await hasGitModeChange(git, 'teamai.yaml')) {
+      if (configBytesChanged && await hasGitModeChange(git, 'teamai.yaml')) {
         modeChangedPaths.add('teamai.yaml');
       }
 
@@ -1566,7 +1862,7 @@ async function pushCore(
 
       const unsafeDirtyPaths = collectUnsafeDirtyPaths(
         status,
-        pendingTeamConfig,
+        configBytesChanged && !indexedPaths.has('teamai.yaml') ? workingContent : pendingTeamConfig,
         modeChangedPaths,
         new Set(pendingEnvFiles.keys()),
       );
@@ -1581,18 +1877,40 @@ async function pushCore(
         return;
       }
 
+      const originalHead = pendingTeamConfig !== null ? await git.revparse(['HEAD']) : null;
+
+      if (pendingEnvFiles.size > 0) envBaseHead = await git.revparse(['HEAD']);
+
       try {
         await resetToCleanMaster(git, repoPath);
         await pullRepo(repoPath);
-      } finally {
-        // Unlike teamai.yaml, nothing later in the run holds these edits, so
-        // they go back even when the refresh fails after reset --hard.
-        lostEnvFiles = await restorePendingEnvFiles();
-      }
 
-      if (pendingTeamConfig !== null) {
-        // Re-apply the TeamAI-owned config edit after refreshing the default branch.
-        await writeFile(yamlPath, pendingTeamConfig);
+        if (originalHead !== null && pendingTeamConfig !== null) {
+          try {
+            const refreshed = await readFileAtRev(repoPath, 'HEAD', 'teamai.yaml');
+            const refreshedConfig = 'text' in refreshed ? refreshed.text : null;
+            pendingTeamConfig = mergeTeamConfig(originalConfig, pendingTeamConfig, refreshedConfig);
+          } catch (error) {
+            process.exitCode = 1;
+
+            // Keep the edit on the commit it was made against so a retry sees the same change.
+            if (status.current && (await git.revparse(['--abbrev-ref', 'HEAD'])) !== status.current) {
+              await git.checkout([status.current]);
+            } else {
+              await git.reset(['--keep', originalHead]);
+            }
+
+            pullSpin.fail(`Cannot apply teamai.yaml to the updated default branch: ${error instanceof Error ? error.message : String(error)} Reapply the edit on the updated config before pushing.`);
+
+            return;
+          }
+        }
+      } finally {
+        lostEnvFiles = await restorePendingEnvFiles();
+
+        if (pendingTeamConfig !== null) await writeFile(yamlPath, pendingTeamConfig);
+
+        if (lostEnvFiles.length > 0) reportLostEnvFiles(lostEnvFiles);
       }
 
       pullSpin.succeed('Up to date');
@@ -1601,11 +1919,7 @@ async function pushCore(
       pullSpin.warn(`Pull failed: ${e instanceof Error ? e.message : String(e)}`);
     }
 
-    if (lostEnvFiles.length > 0) {
-      reportLostEnvFiles(lostEnvFiles);
-
-      return;
-    }
+    if (lostEnvFiles.length > 0) return;
   }
 
   // Validate the refreshed checkout, not the stale local clone. A pull can
@@ -1821,7 +2135,7 @@ async function pushCore(
 
   const spin = (await spinner('Scanning local resources...')).start();
 
-  // In single-repo mode the team knowledge dirs (.teamai/skills, .teamai/rules)
+  // In self mode the team knowledge dirs (.teamai/skills, .teamai/rules)
   // live inside the user's own repo, so people naturally add or edit skills there
   // directly (e.g. `cp my-skill .teamai/skills/`) instead of in an AI tool dir
   // like ~/.claude/skills. The default scanner only treats AI tool dirs as push
@@ -1861,7 +2175,9 @@ async function pushCore(
 
   const flaggedAgents = options.project && projectsManifest
     ? resolveProjectNamespace(projectsManifest, options.project, 'agents')
-    : options.role ? resolveRoleNamespace(roleNamespaces, options.role, 'agents') : null;
+    : options.role
+      ? resolveRoleNamespace(roleNamespaces, options.role, 'agents', await namespaceDirsOf(localConfig, 'agents'))
+      : null;
 
   if (flaggedAgents?.ok) {
     requestedAgentsNamespace = flaggedAgents.namespace;
@@ -1962,6 +2278,8 @@ async function pushCore(
     }
   }
 
+  await markScorerFolderFiles(fullScan);
+
   // A project that cannot answer for agents is reported below for an agent the
   // scan itself dropped — skipped as "no active source" with `needsDestination`
   // set. That one never reaches the listing, so deferring its error until the
@@ -1974,6 +2292,47 @@ async function pushCore(
   // placement, so an empty agents axis is none of its business either.
   const skippedForWantOfDestination = (item: ResourceItem): boolean => item.type === 'agents'
     && 'needsDestination' in item && item.needsDestination === true;
+
+  const folderRoots = [
+    localConfig.repo.localPath,
+    ...isSelfMode(localConfig) && localConfig.projectRoot ? [path.join(localConfig.projectRoot, '.teamai')] : [],
+  ];
+
+  // A rule, agent or scorer folder holds files, not resources of its type (#1787): one placed in it would be one of its files.
+  const folderMarkers: Partial<Record<ResourceItem['type'], string>> = { rules: FOLDER_MARKERS.rules.marker, agents: FOLDER_MARKERS.agents.marker, scorers: FOLDER_MARKERS.scorers.marker };
+
+  const holdingFolder = async (item: ResourceItem): Promise<{ readonly path: string; readonly marker: string } | undefined> => {
+    const marker = folderMarkers[item.type];
+
+    if (marker === undefined) return undefined;
+    const parts = resourcePathOf(item).split('/');
+
+    for (let depth = 2; depth < parts.length; depth++) {
+      const dir = parts.slice(0, depth);
+
+      for (const root of folderRoots) if (await holdsMarker(path.join(root, ...dir), marker)) return { path: `${dir.join('/')}/`, marker };
+    }
+
+    return undefined;
+  };
+
+  // Placement can move a new resource into a namespace that is such a folder:
+  // refuse the push there rather than write into it.
+  const placedInFolder = async (items: readonly ResourceItem[]): Promise<boolean> => {
+    let refused = false;
+
+    for (const item of items) {
+      const folder = await holdingFolder(item);
+
+      if (folder === undefined) continue;
+      log.error(`[${item.type}] ${item.name} cannot be placed in ${item.relativePath}: ${folder.path} holds ${folder.marker}, so the file would be one of its files, not a resource of its own. Push it with --role <another namespace> or --shared.`);
+      refused = true;
+    }
+
+    if (refused) process.exitCode = 2;
+
+    return refused;
+  };
 
   // Preserve blocked items in the full scan so their pending PR records survive.
   // Exclude them before selection and grouping: pushItem cannot write their paths.
@@ -2038,12 +2397,12 @@ async function pushCore(
       return;
     }
 
-    const { isCliOwnedSkillName } = await import('./builtin-skills.js');
+    const { isCliOwnedSkillName } = await import('./cli-skill-names.js');
     const { generatedSkillAt } = await import('./workflow/discovery/generated-marker.js');
     const generated = await generatedSkillAt(skillPath);
 
     if (generated.kind === 'ours') {
-      log.error(`${requestedPath} was generated by teamai pull from workflows/${generated.name}.yaml and is never pushed. Change the workflow instead; to keep your own copy, remove the teamai-generated metadata first.`);
+      log.error(`${requestedPath} was generated by teamai pull from workflow ${generated.name} and is never pushed. Change the workflow instead; to keep your own copy, remove the teamai-generated metadata first.`);
       process.exitCode = 2;
 
       return;
@@ -2141,6 +2500,7 @@ async function pushCore(
           sourcePath: skillPath,
           status,
           namespace,
+          teamSource: destination.kind === 'team' && !unresolved ? destination.teamSkill.dir : undefined,
           originCandidates: copies,
           repoPath: localConfig.repo.localPath,
         };
@@ -2239,7 +2599,7 @@ async function pushCore(
       return;
     }
 
-    const resolved = resolveRoleNamespace(roleNamespaces, options.role, 'skills');
+    const resolved = resolveRoleNamespace(roleNamespaces, options.role, 'skills', await namespaceDirsOf(localConfig, 'skills'));
 
     if (resolved.ok) {
       skillsDestination = resolved.namespace;
@@ -2304,7 +2664,7 @@ async function pushCore(
 
     if (!item || (item.type !== 'rules' && item.type !== 'agents')) continue;
 
-    if (item.status !== 'modified' || !isAtSharedRoot(item)) continue;
+    if (item.status !== 'modified' || !isResourceAtSharedRoot(item)) continue;
 
     const awaiting = pendingPushes.flatMap((entry) => entry.items.map((recorded) => ({ entry, recorded })))
       .find(({ recorded }) => recorded.type === item.type && recorded.name === item.name
@@ -2324,7 +2684,7 @@ async function pushCore(
   // let the flag look as if it had scoped it.
   if (options.role || options.project) {
     for (const item of allItems) {
-      if ((item.type === 'rules' || item.type === 'agents') && item.status === 'modified' && isAtSharedRoot(item)) {
+      if ((item.type === 'rules' || item.type === 'agents') && item.status === 'modified' && isResourceAtSharedRoot(item)) {
         log.warn(
           `[${item.type}] ${item.name} is an edit of the shared-root ${item.relativePath}, which every member receives; `
           + `${options.role ? '--role' : '--project'} only places new resources, so it stays there.`,
@@ -2395,8 +2755,8 @@ async function pushCore(
   // so an open PR recording that path is still the right one to update, and
   // treating it as a conflict opened a second PR on the same file (#649 review).
   const movedByFlag = (item: ResourceItem): boolean => options.shared
-    ? item.status === 'new' && isAtSharedRoot(item)
-    : isRelocatedByFlag(item) || (item.status === 'new' && !item.namespace && isAtSharedRoot(item));
+    ? item.status === 'new' && isResourceAtSharedRoot(item)
+    : isRelocatedByFlag(item) || (item.status === 'new' && !item.namespace && isResourceAtSharedRoot(item));
 
   const conflictsWithRequest = (
     recorded: PendingPushItem,
@@ -2411,7 +2771,7 @@ async function pushCore(
     if (!movedByFlag(scanned)) {
       // A new resource still at the shared root is placed later and takes the
       // PR's recorded destination; anything else already has its own.
-      if (scanned.status === 'new' && isAtSharedRoot(scanned)) return false;
+      if (scanned.status === 'new' && isResourceAtSharedRoot(scanned)) return false;
 
       return path.posix.dirname(scanned.relativePath) !== path.posix.dirname(recorded.relativePath);
     }
@@ -2425,7 +2785,7 @@ async function pushCore(
     // user did not name from "everyone" to one namespace (#649 review).
     const requested = requestedNamespaceFor(type);
 
-    return requested !== undefined && requested !== (recordedNamespace(recorded) ?? '');
+    return requested !== undefined && requested !== (recordedResourceNamespace(recorded, scanned) ?? '');
   };
 
   const reusablePending = pendingPushes.filter((entry) => {
@@ -2464,7 +2824,7 @@ async function pushCore(
 
     // Show the destination whenever it is already namespaced — which one it is
     // decides who receives the resource, so it is not obvious from the name.
-    if (!isAtSharedRoot(item)) {
+    if (!isResourceAtSharedRoot(item)) {
       console.log(`       to:   ${item.relativePath}`);
     }
 
@@ -2505,7 +2865,7 @@ async function pushCore(
       items: allItems, options, localConfig, projectsManifest, roleNamespaces, skillsDestinationError, teamRepoStale, settled,
     });
 
-    if (!placed) return;
+    if (!placed || await placedInFolder(allItems)) return;
     log.info('Dry run — no changes made');
 
     return;
@@ -2532,6 +2892,8 @@ async function pushCore(
     selectedItems = indices.map((i) => allItems[i]);
   }
 
+  if (selectsPartOfScorerFolder(allItems, selectedItems)) return;
+
   if (await branchGuard.stops(selectedItems)) return;
 
   // ── Step 3b: Split the selection into per-PR groups ────────────────
@@ -2555,7 +2917,7 @@ async function pushCore(
   // ── Step 4: Place NEW root-level resources in a namespace (after selection) ─
   if (!await placeNewResources({
     items: selectedItems, options, localConfig, projectsManifest, roleNamespaces, skillsDestinationError, teamRepoStale, settled,
-  })) return;
+  }) || await placedInFolder(selectedItems)) return;
 
   // ── Step 5: Push each group — one branch/PR per group ──────────────
   // Config edits ride along with the first group normally. With --branch, an
@@ -2720,15 +3082,21 @@ async function pushTeamConfigOnly(
   }
 
   const pushSpin = (await spinner('Pushing team config...')).start();
-  const branchName = options.branch ?? generateBranchName(localConfig.username);
+  const branchName = options.branch ?? await unusedBranchName(localConfig.repo.localPath, localConfig.username);
   const commitMsg = `[teamai] Update team config from ${localConfig.username}`;
+  const pushOptions = options.branch ? { explicitBranch: true } : undefined;
 
   try {
+    // The config edit is already in the working tree; preparation carries it
+    // across the checkout to an existing destination.
+    if (options.branch) await prepareExplicitBranch(localConfig.repo.localPath, branchName);
+
     const hasChanges = await pushRepoBranch(
       localConfig.repo.localPath,
       commitMsg,
       ['teamai.yaml'],
       branchName,
+      pushOptions,
     );
 
     if (!hasChanges) {
@@ -2745,6 +3113,7 @@ async function pushTeamConfigOnly(
       branchName,
       commitMsg,
       'Updated team config (teamai.yaml)',
+      { reuseExisting: options.branch !== undefined },
     );
 
     if (!prUrl) {

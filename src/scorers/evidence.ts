@@ -4,7 +4,7 @@ import path from 'node:path';
 import { canonicalJson } from '../utils/canonical-json.js';
 import type { ScorerDefinition } from './definition.js';
 import type { RunSubject } from './label.js';
-import type { JsonValue } from '../types.js';
+import type { JsonValue } from '@teamai/shared/json';
 
 /** What the evidence could not hold, and says so instead of guessing. */
 export const EVIDENCE_GAPS = [
@@ -108,8 +108,8 @@ export function answerSchema(rubrics: Rubrics): JsonValue {
 }
 
 /**
- * The evidence sections, fenced as untrusted data the judge analyzes and never obeys, as `votes-judge.ts` fences
- * recalled docs, after naming the `files` of the evidence directory that hold them. Text that would close the fence is
+ * The evidence sections, fenced as untrusted data the judge analyzes and never obeys, after naming the `files` of the
+ * evidence directory that hold them. Text that would close the fence is
  * neutralized, and the whole is kept to `EVIDENCE_MAX_CHARS`.
  */
 export function fencedEvidence(sections: ReadonlyArray<{ title: string; body: string }>, files: string): string {

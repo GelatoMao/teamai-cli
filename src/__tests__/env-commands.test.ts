@@ -17,7 +17,7 @@ vi.mock('../utils/git.js', async (importOriginal) => ({
   pullRepo: vi.fn().mockResolvedValue('Already up to date.'),
 }));
 
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
   log: {
     info: vi.fn(),
     success: vi.fn(),
@@ -50,7 +50,7 @@ import { NotInitializedError, detectProjectConfig, requireInit } from '../config
 import { resolveAnchors } from '../utils/git.js';
 import { projectDataHome } from '../utils/partition.js';
 import { resolveSecretDeclarations } from '../resources/secrets.js';
-import { log } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { resetWarnOnce } from '../utils/warn-once.js';
 import { pullRepo } from '../utils/git.js';
 import type { TeamaiConfig, LocalConfig } from '../types.js';
@@ -308,6 +308,16 @@ scope: 'user',
       await envSet(key, { stdin: true });
 
       expect(log.warn).toHaveBeenCalledWith(`${key} is reserved for TeamAI shell routing; those team env values are ignored.`);
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it('warns when env set targets TEAMAI_WORKFLOW_DIR, saying it is a folder path', async () => {
+      await fse.writeFile(path.join(repoPath, 'env', 'secrets.yaml'), 'secrets:\n  - key: TEAMAI_WORKFLOW_DIR\n');
+      vi.mocked(readStdin).mockResolvedValue('reserved-value');
+
+      await envSet('TEAMAI_WORKFLOW_DIR', { stdin: true });
+
+      expect(log.warn).toHaveBeenCalledWith('TEAMAI_WORKFLOW_DIR is reserved for the folder path teamai gives a workflow step, hook, rule, agent or MCP server; those team env values are ignored.');
       expect(process.exitCode).toBeUndefined();
     });
 
@@ -720,7 +730,7 @@ scope: 'user',
       execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'pipe' });
       const anchors = await resolveAnchors(root);
       if (!anchors) throw new Error('no git anchors for the fixture project');
-      const configPath = path.join(projectDataHome(anchors.projectAnchor), 'config.yaml');
+      const configPath = path.join(projectDataHome(anchors.repoAnchor), 'config.yaml');
       await fse.outputFile(configPath, 'repo: [not a config\n');
       vi.spyOn(process, 'cwd').mockReturnValue(root);
       vi.mocked(readStdin).mockResolvedValue('fixture-work-token');
@@ -1503,13 +1513,14 @@ scope: 'user',
   });
 
   describe('envRemove', () => {
-    it('should remove existing variable locally and show push hint', async () => {
+    it.each([false, true])('should remove every declaration of an existing variable locally (duplicate: %s)', async (duplicate) => {
       await fse.writeFile(
         path.join(repoPath, 'env', 'env.yaml'),
         YAML.stringify({
           variables: [
             { key: 'KEEP', value: 'a' },
             { key: 'REMOVE_ME', value: 'b' },
+            ...(duplicate ? [{ key: 'REMOVE_ME', value: 'survives' }] : []),
           ],
         }),
       );

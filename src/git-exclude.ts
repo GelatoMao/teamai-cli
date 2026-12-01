@@ -2,14 +2,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import fse from 'fs-extra';
-import { execCommand, type ExecResult } from './utils/exec.js';
+import { execCommand, type ExecResult } from '@teamai/shared/exec';
 import { pathExists, readFileIfExists, readFileSafe, symlinkTarget, writeFileAtomic } from './utils/fs.js';
 import { gitFindsNoRepository } from './utils/git-discovery.js';
 import { checkoutLocation } from './utils/git.js';
 import { withoutGitRepositoryEnv } from './utils/git-env.js';
-import { getUserHome } from './utils/home.js';
+import { gitAnswer } from './workflow/worktree.js';
+import { getUserHome } from '@teamai/shared/home';
 import { z } from 'zod';
-import { isJsonObject, type JsonObject, type JsonValue } from './types.js';
+import { isJsonObject, type JsonObject, type JsonValue } from '@teamai/shared/json';
 
 // ─── Git exclude blocks ──────────────────────────────────────
 //
@@ -339,13 +340,15 @@ export async function gitTracking(file: string): Promise<GitTracking> {
   const dir = await existingAncestor(file);
 
   if (await gitFindsNoRepository(dir)) return { kind: 'outside-repo' };
-  const result = await runGit(['check-ignore', '-q', '--', path.relative(dir, file)], dir);
+  const ignored = gitAnswer(await runGit(['check-ignore', '-q', '--', path.relative(dir, file)], dir));
 
-  if (result.code === 0) return { kind: 'ignored' };
+  if (ignored.said === 'yes') return { kind: 'ignored' };
 
-  if (result.code === 1) return { kind: 'would-commit' };
+  if (ignored.said === 'no' && ignored.result.code === 1) return { kind: 'would-commit' };
 
-  // Anything else is no repository at all, or git failing inside one.
+  // Anything else is no repository at all, git failing inside one, or a git that did not answer.
+  const { result } = ignored;
+
   if (await insideRepository(dir)) return { kind: 'unknown', error: result.stderr.trim() || `git exited with ${result.code}` };
 
   return { kind: 'outside-repo' };
@@ -643,13 +646,13 @@ function refusal(file: string): RefusedPath | null {
 }
 
 /** `file` with its last part spelled as on disk (a case-insensitive or normalization-insensitive filesystem). */
-async function onDiskSpelling(file: string): Promise<string> {
+async function onDiskSpelling(file: string, namesIn: (dir: string) => Promise<string[]>): Promise<string> {
   const stat = await fse.lstat(file).catch(() => null);
 
   if (!stat) return file;
   const dir = path.dirname(file);
   const base = path.basename(file);
-  const names = await fse.readdir(dir).catch((): string[] => []);
+  const names = await namesIn(dir);
 
   if (names.includes(base)) return file;
   const fold = (name: string): string => name.normalize('NFC').toLowerCase();
@@ -667,10 +670,70 @@ async function onDiskSpelling(file: string): Promise<string> {
  * A per-run cache of what git says about directories and repositories. A
  * caller shares one across the calls of a single run (see
  * applyDeliveredGitExclude), never across runs.
+ * It also holds what git tracks and offers for a commit in each checkout, for the run.
  */
 export class GitContext {
   private readonly locations = new Map<string, ReturnType<typeof locateExclude>>();
   private readonly precompose = new Map<string, Promise<boolean>>();
+  private readonly listings = { tracked: new Map<string, Promise<ExecResult>>(), offered: new Map<string, Promise<ExecResult>>() };
+  // Asked for every delivered file, answered once per directory: a run writes no directory between its asks.
+  private readonly ancestors = new Map<string, Promise<string>>();
+  private readonly holders = new Map<string, Promise<string | null>>();
+  private readonly names = new Map<string, Promise<string[]>>();
+
+  /** {@link existingAncestor} of `file`, for the run. */
+  existingAncestor(file: string): Promise<string> {
+    const dir = path.dirname(path.resolve(file));
+    let found = this.ancestors.get(dir);
+
+    if (!found) this.ancestors.set(dir, found = existingAncestor(file));
+
+    return found;
+  }
+
+  /** The closest directory at or above `dir` that holds `.git`, or null, for the run. */
+  repositoryHolder(dir: string): Promise<string | null> {
+    let found = this.holders.get(dir);
+
+    if (!found) {
+      found = pathExists(path.join(dir, '.git')).then((holds) => (holds ? dir : path.dirname(dir) === dir ? null : this.repositoryHolder(path.dirname(dir))));
+      this.holders.set(dir, found);
+    }
+
+    return found;
+  }
+
+  private namesIn(dir: string): Promise<string[]> {
+    let found = this.names.get(dir);
+
+    if (!found) this.names.set(dir, found = fse.readdir(dir).catch((): string[] => []));
+
+    return found;
+  }
+
+  /** `git ls-files` of `rels` in the checkout at `root`: what git tracks, or what it would still offer for a commit. A failed answer is not kept. */
+  listFiles(root: string, rels: string[], kind: 'tracked' | 'offered'): Promise<ExecResult> {
+    const listing = this.listings[kind];
+    const key = JSON.stringify([root, rels]);
+    let found = listing.get(key);
+
+    if (!found) {
+      const scope = kind === 'tracked' ? ['--'] : ['--others', '--exclude-standard', '--'];
+      found = runGit(['--literal-pathspecs', 'ls-files', '-z', ...scope, ...rels], root).then((listed) => {
+        if (listed.code !== 0) listing.delete(key);
+
+        return listed;
+      });
+      listing.set(key, found);
+    }
+
+    return found;
+  }
+
+  /** Forget what git offers for a commit: writing an exclude file changes it. */
+  forgetOffered(): void {
+    this.listings.offered.clear();
+  }
 
   locate(dir: string): ReturnType<typeof locateExclude> {
     let found = this.locations.get(dir);
@@ -687,9 +750,7 @@ export class GitContext {
    * repository, a directory outside the toplevel git names) asks git from `dir`.
    */
   private async locateOnce(dir: string): Promise<Awaited<ReturnType<typeof locateExclude>>> {
-    let holder: string | null = dir;
-
-    while (holder !== null && !await pathExists(path.join(holder, '.git'))) holder = path.dirname(holder) === holder ? null : path.dirname(holder);
+    const holder = await this.repositoryHolder(dir);
 
     if (holder === null || holder === dir) return locateExclude(dir);
     const location = await this.locate(holder);
@@ -723,8 +784,8 @@ export class GitContext {
     const refused = refusal(file);
 
     if (refused) return { kind: 'refused', refused };
-    const landed = await onDiskSpelling(await realFilePath(file));
-    const dir = await existingAncestor(landed);
+    const landed = await onDiskSpelling(await realFilePath(file), (parent) => this.namesIn(parent));
+    const dir = await this.existingAncestor(landed);
     const location = await this.locate(dir);
 
     if ('error' in location) return await insideRepository(dir) ? { kind: 'gitFailed', error: location.error } : { kind: 'outsideRepo' };
@@ -791,10 +852,11 @@ export interface GitExcludeSync {
  * reported; a directory is refused (each file is a line). While git cannot
  * place a path (`gitFailed`), no one can say which exclude file holds its line,
  * so the run only adds: no block loses a line and every recorded file stays
- * recorded. `dryRun` writes nothing, not even `info/` or a lock file.
+ * recorded. `addOnly` asks for that run whatever git says. `dryRun` writes
+ * nothing, not even `info/` or a lock file.
  */
 export async function sync(
-  owner: GitExcludeOwner, paths: Iterable<string>, options: { dryRun?: boolean; context?: GitContext } = {},
+  owner: GitExcludeOwner, paths: Iterable<string>, options: { dryRun?: boolean; context?: GitContext; addOnly?: boolean } = {},
 ): Promise<GitExcludeSync> {
   markersOf(owner.name);
   const context = options.context ?? new GitContext();
@@ -811,22 +873,24 @@ export async function sync(
   }
 
   for (const recorded of await owner.record?.files() ?? []) if (!byFile.has(recorded)) byFile.set(recorded, []);
-  const addOnly = result.gitFailed.length > 0;
+  const addOnly = options.addOnly === true || result.gitFailed.length > 0;
 
   const add: string[] = [];
   const drop: string[] = [];
 
   for (const [excludeFile, placed] of byFile) {
     const checkFailed: GitCheckFailure[] = [];
-    const tracked = await trackedPaths(placed, checkFailed);
+    const tracked = await trackedPaths(placed, checkFailed, context);
     // A line stays while any path it names is untracked somewhere.
     const wanted = placed.filter((p) => !tracked.some((t) => t.path === p.path)).map((p) => p.line);
     const next = (current: string[]): string[] => [...new Set([...addOnly ? current : [], ...wanted])].sort();
     const { lines, ...outcome } = await writeOwnerLines(excludeFile, owner.name, next, options.dryRun);
 
+    if (outcome.write.kind === 'written') context.forgetOffered();
+
     const reincludedLines = options.dryRun || outcome.write.kind !== 'written' && outcome.write.kind !== 'unchanged'
       ? []
-      : await reincludedPaths(placed.filter((p) => lines.includes(p.line)), checkFailed);
+      : await reincludedPaths(placed.filter((p) => lines.includes(p.line)), checkFailed, context);
 
     result.files.push({ excludeFile, ...outcome, lines, tracked, reincluded: reincludedLines, checkFailed });
 
@@ -912,11 +976,11 @@ async function writeOwnerLines(
 }
 
 /** Paths among `placed` git tracks, per checkout: one `ls-files` per checkout. A checkout git fails in goes to `failed`. */
-async function trackedPaths(placed: Placed[], failed: GitCheckFailure[]): Promise<TrackedPath[]> {
+async function trackedPaths(placed: Placed[], failed: GitCheckFailure[], context: GitContext): Promise<TrackedPath[]> {
   const tracked: TrackedPath[] = [];
 
   for (const [root, group] of groupBy(placed, (p) => p.root)) {
-    const listed = await runGit(['--literal-pathspecs', 'ls-files', '-z', '--', ...group.map((p) => p.rel)], root);
+    const listed = await context.listFiles(root, group.map((p) => p.rel), 'tracked');
 
     if (listed.code !== 0) {
       failed.push({ checkout: root, error: listed.stderr.trim() || `git exited with ${listed.code}` });
@@ -938,8 +1002,8 @@ async function trackedPaths(placed: Placed[], failed: GitCheckFailure[]): Promis
  * re-includes each when git names one: one `ls-files --others` per checkout,
  * then `check-ignore -v` only for those few.
  */
-async function reincludedPaths(placed: Placed[], failed: GitCheckFailure[]): Promise<Array<{ path: string; rule: ReincludingRule | null }>> {
-  return reincludingRules([...await offeredPaths(placed, failed)]);
+async function reincludedPaths(placed: Placed[], failed: GitCheckFailure[], context: GitContext): Promise<Array<{ path: string; rule: ReincludingRule | null }>> {
+  return reincludingRules([...await offeredPaths(placed, failed, context)]);
 }
 
 /**
@@ -947,11 +1011,11 @@ async function reincludedPaths(placed: Placed[], failed: GitCheckFailure[]): Pro
  * ignored), each with the file git offers: one
  * `ls-files --others` per checkout.
  */
-async function offeredPaths(placed: Placed[], failed: GitCheckFailure[]): Promise<Map<Placed, string>> {
+async function offeredPaths(placed: Placed[], failed: GitCheckFailure[], context: GitContext): Promise<Map<Placed, string>> {
   const found = new Map<Placed, string>();
 
   for (const [root, group] of groupBy(placed, (p) => p.root)) {
-    const listed = await runGit(['--literal-pathspecs', 'ls-files', '-z', '--others', '--exclude-standard', '--', ...group.map((p) => p.rel)], root);
+    const listed = await context.listFiles(root, group.map((p) => p.rel), 'offered');
 
     if (listed.code !== 0) {
       if (!failed.some((f) => f.checkout === root)) failed.push({ checkout: root, error: listed.stderr.trim() || `git exited with ${listed.code}` });
@@ -1390,7 +1454,7 @@ export async function report(owner: GitExcludeOwner, expectedPaths: Iterable<str
     const checkFailed: GitCheckFailure[] = [];
     // Both only read, so asked together; a checkout keeps the first failure, as when asked in turn.
     const offerFailed: GitCheckFailure[] = [];
-    const [tracked, offered] = await Promise.all([trackedPaths(placed, checkFailed), offeredPaths(placed, offerFailed)]);
+    const [tracked, offered] = await Promise.all([trackedPaths(placed, checkFailed, context), offeredPaths(placed, offerFailed, context)]);
 
     for (const f of offerFailed) if (!checkFailed.some((c) => c.checkout === f.checkout)) checkFailed.push(f);
     const listed = placed.filter((p) => lines.includes(p.line));

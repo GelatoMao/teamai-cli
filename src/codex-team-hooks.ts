@@ -23,10 +23,11 @@ import { getTeamHookDispatchCommand, getTeamHookDispatchCommandWindows } from '.
 import { runHookCommand } from './hook-command.js';
 import { stdinString, type HookStdin } from './hook-dispatch.js';
 import type { CodexGroupSlot, CodexTrustPolicy } from './hooks.js';
-import { CODEX_TOOL_ID, getTeamaiHomeDir, type JsonValue } from './types.js';
-import { checkoutForProjectAnchor } from './utils/git.js';
+import { CODEX_TOOL_ID, getTeamaiHomeDir } from './types.js';
+import type { JsonValue } from '@teamai/shared/json';
+import { checkoutForRepoAnchor } from './utils/git.js';
 import { readJson, readJsonObject, writeJsonAtomic } from './utils/fs.js';
-import { log, setStderrOnly } from './utils/logger.js';
+import { log, setStderrOnly } from '@teamai/shared/log';
 
 /** One team hook a project runs through the dispatcher, as pull resolved it. */
 export interface CodexTeamHook {
@@ -160,7 +161,7 @@ export async function setCodexDispatcherHooks(project: string, hooks: CodexTeamH
       // checkout itself (self mode). A Git directory is none; each real
       // checkout's next pull registers its own hooks.
       const original = previous?.hooks
-        ? await checkoutForProjectAnchor(project) ?? (fs.existsSync(path.join(project, '.git')) ? project : undefined)
+        ? await checkoutForRepoAnchor(project) ?? (fs.existsSync(path.join(project, '.git')) ? project : undefined)
         : undefined;
 
       const registered = checkoutHooks(previous) ?? (original && previous?.hooks ? { [original]: previous.hooks } : {});
@@ -229,6 +230,7 @@ export async function reconcileCodexDispatchers(hooksFile: string, codexTrust: C
             hooks: [{
               type: 'command',
               command: getTeamHookDispatchCommand(event, CODEX_TOOL_ID),
+              statusMessage: `teamai-team-${event}`,
               // The Windows form drops the bash wrapper cmd.exe cannot resolve
               // (#1215); the block contract passes through natively (#1209). On
               // `command` the entry keeps the POSIX form on every platform, like
@@ -301,7 +303,8 @@ export async function runCodexDispatcher(event: string): Promise<number> {
   const { projects } = await readIndex();
 
   if (Object.keys(projects).length === 0) return 0;
-  const { readStdin, parseStdin } = await import('./hook-dispatch-cli.js');
+  const { parseStdin } = await import('./hook-dispatch-cli.js');
+  const { readStdin } = await import('./utils/hook-stdin.js');
   const raw = await readStdin();
   const payload = parseStdin(raw, event);
   const payloadCwd = stdinString(payload, 'cwd');

@@ -1,12 +1,12 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { lstat, readdir, realpath, rm } from 'node:fs/promises';
 import { z } from 'zod';
-import { readJson, readJsonObject, writeJson, readFileSafe, writeFile, expandHome, ensureDir, pathExists } from './utils/fs.js';
-import { log } from './utils/logger.js';
-import { mapStrings } from './utils/json.js';
+import { readJson, readJsonObject, writeJson, writeJsonKeepingComments, readFileSafe, writeFile, ensureDir, pathExists } from './utils/fs.js';
+import { log } from '@teamai/shared/log';
+import { mapStrings, type JsonSyntax, isJsonObject, JsonValueSchema, type JsonValue } from '@teamai/shared/json';
 import {
   COPILOT_TOOL_ID,
   TEAMAI_HOOK_DESCRIPTION_PREFIX,
@@ -21,8 +21,7 @@ import {
   hookToolPathsForConfig,
   toolGateRoot,
 } from './types.js';
-import { isJsonObject, JsonValueSchema } from './types.js';
-import type { HookDef, JsonValue, TeamaiConfig, LocalConfig, ManagedMcpManifest, Scope } from './types.js';
+import type { HookDef, TeamaiConfig, LocalConfig, ManagedMcpManifest, Scope } from './types.js';
 import type { ToolId } from './tools.js';
 import {
   CODEX_TOOL_ID,
@@ -36,28 +35,36 @@ import {
   managedMcpManifestKey,
   managedMcpManifestPath,
   managedMcpWorkspaceId,
+  recordedToolRootDir,
   resolveGitExclude,
   resolveToolRootDir,
 } from './types.js';
-import { builtinHookDefs, applyBuiltinOverride, getCodebuddyTeamHookDispatchCommand, getRawDispatchCommand, skipToolsWithoutShell } from './builtin-hooks.js';
-import { encodeCodebuddyProjectGate, isCodebuddyTeamGateForProject, parseCodebuddyTeamGate, regateCodebuddyTeamHookCommand } from './codebuddy-team-hooks.js';
-import type { BuiltinHookOverride } from './builtin-hooks.js';
-import { parseTeamHooks, readBuiltinOverride, resolveTeamHooks, teamHookToDef } from './resources/hooks.js';
+import { BUILTIN_HOOK_FORMS, builtinHookDefs, builtinHookForm, applyBuiltinOverride, getCodebuddyTeamHookDispatchCommand, getRawDispatchCommand, recognisedBuiltinHookDefs, skipToolsWithoutShell, WAITED_LOGIN_FORM } from './builtin-hooks.js';
+import { codebuddyTeamHookPayload, encodeCodebuddyProjectGate, isCodebuddyTeamGateForProject, parseCodebuddyTeamGate, regateCodebuddyTeamHookCommand } from './codebuddy-team-hooks.js';
+import type { BuiltinHookForm, BuiltinHookOverride } from './builtin-hooks.js';
+import { DeliveredFolders } from './resources/delivered-folders.js';
+import { deliverHookFolders, historicalFolderHookDef, pruneHookFolders, parseTeamHooks, readBuiltinOverride, resolveTeamHooks, teamHookToDef } from './resources/hooks.js';
 import { entryLayout } from './namespaced-entries.js';
 import { historicalContents } from './utils/team-history.js';
-import { getUserHome } from './utils/home.js';
-import { LEGACY_CLAUDE_HOOK_OTHER_HOST_SKIP, claudeHookOtherHostSkip, claudeHookUsesPowerShell, copilotRunsEntries } from './claude-hook-host.js';
+import { getUserHome, expandHome } from '@teamai/shared/home';
+import { LEGACY_CLAUDE_HOOK_OTHER_HOST_SKIP, claudeHookOtherHostSkip, claudeHookUsesPowerShell, copilotRunsEntries, readsClaudeSettings } from './claude-hook-host.js';
 import { gitCommonDir, listWorktrees, resolveAnchors } from './utils/git.js';
+import { staleWorkspaces } from './utils/partition.js';
+import { warnOnce } from './utils/warn-once.js';
 import {
   codexBuildSkewMessage, codexBuildsIdentity, keepCodexHookTrust, readCodexHookTrust, removeOwnedCodexProjectTrust, trustCodexHooks,
-  type CodexHookTrustReport, type CodexTrust,
+  type CodexAt, type CodexHookTrustReport, type CodexTrust,
 } from './codex-trust.js';
 import { codexDispatcherCheckouts, codexDispatcherProjects, dispatchedCodexHooks, isCodexTeamHookDispatcher, reconcileCodexDispatchers, runsFromCodexDispatcher, setCodexDispatcherHooks } from './codex-team-hooks.js';
 import type { CodexTeamHook } from './codex-team-hooks.js';
-import { channelsOf, hookFormatOf, hookSettingsFormatOf, selfLocalSettingsOf, TOOL_IDS, TOOLS, type HookFormat } from './tools.js';
+import { TOOL_IDS } from './tools.js';
+import { type HookFormat } from '@teamai/tool-core/definition';
+import { baseToolOf, channelsOf, hookFormatOf, hookSettingsFormatOf, hookSyntaxOf, selfLocalSettingsOf, toolInstancesFor, descriptorOf, toolOf, type DescriptorOf } from './tool-registry.js';
+import { acceptedCommandOf, acceptToolCommand } from './tool-instances.js';
 import { BRIDGED_TEAM_HOOK_EVENTS, bridgedTeamHookFile, isBridgedTeamHookTool } from './bridged-team-hooks.js';
-import { earlierHookAdapterDir, hookSettingsFile, installOf, locate, openclawWorkspaceDir, ownOf, workspaceHooksOf } from './locate.js';
-import { toolHome } from './tool-home.js';
+import { earlierHookAdapterDir, hookSettingsFile, installOf, locate, openclawWorkspaceDir, ownOf, toolPathUnder, workspaceHooksOf } from './locate.js';
+import { realHost, toolHome, toolHomeOf } from './tool-home.js';
+import { isWithin } from './utils/agent-path.js';
 
 export { claudeHookOtherHostSkip };
 
@@ -114,6 +121,8 @@ type HookEntry = {
   shell?: 'powershell';
   /** Per-hook timeout in seconds. Falls back to the tool default if omitted. */
   timeout?: number;
+  /** Claude Code starts the hook and does not wait for it. */
+  async?: true;
 };
 
 type HookMatcher = {
@@ -141,10 +150,13 @@ interface CursorHooksJson {
 type CodexHookEntry = {
   type: string;
   command: string;
+  statusMessage?: string;
   /** The command Codex runs instead on Windows, where its hook shell is PowerShell. */
   commandWindows?: string;
   timeout?: number;
   additionalContextLimit?: number;
+  /** Codex starts the hook and does not wait for it. */
+  async?: true;
 };
 
 type CodexHookMatcher = {
@@ -233,10 +245,32 @@ const CODEX_TRUST_GATE_TOOLS = new Set(['codex']);
 
 /**
  * True for a tool that gates hooks behind an explicit user trust step (only the
- * public `codex`). Exported so `hooks inject` / `doctor` can surface it.
+ * public `codex`, and an instance of it). Exported so `hooks inject` / `doctor` can surface it.
  */
 export function isCodexTrustGatedTool(tool: string): boolean {
-  return CODEX_TRUST_GATE_TOOLS.has(tool);
+  return CODEX_TRUST_GATE_TOOLS.has(baseToolOf(tool));
+}
+
+/**
+ * The Codex that trusts what teamai writes for `tool`: for an instance, its own home and, when it sets one, its own
+ * command once accepted, which hashes the hooks as that build does; else Codex's own builds in `codexHome`. A team
+ * instance's command no one accepted runs no build, so nothing trusts its hooks yet.
+ */
+function codexTrustAt(tool: string, codexHome: string, { justAccepted = false } = {}): CodexAt | { kind: 'unavailable'; reason: string } {
+  const instance = toolOf(tool)?.instance;
+
+  if (instance === undefined) return { codexHome };
+  const home = instance.home === undefined ? codexHome : toolHomeOf(tool)?.dir ?? codexHome;
+
+  if (instance.command === undefined) return { codexHome: home };
+  // A yes this run gave holds even when the trust file stayed locked and did not record it.
+  const accepted = justAccepted ? instance.command : acceptedCommandOf(instance);
+
+  if (accepted === undefined) {
+    return { kind: 'unavailable', reason: `${tool}: its command is not accepted on this machine yet, so no Codex build of it runs; run teamai pull in a terminal to review and accept it` };
+  }
+
+  return { codexHome: home, commands: [accepted], tool };
 }
 
 /**
@@ -285,6 +319,11 @@ export function reportCodexTrust(trust: CodexTrust | undefined, mode: 'all' | 'p
         + 'teamai leaves that choice to you: trust the project in Codex to load its configuration.');
 
       return;
+    case 'unaccepted':
+      warnOnce(`Did not trust the teamai hooks of ${trust.tool} in Codex: only its own command trusts them, and no one has accepted that command on this machine. `
+        + 'Run `teamai pull` in a terminal to review and accept it; until then Codex may skip those hooks.');
+
+      return;
     case 'disabled':
     case 'unavailable':
       if (mode === 'all') log.warn(codexTrustReminder());
@@ -309,6 +348,24 @@ const TEAMAI_COMMAND_MARKERS = [
   'teamai auto-recall', 'teamai todowrite-hint', 'teamai mr-hint', 'teamai hook-dispatch',
 ];
 
+/**
+ * Whether `command` is one of the built-in or legacy teamai hook commands.
+ * This is how teamai recognizes its own entries in every hook format except
+ * Claude's description prefix. A command that merely invokes teamai is not
+ * one: a member or team hook can run `teamai env exec`, `teamai recall` and
+ * so on.
+ */
+function isMarkedTeamaiHookCommand(command: string): boolean {
+  return TEAMAI_COMMAND_MARKERS.some((marker) => command.includes(marker));
+}
+
+/**
+ * Whether `command` invokes any teamai subcommand. A conservative probe for
+ * uninstall deciding a hook file may hold teamai's entries, never proof that
+ * an entry is teamai's: only {@link isMarkedTeamaiHookCommand} and a managed
+ * record say that, and reconciliation must not delete a member or team hook
+ * just because it runs teamai.
+ */
 function isTeamaiHookCommand(command: string): boolean {
   return /(?:^|"|\s)teamai\s/.test(command);
 }
@@ -319,6 +376,17 @@ function teamDefsForTool(teamDefs: HookDef[], tool: string): HookDef[] {
 }
 
 /**
+ * Whether `settingsPath` is `tool`'s hook file in the member's own tool home, the root `toolRoots` records included, or
+ * a project file a repository may commit.
+ */
+function hookFileDestination(tool: string, settingsPath: string, toolRoots: LocalConfig['toolRoots']): 'user' | 'project' {
+  const file = path.resolve(expandHome(settingsPath));
+  const homes = [toolHomeOf(tool)?.dir, recordedToolRootDir(tool, toolRoots) ?? undefined];
+
+  return homes.some((home) => home !== undefined && isWithin(file, home)) ? 'user' : 'project';
+}
+
+/**
  * Build the per-tool desired HookDef set: built-in (A) followed by team (B).
  * `teamOnly` leaves the built-ins out, for a file that holds team hooks only
  * (the main checkout's, see MAIN_CHECKOUT_TEAM_HOOK_TOOLS).
@@ -326,10 +394,10 @@ function teamDefsForTool(teamDefs: HookDef[], tool: string): HookDef[] {
 function desiredDefs(
   tool: string,
   teamDefs: HookDef[],
-  opts: { builtinOverride?: BuiltinHookOverride; teamOnly?: boolean },
+  opts: { builtinOverride?: BuiltinHookOverride; teamOnly?: boolean; builtinForm?: BuiltinHookForm },
 ): HookDef[] {
   // A bridged tool's file holds its team hooks alone: its bridge dispatches the built-ins itself.
-  const builtins = opts.teamOnly || isBridgedTeamHookTool(tool) ? [] : applyBuiltinOverride(builtinHookDefs(tool), opts.builtinOverride);
+  const builtins = opts.teamOnly || isBridgedTeamHookTool(tool) ? [] : applyBuiltinOverride(builtinHookDefs(tool, opts.builtinForm), opts.builtinOverride);
 
   return [...builtins, ...teamDefsForTool(teamDefs, tool)];
 }
@@ -352,6 +420,12 @@ export interface ReconcileHooksOptions {
   legacyManifestPath?: string;
   /** §4.8 team override of built-in hooks (disabled / timeout). */
   builtinOverride?: BuiltinHookOverride;
+  /** The form of the built-ins in this file: `reconcileHooks` sets it (`builtinHookFormOf`). */
+  builtinForm?: BuiltinHookForm;
+  /** Where `reconcileHooks` reads that form from; `version` when unset. */
+  builtinFormFrom?: BuiltinHookFormSource;
+  /** The member's recorded roots, so a hook file under one is read as theirs (`hookFileDestination`). */
+  toolRoots?: LocalConfig['toolRoots'];
   /** Project root used to gate non-self project-scope team hooks. */
   teamHookProjectRoot?: string;
   /** The roots of a workspace's children, which the gate leaves out (#913). */
@@ -410,9 +484,17 @@ export function teamHookHistory(localConfig: LocalConfig): TeamHookHistory {
     const unique = new Map<string, HookDef>();
 
     for (const version of versions) {
-      if (path.posix.basename(version.path) !== layout.file) continue;
+      const content = version.content.toString('utf8');
 
-      for (const hook of parseTeamHooks(version.content.toString('utf8')) ?? []) {
+      if (path.posix.basename(version.path) !== layout.file) {
+        // A hook folder's HOOK.yaml (#1787).
+        const def = historicalFolderHookDef(localConfig, version.path, content);
+
+        if (def) unique.set(JSON.stringify(def), def);
+        continue;
+      }
+
+      for (const hook of parseTeamHooks(content) ?? []) {
         const def = teamHookToDef(hook);
         unique.set(JSON.stringify(def), def);
       }
@@ -466,6 +548,7 @@ const FileHookSchema = z.object({
   commandWindows: OptionalTextSchema,
   args: z.array(z.unknown()).optional().catch(undefined),
   timeout: z.number().optional().catch(undefined),
+  async: z.boolean().optional().catch(undefined),
 }).catch({});
 
 /**
@@ -586,22 +669,31 @@ async function judgeUnrecordedTeamEntries(
   const loadRenders = async () => {
     if (renders) return renders;
     const history = await opts.teamHookHistory!();
-    const historicalDefs = scopedTeamDefs(history, opts.teamHookProjectRoot, tool, false, opts.teamHookChildRoots);
+    const historicalDefs = scopedTeamDefs(history, opts.teamHookProjectRoot, { tool, file }, false, opts.teamHookChildRoots);
 
     // A render under the previous host guard still proves ownership.
-    if (format === 'claude' && tool === 'claude') historicalDefs.push(...scopedTeamDefs(history, opts.teamHookProjectRoot, tool, true, opts.teamHookChildRoots));
+    if (format === 'claude' && tool === 'claude') historicalDefs.push(...scopedTeamDefs(history, opts.teamHookProjectRoot, { tool, file }, true, opts.teamHookChildRoots));
 
     return renders = [...teamDefsForTool(scopedDefs, tool), ...teamDefsForTool(historicalDefs, tool)]
-      .map(def => ({ def, ...render(def) }));
+      .flatMap((def) => {
+        const current = { def, ...render(def) };
+
+        if (format !== 'codex') return [current];
+        // Older Codex entries have no label; only their exact render proves ownership.
+        const legacy = toCodexEntry(def);
+        delete legacy.hooks[0].statusMessage;
+
+        return [current, { def, event: def.event, entry: legacy }];
+      });
   };
 
-  const marked = (command: string) => TEAMAI_COMMAND_MARKERS.some((m) => command.includes(m));
+  const marked = isMarkedTeamaiHookCommand;
   // A held hook's entry (#913) is judged even where the format's built-in handling would claim it.
   const held = new Set(opts.removeAll ? [] : opts.heldTeamHookIds ?? []);
 
   // Whether the format's built-in handling claims an entry by its command.
-  const builtinClaims = (commands: string[]): boolean => format === 'cursor' ? commands.some(isTeamaiHookCommand)
-    : (format === 'copilot' || format === 'zcode') && commands.some(marked);
+  const builtinClaims = (commands: string[]): boolean =>
+    (format === 'cursor' || format === 'copilot' || format === 'zcode') && commands.some(marked);
 
   // The commands each reconciler owns an entry by; none for an entry its built-in handling claims while nothing is held.
   const commandsOf = (event: string, entry: HookFileEntry | null): string[] => {
@@ -651,7 +743,10 @@ async function judgeUnrecordedTeamEntries(
           : commands.includes(record.command));
 
       if (owned) continue;
-      let matches = (await loadRenders()).filter((r) => r.event === event && isDeepStrictEqual(r.entry, entry));
+      // A hook folder's earlier revision renders its folder at any version (#1787).
+      const anyVersion = (value: JsonValue): JsonValue => mapStrings(value, DeliveredFolders.withoutVersions);
+      const sameAnyVersion = (rendered: JsonValue, installed: JsonValue): boolean => isDeepStrictEqual(anyVersion(rendered), anyVersion(installed));
+      let matches = (await loadRenders()).filter((r) => r.event === event && sameAnyVersion(r.entry, entry));
       // A held entry installed before a child was set up carries that day's gate (#913): with only
       // this workspace's gate rendered for today's children, it equals the render of the one held
       // hook it is. It is adopted as installed; the held pass then gates it again.
@@ -661,7 +756,7 @@ async function judgeUnrecordedTeamEntries(
         const root = opts.teamHookProjectRoot;
         const childRoots = opts.teamHookChildRoots ?? [];
         const regated = mapStrings(entry, (value) => regateTeamHookCommand(value, root, childRoots) ?? value);
-        const candidates = (await loadRenders()).filter((r) => r.event === event && isDeepStrictEqual(r.entry, regated));
+        const candidates = (await loadRenders()).filter((r) => r.event === event && sameAnyVersion(r.entry, regated));
         const candidateIds = new Set(candidates.map((r) => r.def.key));
 
         if (candidateIds.size === 1 && held.has(candidates[0].def.key)) {
@@ -676,7 +771,9 @@ async function judgeUnrecordedTeamEntries(
 
       if (ids.length === 1) {
         const { def } = matches[0];
-        const adopted: ManagedHookRecord = { id: ids[0], event: def.event, command: installedCommand?.(def) ?? def.command };
+        // The command as installed: a folder's version is the entry's, not the render's.
+        const asInstalled = commands.find((installed) => DeliveredFolders.withoutVersions(installed) === DeliveredFolders.withoutVersions(def.command)) ?? def.command;
+        const adopted: ManagedHookRecord = { id: ids[0], event: def.event, command: installedCommand?.(def) ?? asInstalled };
 
         if (def.matcher && def.matcher !== '*') adopted.matcher = def.matcher;
 
@@ -1034,6 +1131,7 @@ function regateTeamHookCommand(command: string, projectRoot: string, childRoots:
  */
 async function regateHeldTeamHooks(
   settingsPath: string,
+  tool: string,
   held: ManagedHookRecord[],
   projectRoot: string,
   childRoots: readonly string[],
@@ -1049,10 +1147,10 @@ async function regateHeldTeamHooks(
   if (regated.size === 0) return held;
   const swap = (value: JsonValue): JsonValue => mapStrings(value, (command) => regated.get(command) ?? command);
   const file = expandHome(settingsPath);
-  const contents = await readJsonObject(file);
+  const contents = await readJsonObject(file, hookSyntaxOf(tool));
 
   if (contents.kind !== 'ok' || !isJsonValue(contents.value)) return held;
-  await writeJson(file, swap(contents.value));
+  await writeHookFile(file, swap(contents.value));
 
   // SAFETY: mapStrings keeps every field of a record in place with its JSON type, and swaps only a
   // held command for its regated form, so each result is the record with its commands regated.
@@ -1141,10 +1239,12 @@ function isProjectGatedCommand(command: string): boolean {
  * `tool` here keys the cursor/copilot wrapper, which is orthogonal to the
  * project gate: the gate lost its per-tool form once every render became POSIX
  * (CodeBuddy's Windows hooks run through Git Bash), but this wrapper still
- * needs to know which tool it is rendering for.
+ * needs to know which tool it is rendering for, and `file` which file it
+ * renders into: an instance's hooks are in a Claude settings file in a project
+ * and in a home of its own in user scope.
  */
-function skipWhenAnotherHostLoadsClaudeSettings(def: HookDef, tool: string, legacyGuard = false): string {
-  if (tool !== 'claude') return def.command;
+function skipWhenAnotherHostLoadsClaudeSettings(def: HookDef, { tool, file }: HookFileTarget, legacyGuard = false): string {
+  if (!readsClaudeSettings(tool, { file })) return def.command;
 
   const guard = legacyGuard ? LEGACY_CLAUDE_HOOK_OTHER_HOST_SKIP
     : claudeHookOtherHostSkip(CLAUDE_TO_COPILOT_EVENTS[def.event], toCopilotEntry(def).matcher, def.command);
@@ -1184,9 +1284,9 @@ function gatedProjectRoot(command: string): string | null {
  * HOME, which every worktree reads from its first session. Every other tool
  * keeps its team hooks in HOME behind a `$PWD` gate.
  */
-type MainCheckoutTeamHookTool = { [T in ToolId]: (typeof TOOLS)[T]['hooks']['teamHooks'] extends 'main-checkout' ? T : never }[ToolId];
+type MainCheckoutTeamHookTool = { [T in ToolId]: DescriptorOf<T>['hooks']['teamHooks'] extends 'main-checkout' ? T : never }[ToolId];
 
-const MAIN_CHECKOUT_TEAM_HOOK_TOOLS = TOOL_IDS.filter((tool): tool is MainCheckoutTeamHookTool => TOOLS[tool].hooks.teamHooks === 'main-checkout');
+const MAIN_CHECKOUT_TEAM_HOOK_TOOLS = TOOL_IDS.filter((tool): tool is MainCheckoutTeamHookTool => descriptorOf(tool).hooks.teamHooks === 'main-checkout');
 
 /** Where a non-self project scope keeps Claude/Codex team hooks. */
 export interface MainCheckoutHooks {
@@ -1245,8 +1345,8 @@ export async function resolveMainCheckoutHooks(
     const manifestRoot = path.join(getDataHome(localConfig), 'workspaces', managedMcpWorkspaceId(root));
     const anchors = await resolveAnchors(root);
 
-    const original = anchors?.projectAnchor === await gitCommonDir(root)
-      || anchors?.projectAnchor === root;
+    const original = anchors?.repoAnchor === await gitCommonDir(root)
+      || anchors?.repoAnchor === root;
 
     const hooks: MainCheckoutHooks = {
       root, current: canonicalProjectRoot(localConfig.projectRoot), worktreeScoped,
@@ -1439,7 +1539,7 @@ export async function codexTeamHookProject(localConfig: LocalConfig): Promise<st
   const anchors = await resolveAnchors(localConfig.projectRoot);
 
   const root = anchors?.mainCheckout === null ? anchors.workspaceRoot
-    : anchors?.projectAnchor ?? canonicalProjectRoot(localConfig.projectRoot);
+    : anchors?.repoAnchor ?? canonicalProjectRoot(localConfig.projectRoot);
 
   return root === canonicalProjectRoot(getUserHome()) ? null : root;
 }
@@ -1454,16 +1554,17 @@ export async function codexTeamHookCheckout(localConfig: LocalConfig): Promise<s
   return canonicalProjectRoot(anchors?.workspaceRoot ?? localConfig.projectRoot);
 }
 
-/** `~/.codex/hooks.json` as this scope resolves Codex's user hook file, or null. */
+/** Codex's user hook file, `~/.codex/hooks.json` in the Codex home the member recorded, or null. */
 function codexHomeHooksFile(teamConfig: TeamaiConfig, localConfig: LocalConfig): string | null {
   const settings = scopedToolPaths(teamConfig, { ...localConfig, scope: 'user' })[CODEX_TOOL_ID]?.settings;
+  const home = canonicalProjectRoot(getUserHome());
 
-  return settings ? path.join(canonicalProjectRoot(getUserHome()), settings) : null;
+  return settings ? toolPathUnder(CODEX_TOOL_ID, home, settings, realHost({ home })) : null;
 }
 
 /**
  * The dispatcher index keys holding registrations of `localConfig`'s project
- * identity (its `projectAnchor`). A checkout registers under:
+ * identity (its `repoAnchor`). A checkout registers under:
  * - its main checkout, for a plain repository and its linked worktrees;
  * - the Git directory, for a `--separate-git-dir` repository's main checkout,
  *   and for its linked worktrees when `core.worktree` names a main checkout;
@@ -1472,12 +1573,12 @@ function codexHomeHooksFile(teamConfig: TeamaiConfig, localConfig: LocalConfig):
  * So a key belongs when it is the identity itself, or a checkout that resolves to it.
  */
 async function codexDispatcherKeysOf(localConfig: LocalConfig, project: string): Promise<string[]> {
-  const identity = (await resolveAnchors(localConfig.projectRoot))?.projectAnchor;
+  const identity = (await resolveAnchors(localConfig.projectRoot))?.repoAnchor;
   const keys: string[] = [];
 
   for (const key of await codexDispatcherProjects()) {
     if (key === project || (identity && (key === identity
-      || (await pathExists(path.join(key, '.git')) && (await resolveAnchors(key))?.projectAnchor === identity)))) keys.push(key);
+      || (await pathExists(path.join(key, '.git')) && (await resolveAnchors(key))?.repoAnchor === identity)))) keys.push(key);
   }
 
   return keys;
@@ -1629,7 +1730,7 @@ async function heldCodexFileHooks(file: string, recorded: readonly ManagedHookRe
   const records = recorded.filter((record) => held.has(record.id));
 
   if (records.length === 0) return [];
-  const hooks = (await readHookFile<CodexHooksJson>(expandHome(file), {}, 'codex')).hooks ?? {};
+  const hooks = (await readHookFile<CodexHooksJson>(expandHome(file), {}, 'codex', 'json')).hooks ?? {};
   const found: CodexTeamHook[] = [];
 
   for (const record of records) {
@@ -1832,19 +1933,85 @@ async function staleCheckoutGateRoots(
   return [...roots];
 }
 
+/**
+ * A removed checkout's root as its gate was rendered while it existed (canonicalProjectRoot): its nearest existing
+ * ancestor's realpath, then the rest of the path.
+ */
+async function canonicalRemovedRoot(root: string): Promise<string> {
+  const parent = path.dirname(root);
+
+  return realpath(root).catch(async () => parent === root ? root : path.join(await canonicalRemovedRoot(parent), path.basename(root)));
+}
+
+/**
+ * Take back the team hooks a removed checkout of this repository wrote in HOME behind its `$PWD` gate: a project
+ * install of ZCode or a bridged tool. A self-mode worktree's entries there run the hook folders it delivered in its
+ * own `.teamai/delivered/` (#1787). They are recorded in the checkout's `workspaces/<id>/managed-hooks.json`, which
+ * pull prunes with the rest of that directory. So pull calls this once per run, just before that prune, and
+ * `doctor --fix` calls it too; nothing else does.
+ */
+export async function releaseRemovedCheckoutHooks(teamConfig: TeamaiConfig, localConfig: LocalConfig): Promise<void> {
+  if (localConfig.scope !== 'project' || !localConfig.projectRoot) return;
+  const toolPaths = hookToolPathsForConfig(teamConfig, localConfig);
+
+  for (const { root } of await staleWorkspaces(getDataHome(localConfig), localConfig.projectRoot)) {
+    if (root === null) continue;
+    const manifestPath = getManagedHooksPath({ ...localConfig, projectRoot: root });
+    const gateRoot = await canonicalRemovedRoot(root);
+
+    for (const tool of Object.keys(await readManifest(manifestPath))) {
+      const settings = toolPaths[tool]?.settings;
+
+      const file = isBridgedTeamHookTool(tool) ? bridgedTeamHookFile(tool)
+        : channelsOf(tool).hooks.self === 'user' && hookSettingsFormatOf(tool) !== null && settings !== undefined
+          ? hookSettingsFile(tool, getUserHome(), settings) : null;
+
+      if (file !== null && await pathExists(file)) {
+        await reconcileHooks(file, tool, [], { manifestPath, removeAll: true, teamOnly: true, teamHookProjectRoot: gateRoot });
+      }
+    }
+  }
+}
+
+/**
+ * A self-mode hook folder's command as `tool` runs it from a project file: the folder's path relative to the tool's
+ * project-directory variable, when `TOOLS` records one (#1787, common rule 10), referenced as the hook's shell reads an
+ * environment variable. Any other command is left as rendered.
+ */
+function projectFolderCommand(def: HookDef, tool: string, powershell: boolean): string {
+  const variable = channelsOf(tool).hooks.projectDirVariable;
+
+  if (!def.folder || def.folder.projectRoot === null || variable === undefined) return def.command;
+
+  return DeliveredFolders.render(def.folder.command, {
+    type: 'hooks',
+    dest: def.folder.dest,
+    project: { root: def.folder.projectRoot, variable: powershell ? `$env:${variable}` : `$${variable}` },
+  });
+}
+
+/** The tool a team hook is rendered for, and the settings file it is rendered into. */
+interface HookFileTarget {
+  readonly tool: string;
+  readonly file: string;
+}
+
 function scopedTeamDefs(
   teamDefs: HookDef[],
   projectRoot: string | undefined,
-  tool: string,
+  { tool, file }: HookFileTarget,
   legacyGuard = false,
   childRoots: readonly string[] = [],
   codebuddyDualRunner = false,
 ): HookDef[] {
   const prepared = teamDefs.map((def) => {
-    const next: HookDef = { ...def, command: skipWhenAnotherHostLoadsClaudeSettings(def, tool, legacyGuard) };
+    const powershell = baseToolOf(tool) === 'claude' && def.source === 'team' && process.platform === 'win32' && !legacyGuard
+      && claudeHookUsesPowerShell();
 
-    if (tool === 'claude' && def.source === 'team' && process.platform === 'win32' && !legacyGuard
-      && claudeHookUsesPowerShell()) next.shell = 'powershell';
+    const rendered: HookDef = { ...def, command: projectFolderCommand(def, tool, powershell) };
+    const next: HookDef = { ...rendered, command: skipWhenAnotherHostLoadsClaudeSettings(rendered, { tool, file }, legacyGuard) };
+
+    if (powershell) next.shell = 'powershell';
 
     return next;
   });
@@ -1871,7 +2038,7 @@ function scopedTeamDefs(
 
 function manifestRecordsForTool(
   teamDefs: HookDef[],
-  tool: string,
+  { tool, file }: HookFileTarget,
   removeAll: boolean,
   projectRoot?: string,
   childRoots: readonly string[] = [],
@@ -1880,7 +2047,7 @@ function manifestRecordsForTool(
   if (removeAll) return [];
 
   // The command as the file holds it, the children's gate included (#913).
-  return teamDefsForTool(scopedTeamDefs(teamDefs, projectRoot, tool, false, childRoots, codebuddyDualRunner), tool).map((d) => (
+  return teamDefsForTool(scopedTeamDefs(teamDefs, projectRoot, { tool, file }, false, childRoots, codebuddyDualRunner), tool).map((d) => (
     d.matcher && d.matcher !== '*'
       ? { id: d.key, event: d.event, matcher: d.matcher, command: d.command }
       : { id: d.key, event: d.event, command: d.command }
@@ -1895,6 +2062,8 @@ function toClaudeEntry(def: HookDef): HookMatcher {
   if (def.shell) hook.shell = def.shell;
 
   if (def.timeout !== undefined) hook.timeout = def.timeout;
+
+  if (def.async) hook.async = true;
 
   return { matcher: def.matcher ?? '*', hooks: [hook], description: def.description };
 }
@@ -1919,13 +2088,19 @@ function toCursorEntry(def: HookDef): CursorHookEntry {
 function toCodexEntry(def: HookDef): CodexHookMatcher {
   const commandWindows = codexWindowsCommand(def.command);
 
-  const hook: CodexHookEntry = { type: 'command', command: def.command };
+  const hook: CodexHookEntry = {
+    type: 'command',
+    command: def.command,
+    statusMessage: def.source === 'team' ? def.key : `teamai-${def.event}`,
+  };
 
   if (commandWindows !== undefined) hook.commandWindows = commandWindows;
 
   if (def.timeout !== undefined) hook.timeout = def.timeout;
 
   if (def.additionalContextLimit !== undefined) hook.additionalContextLimit = def.additionalContextLimit;
+
+  if (def.async) hook.async = true;
   const entry: CodexHookMatcher = { hooks: [hook] };
 
   if (def.matcher && def.matcher !== '*') entry.matcher = def.matcher;
@@ -1938,6 +2113,20 @@ function toCodexEntry(def: HookDef): CodexHookMatcher {
 // machines where Git Bash cannot be found, and for the Codex tools, which get
 // their Windows form through `commandWindows`).
 const BUILTIN_DISPATCH_COMMAND_RE = /^("[^"]+"|bash) -lc "(teamai hook-dispatch [^"]+) 2>\/dev\/null" \|\| true$/;
+
+/** A login-deferred built-in (`getLoginDeferredDispatchCommand`): its `else` branch is today's command without `|| true`. */
+const LOGIN_DEFERRED_COMMAND_RE = /^if \[ -x [^\]]+ \]; then [^;]+; else (.+); fi \|\| true$/;
+
+/**
+ * The launcher and the `teamai hook-dispatch …` text of a built-in command in either form, from which each Windows
+ * form is derived; undefined for any other command.
+ */
+function builtinDispatchOf(command: string): { launcher: string; dispatch: string } | undefined {
+  const deferred = LOGIN_DEFERRED_COMMAND_RE.exec(command);
+  const match = BUILTIN_DISPATCH_COMMAND_RE.exec(deferred ? `${deferred[1]} || true` : command);
+
+  return match ? { launcher: match[1], dispatch: match[2] } : undefined;
+}
 
 /**
  * The `commandWindows` of a built-in Codex entry. `commandWindows` selects the
@@ -1953,26 +2142,26 @@ const BUILTIN_DISPATCH_COMMAND_RE = /^("[^"]+"|bash) -lc "(teamai hook-dispatch 
  * keeps the single command its author wrote because its exit status can block.
  */
 function codexWindowsCommand(command: string): string | undefined {
-  const match = command.match(BUILTIN_DISPATCH_COMMAND_RE);
+  const builtin = builtinDispatchOf(command);
 
-  if (!match) return undefined;
+  if (!builtin) return undefined;
 
-  return `cmd.exe /d /s /c "${match[2]} 2>nul & exit /b 0"`;
+  return `cmd.exe /d /s /c "${builtin.dispatch} 2>nul & exit /b 0"`;
 }
 
 /** Render a valid PowerShell equivalent for TeamAI's generated bash wrapper. */
 function copilotPowershellCommand(command: string): string {
-  const match = command.match(BUILTIN_DISPATCH_COMMAND_RE);
+  const builtin = builtinDispatchOf(command);
 
-  if (!match) return command;
+  if (!builtin) return command;
 
   // PowerShell needs the call operator before a quoted executable path, and
   // `|| true` maps to `; exit 0`. The dispatch command inside is
   // builtin-generated (no `$`, backticks or double quotes), so echoing it
   // inside a double-quoted PowerShell string is interpolation-safe.
-  return match[1] === 'bash'
-    ? `${match[2]} 2>$null; exit 0`
-    : `& ${match[1]} -lc "${match[2]} 2>/dev/null"; exit 0`;
+  return builtin.launcher === 'bash'
+    ? `${builtin.dispatch} 2>$null; exit 0`
+    : `& ${builtin.launcher} -lc "${builtin.dispatch} 2>/dev/null"; exit 0`;
 }
 
 function copilotGlobalSource(file: string): string {
@@ -2102,12 +2291,12 @@ function isBuiltinClaudeEntry(entry: Pick<HookFileEntry, 'description' | 'hooks'
   return TEAMAI_COMMAND_MARKERS.some((marker) => cmd.includes(marker));
 }
 
-/** Match standard built-ins exactly when cleaning a project team-only file. */
+/** Match standard built-ins exactly, current or retired, when cleaning a project team-only file. */
 function isExactBuiltinEntry(event: string, tool: string, entry: HookFileEntry): boolean {
   if (entry.hooks?.length !== 1 || entry.hooks[0].type !== 'command') return false;
   const command = entry.hooks[0].command;
 
-  return builtinHookDefs(tool).some((def) => {
+  return recognisedBuiltinHookDefs(tool).some((def) => {
     if (def.event !== event || (entry.matcher ?? '*') !== (def.matcher ?? '*')) return false;
     const dispatch = /\bhook-dispatch ([a-z-]+)/.exec(def.command)?.[1];
 
@@ -2204,7 +2393,7 @@ async function reconcileClaudeFormat(
 
   const expanded = expandHome(settingsPath);
   await ensureDir(path.dirname(expanded));
-  const settings: ClaudeSettingsJson = await readHookFile<ClaudeSettingsJson>(expanded, {}, 'claude');
+  const settings: ClaudeSettingsJson = await readHookFile<ClaudeSettingsJson>(expanded, {}, 'claude', hookSyntaxOf(tool));
 
   if (!settings.hooks) settings.hooks = {};
 
@@ -2235,7 +2424,7 @@ async function reconcileClaudeFormat(
   }
 
   if (changed) {
-    await writeJson(expanded, settings);
+    await writeHookFile(expanded, settings);
     log.success(`${opts.removeAll ? 'Removed' : 'Updated'} teamai hooks in ${settingsPath}`);
   } else {
     log.debug(`teamai hooks already up-to-date in ${settingsPath}`);
@@ -2254,7 +2443,7 @@ async function reconcileCursorFormat(
 ): Promise<void> {
   const expanded = expandHome(hooksPath);
   await ensureDir(path.dirname(expanded));
-  const hooksJson: CursorHooksJson = await readHookFile<CursorHooksJson>(expanded, { version: 1, hooks: {} }, 'cursor');
+  const hooksJson: CursorHooksJson = await readHookFile<CursorHooksJson>(expanded, { version: 1, hooks: {} }, 'cursor', hookSyntaxOf(tool));
 
   if (!hooksJson.version) hooksJson.version = 1;
 
@@ -2263,7 +2452,7 @@ async function reconcileCursorFormat(
   const isManaged = (entry: JsonValue): boolean => {
     const command = hookFileEntryOf(entry)?.command;
 
-    return command !== undefined && (isTeamaiHookCommand(command) || priorTeamCommands.has(command));
+    return command !== undefined && (isMarkedTeamaiHookCommand(command) || priorTeamCommands.has(command));
   };
 
   const defs = opts.removeAll ? [] : desiredDefs(tool, teamDefs, opts);
@@ -2313,7 +2502,7 @@ async function reconcileCursorFormat(
   }
 
   if (changed) {
-    await writeJson(expanded, hooksJson);
+    await writeHookFile(expanded, hooksJson);
     log.success(`${opts.removeAll ? 'Removed' : 'Updated'} teamai hooks in ${hooksPath}`);
   } else {
     log.debug(`teamai hooks already up-to-date in ${hooksPath}`);
@@ -2402,7 +2591,7 @@ export async function removeCopilotGlobalBuiltins(): Promise<void> {
 
 /** Upgrade only the source marker when unresolved team hooks require retaining the installed set. */
 async function markCopilotGlobalBuiltins(file: string): Promise<void> {
-  const json = await readHookFile<CopilotHooksJson>(file, { version: COPILOT_HOOK_SCHEMA_VERSION, hooks: {} }, 'copilot');
+  const json = await readHookFile<CopilotHooksJson>(file, { version: COPILOT_HOOK_SCHEMA_VERSION, hooks: {} }, 'copilot', hookSyntaxOf(COPILOT_TOOL_ID));
   const commands = new Set(builtinHookDefs(COPILOT_TOOL_ID).flatMap(def => copilotEntryCommands(toCopilotEntry(def))));
   let changed = false;
 
@@ -2426,7 +2615,7 @@ async function markCopilotGlobalBuiltins(file: string): Promise<void> {
     }
   }
 
-  if (changed) await writeJson(file, json);
+  if (changed) await writeHookFile(file, json);
 }
 
 async function reconcileCopilotFormat(
@@ -2449,7 +2638,7 @@ async function reconcileCopilotFormat(
   const hooksJson: CopilotHooksJson = await readHookFile<CopilotHooksJson>(expanded, {
     version: COPILOT_HOOK_SCHEMA_VERSION,
     hooks: {},
-  }, 'copilot');
+  }, 'copilot', hookSyntaxOf(tool));
 
   let changed = hooksJson.version !== COPILOT_HOOK_SCHEMA_VERSION;
   hooksJson.version = COPILOT_HOOK_SCHEMA_VERSION;
@@ -2519,7 +2708,7 @@ async function reconcileCopilotFormat(
     await rm(expanded, { force: true });
     log.success(`Removed ${hooksPath}: no hooks left in it`);
   } else if (changed || !existed) {
-    await writeJson(expanded, hooksJson);
+    await writeHookFile(expanded, hooksJson);
     log.success(`${opts.removeAll ? 'Removed' : 'Updated'} teamai hooks in ${hooksPath}`);
   } else {
     log.debug(`teamai hooks already up-to-date in ${hooksPath}`);
@@ -2552,16 +2741,18 @@ type CodexHookPlan = Record<string, CodexGroupSlot[] | null>;
  * byte-identical (#993). Codex keys a member's approval of a group by its
  * position (#1250), so a write that moves a kept group in the public Codex's
  * file carries the approvals of the groups that moved to their new keys, unless
- * `codexTrust` is disabled; no other write starts Codex. True when the file was
- * written.
+ * `codexTrust` is disabled. `withdrawsDroppedTrust` also takes the approvals of
+ * the handlers the write drops out of Codex's config; no other write starts
+ * Codex. True when the file was written.
  */
 export async function editCodexHookFile(
   file: string,
   tool: string,
   plan: (hooks: Readonly<Record<string, readonly JsonValue[]>>) => CodexHookPlan,
   codexTrust: CodexTrustPolicy,
+  { withdrawsDroppedTrust = false } = {},
 ): Promise<boolean> {
-  const doc = await readHookFile<CodexHooksJson>(file, {}, 'codex');
+  const doc = await readHookFile<CodexHooksJson>(file, {}, 'codex', hookSyntaxOf(tool));
   // readHookFile refused a file whose hooks are not an object of lists.
   const hooks = doc.hooks ?? {};
   const next = { ...hooks };
@@ -2607,24 +2798,58 @@ export async function editCodexHookFile(
 
   const write = async (): Promise<void> => {
     await ensureDir(path.dirname(file));
-    await writeJson(file, codexFormatDocument(tool, { ...doc, hooks: next }));
+    await writeHookFile(file, codexFormatDocument(tool, { ...doc, hooks: next }));
   };
 
-  if (codexTrust.kind === 'disabled' || !isCodexTrustGatedTool(tool) || [...retained].every(([to, from]) => to === from)) {
+  const keptFrom = new Set(retained.values());
+
+  const dropsHandlers = Object.entries(hooks).some(([event, groups]) => groups.some((group, index) =>
+    hookFileEntryOf(group)?.hooks?.some((_, handler) => !keptFrom.has(codexHookKey(file, event, index, handler)))));
+
+  if (codexTrust.kind === 'disabled' || !isCodexTrustGatedTool(tool)
+    || ([...retained].every(([to, from]) => to === from) && !(withdrawsDroppedTrust && dropsHandlers))) {
     await write();
 
     return true;
   }
 
-  const dir = path.dirname(file);
-  const cwd = canonicalProjectRoot(dir) === canonicalProjectRoot(codexTrust.codexHome) ? getUserHome() : path.dirname(dir);
-  const trust = await keepCodexHookTrust({ codexHome: codexTrust.codexHome, cwd, file }, retained, write);
+  const at = codexTrustAt(tool, codexTrust.codexHome);
 
-  if (trust.kind === 'failed') {
-    log.warn(`Codex may skip the hooks that moved in ${file} until you approve them in /hooks: ${trust.reason}`);
+  if ('kind' in at) {
+    await write();
+    log.warn(`Codex may skip the hooks that moved in ${file} until you approve them in /hooks: ${at.reason}`);
+
+    return true;
   }
 
+  const dir = path.dirname(file);
+  const inHome = canonicalProjectRoot(dir) === canonicalProjectRoot(at.codexHome);
+  const cwd = inHome ? getUserHome() : path.dirname(dir);
+
+  // A project's file is read by Codex at the home of each tool that trusts the project, so each keeps its approvals. A
+  // home that does not exist holds none, and Codex started there would make it.
+  const homes = inHome ? [at] : [...new Map([at, ...codexTrustTools().flatMap((other) => {
+    const reads = codexTrustAt(other, codexTrust.codexHome);
+
+    return 'kind' in reads || !existsSync(reads.codexHome) ? [] : [reads];
+  })].map((one) => [canonicalProjectRoot(one.codexHome), one])).values()];
+
+  const kept = homes.reduceRight<() => Promise<void>>((inner, home) => async () => {
+    const trust = await keepCodexHookTrust({ ...home, cwd, file }, retained, inner);
+
+    if (trust.kind === 'failed') {
+      log.warn(`Codex may skip the hooks that moved in ${file} until you approve them in /hooks: ${trust.reason}`);
+    }
+  }, write);
+
+  await kept();
+
   return true;
+}
+
+/** Codex and each instance of it this process knows: the tools whose homes a Codex trust pass covers. */
+function codexTrustTools(): string[] {
+  return [CODEX_TOOL_ID, ...toolInstancesFor('use').flatMap(({ kind, name }) => kind === 'instance' && baseToolOf(name) === CODEX_TOOL_ID ? [name] : [])];
 }
 
 async function reconcileCodexFormat(
@@ -2701,7 +2926,7 @@ async function reconcileCodexFormat(
       });
 
       return [event, slots];
-    })), opts.codexTrust ?? { kind: 'disabled' });
+    })), opts.codexTrust ?? { kind: 'disabled' }, { withdrawsDroppedTrust: opts.removeAll === true });
 
   if (changed) {
     log.success(`${opts.removeAll ? 'Removed' : 'Updated'} teamai hooks in ${hooksPath}`);
@@ -2798,7 +3023,7 @@ async function reconcileZcodeFormat(
   // .mjs, and only Windows ever wrote one — drop it everywhere so a stale copy
   // cannot sit in ~/.zcode forever.
   await rm(zcodeLegacyLauncherPath(expanded), { force: true });
-  const cfg: ZcodeHooksJson = await readHookFile<ZcodeHooksJson>(expanded, {}, 'zcode');
+  const cfg: ZcodeHooksJson = await readHookFile<ZcodeHooksJson>(expanded, {}, 'zcode', hookSyntaxOf(tool));
 
   if (!cfg.hooks) cfg.hooks = {};
   let changed = false;
@@ -2899,7 +3124,7 @@ async function reconcileZcodeFormat(
   }
 
   if (changed) {
-    await writeJson(expanded, cfg);
+    await writeHookFile(expanded, cfg);
     log.success(`${opts.removeAll ? 'Removed' : 'Updated'} teamai hooks in ${settingsPath}`);
   } else {
     log.debug(`teamai hooks already up-to-date in ${settingsPath}`);
@@ -3063,7 +3288,7 @@ export async function applyAgentHook(
       log.debug(`agent hook [${def.slug}] already up-to-date in ${settingsPath}`);
     }
   } else {
-    const settings: ClaudeSettingsJson = await readHookFile<ClaudeSettingsJson>(expanded, {}, format);
+    const settings: ClaudeSettingsJson = await readHookFile<ClaudeSettingsJson>(expanded, {}, format, hookSyntaxOf(tool));
 
     if (!settings.hooks) settings.hooks = {};
     const existing = settings.hooks[def.event] ?? [];
@@ -3072,7 +3297,7 @@ export async function applyAgentHook(
 
     if (JSON.stringify(existing) !== JSON.stringify(newArr)) {
       settings.hooks[def.event] = newArr;
-      await writeJson(expanded, settings);
+      await writeHookFile(expanded, settings);
       log.success(`Installed agent hook [${def.slug}] in ${settingsPath}`);
     } else {
       log.debug(`agent hook [${def.slug}] already up-to-date in ${settingsPath}`);
@@ -3111,7 +3336,7 @@ export async function removeAgentHook(
 
     if (written) log.success(`Removed agent hook [${opts.slug}] from ${settingsPath}`);
   } else {
-    const settings: ClaudeSettingsJson = await readHookFile<ClaudeSettingsJson>(expanded, {}, format);
+    const settings: ClaudeSettingsJson = await readHookFile<ClaudeSettingsJson>(expanded, {}, format, hookSyntaxOf(tool));
 
     if (!settings.hooks) return;
     let changed = false;
@@ -3132,7 +3357,7 @@ export async function removeAgentHook(
     }
 
     if (changed) {
-      await writeJson(expanded, settings);
+      await writeHookFile(expanded, settings);
       log.success(`Removed agent hook [${opts.slug}] from ${settingsPath}`);
     }
   }
@@ -3150,7 +3375,7 @@ export async function applyBridgedAgentHook(tool: string, def: AgentHookDef): Pr
 
 /** Whether `tool`'s bridged file holds the agent hook `slug`. */
 export async function hasBridgedAgentHook(tool: string, slug: string): Promise<boolean> {
-  const settings = await readHookFile<ClaudeSettingsJson>(bridgedTeamHookFile(tool), {}, 'claude');
+  const settings = await readHookFile<ClaudeSettingsJson>(bridgedTeamHookFile(tool), {}, 'claude', 'json');
 
   return Object.values(settings.hooks ?? {}).some((entries) => entries.some((entry) => isAgentClaudeEntry(hookFileEntryOf(entry), slug)));
 }
@@ -3245,8 +3470,8 @@ function hookEventsProblem(json: JsonValue, format: HookFormat): string | null {
  * stops here, the file left byte-identical and nothing recorded, and the first pull after the
  * repair writes it. The entries in each list are as the member wrote them.
  */
-export async function readHookFile<T>(file: string, fallback: T, format: HookFormat): Promise<T> {
-  const read = await readJsonObject(file);
+export async function readHookFile<T>(file: string, fallback: T, format: HookFormat, syntax: JsonSyntax): Promise<T> {
+  const read = await readJsonObject(file, syntax);
 
   if (read.kind === 'invalid') {
     throw new Error(`${file} does not parse (${read.error}), so teamai left it as it is. Fix it, then run the command again.`);
@@ -3264,6 +3489,11 @@ export async function readHookFile<T>(file: string, fallback: T, format: HookFor
   return read.value as T;
 }
 
+/** A hook file `readHookFile` read, written back: a file holding the member's comments keeps them. */
+async function writeHookFile<T>(file: string, data: T): Promise<void> {
+  await writeJsonKeepingComments(file, data, () => writeJson(file, data));
+}
+
 /**
  * Reconcile a single tool settings/hooks file to the desired teamai hook set
  * (built-in A + supplied team B defs). Idempotent; only writes on change.
@@ -3272,8 +3502,10 @@ export async function reconcileHooks(
   settingsPath: string,
   tool: string,
   teamDefs: HookDef[] = [],
-  opts: ReconcileHooksOptions = {},
+  given: ReconcileHooksOptions = {},
 ): Promise<void> {
+  const opts = { ...given, builtinForm: given.removeAll ? WAITED_LOGIN_FORM : await builtinHookFormOf({ tool, settingsPath, from: given.builtinFormFrom ?? 'version', toolRoots: given.toolRoots }) };
+
   if (opts.mainCheckout) {
     const target = opts.mainCheckout;
 
@@ -3305,7 +3537,7 @@ export async function reconcileHooks(
 
   const allPriorRecords = manifest?.[tool] ?? [];
   const renderCodebuddyWindows = tool === 'codebuddy' && process.platform === 'win32' && opts.codebuddyDualRunner === true;
-  const scopedDefs = scopedTeamDefs(teamDefs, opts.teamHookProjectRoot, tool, false, opts.teamHookChildRoots, renderCodebuddyWindows);
+  const scopedDefs = scopedTeamDefs(teamDefs, opts.teamHookProjectRoot, { tool, file: settingsPath }, false, opts.teamHookChildRoots, renderCodebuddyWindows);
 
   const projectRecords = opts.teamHookProjectRoot
     ? allPriorRecords.filter((r) => isGatedForProject(r.command, opts.teamHookProjectRoot!))
@@ -3327,7 +3559,7 @@ export async function reconcileHooks(
   const held = [...projectRecords, ...adopted].filter((r) => heldIds.has(r.id));
 
   const heldRecords = opts.teamHookProjectRoot
-    ? await regateHeldTeamHooks(settingsPath, held, opts.teamHookProjectRoot, opts.teamHookChildRoots ?? [])
+    ? await regateHeldTeamHooks(settingsPath, tool, held, opts.teamHookProjectRoot, opts.teamHookChildRoots ?? [])
     : held;
 
   const keptHeld = new Map<ManagedHookRecord, string>();
@@ -3366,7 +3598,7 @@ export async function reconcileHooks(
     };
 
     const records = [
-      ...codex?.records ?? manifestRecordsForTool(teamDefs, tool, !!opts.removeAll, opts.teamHookProjectRoot, opts.teamHookChildRoots, renderCodebuddyWindows),
+      ...codex?.records ?? manifestRecordsForTool(teamDefs, { tool, file: settingsPath }, !!opts.removeAll, opts.teamHookProjectRoot, opts.teamHookChildRoots, renderCodebuddyWindows),
       ...heldRecords.filter((r) => keptHeld.has(r)).map((r) => followCodexMove({ ...r, command: keptHeld.get(r)! })),
     ];
 
@@ -3412,28 +3644,57 @@ export async function removeHooks(settingsPath: string, tool?: string): Promise<
 }
 
 /**
- * Report whether the current built-in (A) hook set is present in a tool settings
- * file. Computed against the unified HookDef model: every built-in entry for the
- * tool must already exist on disk.
- *
- * `builtinOverride` is the team's §4.8 override. Reconciliation applies it when
- * writing, so the status check must apply it too — otherwise a hook the team
- * disabled is still expected on disk and every tool reads as `missing`.
+ * Where the form of a hook file's built-ins is read from. `version`: the installed tool's version
+ * (`builtinHookForm`), which may start the tool. `installed`: the file's own teamai built-ins, which starts nothing,
+ * and the version only when the file holds none. A full pull asks the version and an inline pull keeps the file's
+ * form, so a tool upgrade or downgrade across a floor changes the file at the next full pull.
  */
-export async function getHookStatus(
-  settingsPath: string,
-  tool?: string,
-  builtinOverride?: BuiltinHookOverride,
-): Promise<HookStatus> {
-  const toolName = tool ?? 'claude';
-  const expanded = expandHome(settingsPath);
-  const defs = applyBuiltinOverride(builtinHookDefs(toolName), builtinOverride);
+export type BuiltinHookFormSource = 'installed' | 'version';
 
-  const format = hookFormatOf(toolName);
+/**
+ * The form of `tool`'s built-ins in the hook file at `settingsPath`, read `from` the version or the file. A file
+ * whose built-ins show one form is read as that form, whole: an entry of another form in it is then not current.
+ */
+export async function builtinHookFormOf({ tool, settingsPath, from, toolRoots }: {
+  tool: string; settingsPath: string; from: BuiltinHookFormSource; toolRoots?: LocalConfig['toolRoots'];
+}): Promise<BuiltinHookForm> {
+  const destination = hookFileDestination(tool, settingsPath, toolRoots);
+
+  if (from === 'installed' && destination === 'user') {
+    const held = await heldBuiltins(tool, settingsPath);
+    const all = BUILTIN_HOOK_FORMS.flatMap((form) => builtinHookDefs(tool, form));
+
+    if (held && all.some(held)) {
+      // A form shows in an entry that only a form with its flag set renders.
+      const shows = (flag: keyof BuiltinHookForm): boolean => {
+        const without = BUILTIN_HOOK_FORMS.filter((form) => !form[flag]).flatMap((form) => builtinHookDefs(tool, form));
+
+        return BUILTIN_HOOK_FORMS.filter((form) => form[flag]).flatMap((form) => builtinHookDefs(tool, form))
+          .some((def) => held(def) && !without.some((other) => sameBuiltinEntry(other, def)));
+      };
+
+      return { unwaited: shows('unwaited'), loginDeferred: shows('loginDeferred') };
+    }
+  }
+
+  return builtinHookForm(tool, destination);
+}
+
+function sameBuiltinEntry(a: HookDef, b: HookDef): boolean {
+  return a.event === b.event && a.matcher === b.matcher && a.command === b.command && a.async === b.async;
+}
+
+/**
+ * Whether the hook file at `settingsPath` holds a built-in as `tool`'s writer renders it, or null when the file holds
+ * no hooks teamai can read.
+ */
+async function heldBuiltins(tool: string, settingsPath: string): Promise<((def: HookDef) => boolean) | null> {
+  const expanded = expandHome(settingsPath);
+  const format = hookFormatOf(tool);
   const json = await readJson<JsonValue>(expanded);
   const events = hookEventsOf(json, format);
 
-  if (!events || (format === 'copilot' && !(isJsonObject(json) && json.version === COPILOT_HOOK_SCHEMA_VERSION))) return 'missing';
+  if (!events || (format === 'copilot' && !(isJsonObject(json) && json.version === COPILOT_HOOK_SCHEMA_VERSION))) return null;
 
   // The file is the member's: an entry that is not an object holds no hook.
   const entriesOf = (event: string): HookFileEntry[] => (events.get(event) ?? []).flatMap((entry) => {
@@ -3443,20 +3704,18 @@ export async function getHookStatus(
   });
 
   if (format === 'cursor') {
-    const present = defs.every((def) => {
+    return (def) => {
       const cursorEvent = CLAUDE_TO_CURSOR_EVENTS[def.event];
 
       if (!cursorEvent) return true;
       const want = toCursorEntry(def);
 
       return entriesOf(cursorEvent).some((e) => e.command === want.command && e.matcher === want.matcher);
-    });
-
-    return present ? 'installed' : 'missing';
+    };
   }
 
   if (format === 'copilot') {
-    const present = defs.every((def) => {
+    return (def) => {
       const event = CLAUDE_TO_COPILOT_EVENTS[def.event];
 
       if (!event) return true;
@@ -3469,19 +3728,16 @@ export async function getHookStatus(
         && (entry.command && unmarkCopilotGlobal(entry.command)) === want.command
         && entry.matcher === want.matcher,
       );
-    });
-
-    return present ? 'installed' : 'missing';
+    };
   }
 
   if (format === 'codex') {
-    const present = defs.every((def) => {
+    return (def) => {
       const want = toCodexEntry(def);
 
-      return entriesOf(def.event).some((e) => e.matcher === want.matcher && e.hooks?.[0]?.command === want.hooks[0].command);
-    });
-
-    return present ? 'installed' : 'missing';
+      return entriesOf(def.event).some((e) => e.matcher === want.matcher && e.hooks?.[0]?.command === want.hooks[0].command
+        && (e.hooks[0].async === true) === (want.hooks[0].async === true));
+    };
   }
 
   if (format === 'zcode') {
@@ -3489,25 +3745,43 @@ export async function getHookStatus(
 
     // On Windows the entries are dead without the launcher — a deleted, stale,
     // or AV-quarantined script must not be reported as installed.
-    if (process.platform === 'win32' && !(await readFileSafe(launcherPath))) return 'missing';
+    if (process.platform === 'win32' && !(await readFileSafe(launcherPath))) return null;
 
-    const present = defs.every((def) => {
+    return (def) => {
       const want = toZcodeEntry(def, launcherPath);
       const wantCmd = zcodeEntryCommand(want);
 
       return entriesOf(def.event).some((e) => e.matcher === want.matcher && zcodeEntryCommand(e) === wantCmd);
-    });
-
-    return present ? 'installed' : 'missing';
+    };
   }
 
-  const present = defs.every((def) => {
+  return (def) => {
     const want = toClaudeEntry(def);
 
-    return entriesOf(def.event).some((e) => e.matcher === want.matcher && e.hooks?.[0]?.command === want.hooks[0].command);
-  });
+    return entriesOf(def.event).some((e) => e.matcher === want.matcher && e.hooks?.[0]?.command === want.hooks[0].command
+      && (e.hooks[0].async === true) === (want.hooks[0].async === true));
+  };
+}
 
-  return present ? 'installed' : 'missing';
+/**
+ * Report whether the current built-in (A) hook set is present in a tool settings
+ * file. Computed against the unified HookDef model: every built-in entry for the
+ * tool must already exist on disk, in the form read `from` the version or the file.
+ *
+ * `builtinOverride` is the team's §4.8 override. Reconciliation applies it when
+ * writing, so the status check must apply it too — otherwise a hook the team
+ * disabled is still expected on disk and every tool reads as `missing`.
+ */
+export async function getHookStatus(
+  settingsPath: string,
+  { tool = 'claude', from, builtinOverride, toolRoots }: { tool?: string; from: BuiltinHookFormSource; builtinOverride?: BuiltinHookOverride; toolRoots?: LocalConfig['toolRoots'] },
+): Promise<HookStatus> {
+  const held = await heldBuiltins(tool, settingsPath);
+
+  if (!held) return 'missing';
+  const defs = applyBuiltinOverride(builtinHookDefs(tool, await builtinHookFormOf({ tool, settingsPath, from, toolRoots })), builtinOverride);
+
+  return defs.every(held) ? 'installed' : 'missing';
 }
 
 /**
@@ -3530,7 +3804,8 @@ export async function hasTeamaiHooks(
   const priorTeamCommands = new Set((manifest?.[tool] ?? []).map((r) => r.command));
 
   const format = hookFormatOf(tool);
-  const events = hookEventsOf(await readJson<JsonValue>(expandHome(settingsPath)), format);
+  const settings = await readJsonObject(expandHome(settingsPath), hookSyntaxOf(tool));
+  const events = hookEventsOf(settings.kind === 'ok' && isJsonValue(settings.value) ? settings.value : null, format);
 
   if (!events) return false;
 
@@ -3633,6 +3908,7 @@ async function clearEarlierHomeHooks(target: {
   baseDir: string; settings: string; current: string; tool: string; manifestPath: string;
   teamHookProjectRoot?: string; teamHookHistory?: TeamHookHistory;
 }): Promise<void> {
+  // oxlint-disable-next-line teamai/configured-tool-paths -- the copy earlier releases wrote under the default home (#1221); the guard below runs only when baseDir is the user home and the file is not `current`
   const earlier = path.join(target.baseDir, target.settings);
 
   if (earlier === target.current || path.resolve(target.baseDir) !== path.resolve(getUserHome()) || !await pathExists(earlier)) return;
@@ -3865,12 +4141,14 @@ async function builtinsInstalled(
   tool: string,
   manifestPath: string,
   builtinOverride: BuiltinHookOverride | undefined,
+  from: BuiltinHookFormSource,
+  toolRoots: LocalConfig['toolRoots'],
 ): Promise<boolean> {
   switch (builtinsOnly) {
     case undefined:
       return false;
     case 'with-overrides':
-      return await getHookStatus(settingsPath, tool, builtinOverride) === 'installed';
+      return await getHookStatus(settingsPath, { tool, from, builtinOverride, toolRoots }) === 'installed';
     case 'defaults-where-none':
       return hasTeamaiHooks(settingsPath, tool, manifestPath);
     default: {
@@ -3902,7 +4180,7 @@ export async function reconcileHooksToAllTools(
   teamDefs: HookDef[],
   manifestPath: string,
   opts: {
-    removeAll?: boolean; builtinOverride?: BuiltinHookOverride; filterAgents?: string[]; settingsOnly?: boolean; installedBaseDir?: string; teamHookProjectRoot?: string; teamHookChildRoots?: readonly string[]; heldTeamHookIds?: readonly string[]; scope?: Scope; builtinsOnly?: BuiltinsOnly; mainCheckout?: MainCheckoutHooks | null; teamHookHistory?: TeamHookHistory; codebuddyDualRunner?: boolean;
+    removeAll?: boolean; builtinOverride?: BuiltinHookOverride; builtinFormFrom?: BuiltinHookFormSource; filterAgents?: string[]; settingsOnly?: boolean; installedBaseDir?: string; teamHookProjectRoot?: string; teamHookChildRoots?: readonly string[]; heldTeamHookIds?: readonly string[]; scope?: Scope; builtinsOnly?: BuiltinsOnly; mainCheckout?: MainCheckoutHooks | null; teamHookHistory?: TeamHookHistory; codebuddyDualRunner?: boolean;
     /**
      * The active config's `toolRoots`, so the gate probes a member's recorded
      * root rather than the path's two-segment shape (see `toolGateRoot`).
@@ -3924,7 +4202,7 @@ export async function reconcileHooksToAllTools(
   const defs = opts.builtinsOnly ? [] : teamDefs;
 
   const skipInstalled = async (settingsPath: string, tool: string): Promise<boolean> =>
-    builtinsInstalled(opts.builtinsOnly, settingsPath, tool, manifestPath, opts.builtinOverride);
+    builtinsInstalled(opts.builtinsOnly, settingsPath, tool, manifestPath, opts.builtinOverride, opts.builtinFormFrom ?? 'version', opts.toolRoots);
 
   // Removal is JSON editing and needs no shell, so the gate only applies to
   // injection passes — otherwise tools without a shell could never clean up
@@ -4038,12 +4316,13 @@ export async function reconcileHooksToAllTools(
         await reconcileBridged(tool);
 
         if (opts.removeAll) {
-          const { removeOpenClawHooks, removeOpenClawHookEntry, removeOpenClawTeamHooks } = await import('./openclaw-hooks.js');
+          const { removeOpenClawA2aControl, removeOpenClawHooks, removeOpenClawHookEntry, removeOpenClawTeamHooks } = await import('./openclaw-hooks.js');
           const wsDir = await openclawWorkspaceDir();
 
           if (wsDir) await removeOpenClawHooks(path.join(wsDir, 'hooks'));
           await removeOpenClawHookEntry();
           await removeOpenClawTeamHooks();
+          await removeOpenClawA2aControl();
         } else {
           const { injectOpenClawHooks } = await import('./openclaw-hooks.js');
           await injectOpenClawHooks(tool);
@@ -4185,6 +4464,7 @@ export async function reconcileHooksToAllTools(
     // relocated. Do not recreate the missing HOME root just to remove them.
     if (!installed && !(opts.removeAll && mainFile)) continue;
     // A legacy-project sweep deliberately edits the old project file.
+    // oxlint-disable-next-line teamai/configured-tool-paths -- settingsOnly comes only from the legacy sweep, whose baseDir is resolveLegacyProjectHookScope's projectRoot, never the user home
     const settingsPath = opts.settingsOnly ? path.join(baseDir, paths.settings) : hookSettingsFile(tool, baseDir, paths.settings);
     // A project install of a tool that keeps its user hooks (ZCode) shares the HOME file: it owns only its gated team hooks.
     const homeHooks = channelsOf(tool).hooks.self === 'user' && opts.scope === 'project';
@@ -4219,6 +4499,8 @@ export async function reconcileHooksToAllTools(
             await reconcileHooks(settingsPath, tool, [], {
               manifestPath: teamManifestPath,
               builtinOverride: opts.builtinOverride,
+              builtinFormFrom: opts.builtinFormFrom,
+              toolRoots: opts.toolRoots,
               teamHookProjectRoot: root,
               teamHookHistory: opts.teamHookHistory,
               codexTrust: opts.codexTrust,
@@ -4243,6 +4525,8 @@ export async function reconcileHooksToAllTools(
             manifestPath: teamManifestPath,
             removeAll: opts.removeAll,
             builtinOverride: opts.builtinOverride,
+            builtinFormFrom: opts.builtinFormFrom,
+            toolRoots: opts.toolRoots,
             teamHookProjectRoot: homeHooks ? opts.installedBaseDir ?? baseDir : opts.teamHookProjectRoot,
             heldTeamHookIds,
             teamHookHistory: opts.teamHookHistory,
@@ -4475,10 +4759,15 @@ async function removeCheckoutTeamHooks(
   }
 }
 
-/** What a Codex trust pass for one scope works on. */
+/** What a Codex trust pass for one tool in one scope works on: Codex, or an instance of it. */
 interface CodexTrustTargets {
-  /** The Codex home teamai writes to (the member's `toolRoots.codex`, else `~/.codex`). */
+  tool: string;
+  /** The Codex home teamai writes to (the member's `toolRoots.codex`, else `~/.codex`, or an instance's own). */
   codexHome: string;
+  /** An instance's accepted command (`codexTrustAt`). */
+  commands?: readonly string[];
+  /** Why no build trusts this instance's hooks yet: its command is not accepted. */
+  unaccepted?: string;
   /** The checkout whose hook layers are listed (HOME in user scope). */
   cwd: string;
   /** Exact generated Codex entries, including Codex's file/event/position key. */
@@ -4492,12 +4781,12 @@ interface CodexTrustTargets {
 }
 
 /** Select recorded team entries, not every occurrence of a managed command. */
-async function teamaiCodexHooks(file: string, manifestPath: string): Promise<CodexTrustTargets['hooks']> {
+async function teamaiCodexHooks(file: string, manifestPath: string, tool: string): Promise<CodexTrustTargets['hooks']> {
   const events = hookEventsOf(await readJson<JsonValue>(file), 'codex');
 
   if (!events) return [];
-  const records = (await readManifest(manifestPath))[CODEX_TOOL_ID] ?? [];
-  const builtins = builtinHookDefs(CODEX_TOOL_ID);
+  const records = (await readManifest(manifestPath))[tool] ?? [];
+  const builtins = recognisedBuiltinHookDefs(tool);
 
   return [...events].flatMap(([event, groups]) => groups.flatMap((entry, index) => {
     // The file is the member's: an entry that is not an object, or a command that is not a string, is no hook of teamai's.
@@ -4562,17 +4851,26 @@ export async function trustCodexAgentHook(settingsPath: string, event: string, c
 async function codexTrustTargets(
   teamConfig: TeamaiConfig,
   localConfig: LocalConfig,
-  selectedAgents?: string[],
+  selectedAgents: string[] | undefined,
+  tool: string,
+  codexTools: readonly string[],
 ): Promise<CodexTrustTargets | null> {
   const { baseDir, manifestPath, scope: hookScope } = resolveHookScope(localConfig);
-  const paths = scopedToolPaths(teamConfig, { ...localConfig, scope: hookScope })[CODEX_TOOL_ID];
+  const paths = scopedToolPaths(teamConfig, { ...localConfig, scope: hookScope })[tool];
 
   if (!paths?.settings) return null;
   const agents = hookFilterAgents(teamConfig, localConfig, selectedAgents);
 
-  if (agents && !agents.includes(CODEX_TOOL_ID)) return null;
+  if (agents && !agents.includes(tool)) return null;
 
-  const primary = path.join(canonicalProjectRoot(baseDir), paths.settings);
+  // The file the hook pass wrote: in user scope in the tool's home, which an instance's own variable may move elsewhere.
+  const written = hookSettingsFile(tool, baseDir, paths.settings);
+  const underBase = path.relative(baseDir, written);
+
+  const primary = underBase.startsWith('..') || path.isAbsolute(underBase)
+    ? path.join(canonicalProjectRoot(path.dirname(written)), path.basename(written))
+    : path.join(canonicalProjectRoot(baseDir), underBase);
+
   const sources = [{ file: primary, manifestPath }];
   let anchor: string | undefined;
   let mainFile: string | null = null;
@@ -4580,26 +4878,30 @@ async function codexTrustTargets(
   if (localConfig.scope === 'project' && localConfig.projectRoot) {
     anchor = (await mainCheckoutOf(localConfig.projectRoot)).root;
     const mainCheckout = await resolveMainCheckoutHooks(localConfig, teamConfig.toolPaths);
-    mainFile = mainCheckoutHookFile(mainCheckout, CODEX_TOOL_ID);
+    mainFile = mainCheckoutHookFile(mainCheckout, tool);
 
     if (mainCheckout && mainFile) {
       sources.push({ file: mainFile, manifestPath: mainCheckout.manifestPath });
+    // oxlint-disable-next-line teamai/configured-tool-paths -- anchor is the main checkout of a project-scope config (the scope check above), never the user home
     } else if (isSelfMode(localConfig) && path.join(anchor, paths.settings) !== primary) {
-      // A linked worktree of a self repo: Codex reads the main checkout's file.
+      // A linked worktree of a repo in self mode: Codex reads the main checkout's file.
+      // oxlint-disable-next-line teamai/configured-tool-paths -- anchor is the main checkout of a project-scope config (the scope check above), never the user home
       sources[0] = { file: path.join(anchor, paths.settings), manifestPath };
     }
 
-    // Self mode: the team-hook dispatchers live in HOME, beside the project's file.
-    const home = codexHomeHooksFile(teamConfig, localConfig);
+    // Self mode: Codex's team-hook dispatchers live in HOME, beside the project's file.
+    const home = tool === CODEX_TOOL_ID ? codexHomeHooksFile(teamConfig, localConfig) : null;
 
     if (isSelfMode(localConfig) && home && !sources.some((s) => s.file === home)) sources.push({ file: home, manifestPath });
   }
 
-  const hooks = (await Promise.all(sources.map((s) => teamaiCodexHooks(s.file, s.manifestPath)))).flat();
+  // A project's hooks file an instance shares with Codex holds the hooks of one of them, and the Codex of each runs them all.
+  const found = (await Promise.all(sources.flatMap((s) => codexTools.map((writer) => teamaiCodexHooks(s.file, s.manifestPath, writer))))).flat();
+  const hooks = [...new Map(found.map((hook) => [hook.key, hook])).values()];
 
   const mcpRecords = localConfig.scope === 'project'
     ? (await readJson<ManagedMcpManifest>(expandHome(managedMcpManifestPath(getDataHome(localConfig), localConfig.projectRoot))))
-      ?.[managedMcpManifestKey(CODEX_TOOL_ID, true)] ?? []
+      ?.[managedMcpManifestKey(tool, true)] ?? []
     : [];
 
   if (hooks.length === 0 && mcpRecords.length === 0) return null;
@@ -4608,15 +4910,60 @@ async function codexTrustTargets(
     || hooks.some((h) => h.file === mainFile)
     || mcpRecords.length > 0;
 
-  const codexHome = resolveToolRootDir(CODEX_TOOL_ID, DEFAULT_CODEX_ROOT, localConfig.toolRoots);
+  const at = codexTrustAt(tool, resolveToolRootDir(CODEX_TOOL_ID, DEFAULT_CODEX_ROOT, localConfig.toolRoots));
+  const build = 'kind' in at ? { codexHome: resolveToolRootDir(CODEX_TOOL_ID, DEFAULT_CODEX_ROOT, localConfig.toolRoots), unaccepted: at.reason } : at;
 
   const cwd = anchor ?? baseDir;
-  const inputs = [...sources.map((s) => s.file), path.join(codexHome, 'config.toml')];
+  const inputs = [...sources.map((s) => s.file), path.join(build.codexHome, 'config.toml')];
 
   // The key order is part of the trust fingerprint.
   return anchor && projectLayer
-    ? { codexHome, cwd, hooks, project: anchor, inputs, mcpRecords }
-    : { codexHome, cwd, hooks, inputs, mcpRecords };
+    ? { tool, ...build, cwd, hooks, project: anchor, inputs, mcpRecords }
+    : { tool, ...build, cwd, hooks, inputs, mcpRecords };
+}
+
+/** What a trust pass of this scope covers, for Codex and each instance of it this process knows; empty when teamai wrote nothing for them. */
+async function codexTrustTargetsOfScope(
+  teamConfig: TeamaiConfig,
+  localConfig: LocalConfig,
+  selectedAgents?: string[],
+): Promise<CodexTrustTargets[]> {
+  const tools = codexTrustTools();
+  const targets = await Promise.all(tools.map((tool) => codexTrustTargets(teamConfig, localConfig, selectedAgents, tool, tools)));
+
+  return targets.filter((target) => target !== null);
+}
+
+/**
+ * One outcome for the passes of several tools: the first that failed, else the first Codex could not run for, else a
+ * project the member keeps untrusted, else every hook trusted. A reason names the instance it is about.
+ */
+function combinedCodexTrust(passes: ReadonlyArray<{ tool: string; trust: CodexTrust }>): CodexTrust | undefined {
+  if (passes.length <= 1) return passes[0]?.trust;
+
+  const named = ({ tool, trust }: { tool: string; trust: CodexTrust }): CodexTrust =>
+    (trust.kind === 'failed' || trust.kind === 'unavailable') && tool !== CODEX_TOOL_ID && !trust.reason.startsWith(`${tool}: `)
+      ? { ...trust, reason: `${tool}: ${trust.reason}` } : trust;
+
+  for (const kind of ['failed', 'unavailable', 'unaccepted', 'project-untrusted'] as const) {
+    const pass = passes.find(({ trust }) => trust.kind === kind);
+
+    if (pass) return named(pass);
+  }
+
+  const trusted = passes.flatMap(({ trust }) => (trust.kind === 'trusted' ? [trust] : []));
+  const combined: CodexTrust = { kind: 'trusted', hooks: trusted.reduce((sum, trust) => sum + trust.hooks, 0) };
+  const project = trusted.find((trust) => trust.project !== undefined)?.project;
+  const skew = trusted.find((trust) => trust.skew !== undefined)?.skew;
+  const uncompared = trusted.flatMap((trust) => trust.uncompared ?? []);
+
+  if (project !== undefined) combined.project = project;
+
+  if (skew !== undefined) combined.skew = skew;
+
+  if (uncompared.length > 0) combined.uncompared = uncompared;
+
+  return combined;
 }
 
 /**
@@ -4624,11 +4971,13 @@ async function codexTrustTargets(
  * the hook files and of Codex's `config.toml`, and which Codex builds exist —
  * an upgrade can change how Codex hashes a hook without touching any file here.
  */
-async function codexTrustFingerprint(targets: CodexTrustTargets): Promise<string> {
-  const hash = createHash('sha256').update(JSON.stringify({ ...targets, inputs: undefined }));
+async function codexTrustFingerprint(targets: readonly CodexTrustTargets[]): Promise<string> {
+  const hash = createHash('sha256').update(JSON.stringify(targets.map((target) => ({ ...target, inputs: undefined }))));
 
-  for (const file of targets.inputs) hash.update(`\0${file}\0${await readFileSafe(file) ?? ''}`);
-  hash.update(`\0${codexBuildsIdentity()}`);
+  for (const target of targets) {
+    for (const file of target.inputs) hash.update(`\0${file}\0${await readFileSafe(file) ?? ''}`);
+    hash.update(`\0${await codexBuildsIdentity(target.commands)}`);
+  }
 
   return hash.digest('hex');
 }
@@ -4650,11 +4999,11 @@ async function codexTrustFingerprint(targets: CodexTrustTargets): Promise<string
 export async function trustCodexForScope(
   teamConfig: TeamaiConfig,
   localConfig: LocalConfig,
-  opts: { filterAgents?: string[]; force?: boolean } = {},
+  opts: { filterAgents?: string[]; force?: boolean; ask?: (question: string) => Promise<string | undefined> } = {},
 ): Promise<CodexTrust | undefined> {
-  const targets = await codexTrustTargets(teamConfig, localConfig, opts.filterAgents);
+  const targets = await codexTrustTargetsOfScope(teamConfig, localConfig, opts.filterAgents);
 
-  if (!targets) return undefined;
+  if (targets.length === 0) return undefined;
 
   if (localConfig.codexTrustEnabled === false) return { kind: 'disabled' };
   const { loadStateForScope, saveStateForScope } = await import('./config.js');
@@ -4662,23 +5011,35 @@ export async function trustCodexForScope(
 
   if (!opts.force && last.codexTrustFingerprint === await codexTrustFingerprint(targets)) {
     const trusted: CodexTrust = { kind: 'trusted', hooks: 0 };
+    const project = targets.find((target) => target.project !== undefined)?.project;
 
-    if (targets.project) trusted.project = targets.project;
+    if (project !== undefined) trusted.project = project;
 
     if (last.codexBuildSkew) trusted.skew = last.codexBuildSkew;
 
     return trusted;
   }
 
-  const trust = await trustCodexHooks({ ...targets, onProjectTrusted: async (project) => {
-    const state = await loadStateForScope(localConfig);
-    state.codexProjectTrust = [...state.codexProjectTrust ?? []];
+  const passes: Array<{ tool: string; trust: CodexTrust }> = [];
 
-    if (!state.codexProjectTrust.some((entry) => entry.home === targets.codexHome && entry.project === project)) {
-      state.codexProjectTrust.push({ home: targets.codexHome, project });
-      await saveStateForScope(state, localConfig);
-    }
-  } });
+  for (const listed of targets) {
+    // A person at a terminal answers the question a workflow step asks; once they accept, the instance's command trusts.
+    const target = listed.unaccepted !== undefined && opts.ask ? await acceptedCodexTarget(listed, opts.ask) : listed;
+
+    const trust: CodexTrust = target.unaccepted !== undefined ? { kind: 'unaccepted', tool: target.tool } : await trustCodexHooks({ ...target, onProjectTrusted: async (project) => {
+      const state = await loadStateForScope(localConfig);
+      state.codexProjectTrust = [...state.codexProjectTrust ?? []];
+
+      if (!state.codexProjectTrust.some((entry) => entry.home === target.codexHome && entry.project === project)) {
+        state.codexProjectTrust.push({ home: target.codexHome, project });
+        await saveStateForScope(state, localConfig);
+      }
+    } });
+
+    passes.push({ tool: target.tool, trust });
+  }
+
+  const trust = combinedCodexTrust(passes) ?? { kind: 'trusted', hooks: 0 };
 
   const cacheable = trust.kind === 'trusted' && (!trust.uncompared || isDeepStrictEqual(trust.uncompared, last.codexBuildUncompared));
   const fingerprint = cacheable ? await codexTrustFingerprint(targets) : undefined;
@@ -4697,6 +5058,20 @@ export async function trustCodexForScope(
   return trust;
 }
 
+/** `listed` once `ask` accepts its instance's command, trusting in the instance's home through that command; else `listed`. */
+async function acceptedCodexTarget(listed: CodexTrustTargets, ask: (question: string) => Promise<string | undefined>): Promise<CodexTrustTargets> {
+  const instance = toolOf(listed.tool)?.instance;
+
+  if (instance === undefined || !(await acceptToolCommand(instance, { ask })).ok) return listed;
+  const at = codexTrustAt(listed.tool, listed.codexHome, { justAccepted: true });
+
+  if ('kind' in at) return listed;
+  const { unaccepted: _, ...target } = listed;
+  const config = path.join(listed.codexHome, 'config.toml');
+
+  return { ...target, ...at, inputs: listed.inputs.map((file) => file === config ? path.join(at.codexHome, 'config.toml') : file) };
+}
+
 /**
  * Read-only, for `doctor`: which teamai hooks Codex will not run in this scope.
  * Null when teamai wrote no Codex hook here.
@@ -4705,11 +5080,24 @@ export async function readCodexHookTrustForScope(
   teamConfig: TeamaiConfig,
   localConfig: LocalConfig,
 ): Promise<CodexHookTrustReport | null> {
-  const targets = await codexTrustTargets(teamConfig, localConfig);
+  const targets = (await codexTrustTargetsOfScope(teamConfig, localConfig)).filter((target) => target.hooks.length > 0);
+  const reports: CodexHookTrustReport[] = [];
 
-  if (!targets || targets.hooks.length === 0) return null;
+  for (const target of targets) {
+    reports.push(target.unaccepted !== undefined
+      ? { kind: 'unavailable', reason: target.unaccepted }
+      : await readCodexHookTrust({ ...target, cwd: localConfig.projectRoot ?? target.cwd }));
+  }
 
-  return readCodexHookTrust({ ...targets, cwd: localConfig.projectRoot ?? targets.cwd });
+  const unlisted = reports.find((report) => report.kind !== 'listed');
+
+  if (reports.length <= 1 || unlisted) return unlisted ?? reports[0] ?? null;
+  const report: CodexHookTrustReport = { kind: 'listed', notTrusted: reports.flatMap((one) => (one.kind === 'listed' ? one.notTrusted : [])) };
+  const skew = reports.find((one) => one.skew !== undefined)?.skew;
+
+  if (skew !== undefined) report.skew = skew;
+
+  return report;
 }
 
 /**
@@ -4751,6 +5139,7 @@ export async function sweepLegacyProjectHooks(
   for (const [tool, paths] of Object.entries(toolPaths)) {
     const mainFile = mainCheckoutHookFile(mainCheckout, tool);
 
+    // oxlint-disable-next-line teamai/configured-tool-paths -- legacy.baseDir is resolveLegacyProjectHookScope's projectRoot, never the user home
     if (mainFile && paths.settings && path.join(canonicalProjectRoot(legacy.baseDir), paths.settings) === mainFile) {
       if (!reconciledMainTools.has(tool) && await pathExists(mainFile)) {
         await reconcileHooks(mainFile, tool, [], { removeAll: true, teamOnly: true, manifestPath: legacy.manifestPath, codexTrust });
@@ -4886,10 +5275,14 @@ async function cleanGitDirectoryHooks(localConfig: LocalConfig, toolPaths: Teama
 export async function reconcileTeamHooksForConfig(
   teamConfig: TeamaiConfig,
   localConfig: LocalConfig,
-  opts: { removeAll?: boolean; auto?: boolean; silent?: boolean; filterAgents?: string[]; dryRun?: boolean } = {},
+  opts: {
+    removeAll?: boolean; auto?: boolean; silent?: boolean; filterAgents?: string[]; dryRun?: boolean;
+    /** `installed` on an inline pull, which keeps the form each hook file has (`BuiltinHookFormSource`). */
+    builtinFormFrom?: BuiltinHookFormSource;
+  } = {},
 ): Promise<TeamHooksReconcile> {
   const resolved: Awaited<ReturnType<typeof resolveTeamHooks>> = opts.removeAll
-    ? { ok: true, defs: [], builtin: undefined }
+    ? { ok: true, defs: [], folders: [], builtin: undefined }
     : await resolveTeamHooks(teamConfig, localConfig, {
         auto: opts.auto,
         silent: opts.silent,
@@ -4902,10 +5295,10 @@ export async function reconcileTeamHooksForConfig(
   // The team's hooks could not be resolved (reported by resolveTeamHooks).
   // Reconciling the team set now would remove every installed team hook, so
   // only the built-in hooks are reconciled.
-  const builtinsOnly: BuiltinsOnly | undefined = resolved.ok ? undefined
+  let builtinsOnly: BuiltinsOnly | undefined = resolved.ok ? undefined
     : resolved.builtin.known ? 'with-overrides' : 'defaults-where-none';
 
-  const teamDefs = resolved.ok ? resolved.defs : [];
+  let teamDefs = resolved.ok ? resolved.defs : [];
   const heldTeamHookIds = resolved.ok ? resolved.held : undefined;
 
   const builtin = resolved.ok ? resolved.builtin
@@ -4948,6 +5341,23 @@ export async function reconcileTeamHooksForConfig(
     return resolved.ok ? { ok: true, defs: teamDefs } : { ok: false, builtins: builtinsOnly ?? 'with-overrides' };
   }
 
+  // The folders team hooks run from, before any entry names them (#1787). A workspace that holds a hook back keeps
+  // what it has installed, so its folders stay too. A folder that cannot be written keeps the installed team hooks.
+  // The folders no entry runs from go once every tool's entries are written (below).
+  let pruneFolders = resolved.ok && !heldTeamHookIds?.length;
+
+  if (resolved.ok) {
+    try {
+      await deliverHookFolders(localConfig, resolved.folders);
+    } catch (e) {
+      pruneFolders = false;
+      log.warn(`Team hook folders could not be delivered: ${e instanceof Error ? e.message : String(e)}. `
+        + 'Team hooks were not applied this run, so your installed team hooks are unchanged. Run teamai pull again.');
+      builtinsOnly = 'with-overrides';
+      teamDefs = [];
+    }
+  }
+
   // Before any reconcile reads this checkout's manifest (#993).
   await migrateLegacyManagedHooks(localConfig);
   await cleanGitDirectoryHooks(localConfig, teamConfig.toolPaths);
@@ -4963,6 +5373,7 @@ export async function reconcileTeamHooksForConfig(
 
   if (isSelfMode(localConfig) && !builtinsOnly && oldZcodeSettings
     && (!filterAgents || filterAgents.includes('zcode'))) {
+    // oxlint-disable-next-line teamai/configured-tool-paths -- the unread self-scope copy earlier releases wrote, compared with the one hookSettingsFile gives
     const legacyFile = path.join(baseDir, oldZcodeSettings);
     const homeSettings = hookToolPaths.zcode?.settings;
 
@@ -4974,6 +5385,7 @@ export async function reconcileTeamHooksForConfig(
   const reconcileOptions: Parameters<typeof reconcileHooksToAllTools>[4] = {
     removeAll: opts.removeAll,
     builtinOverride: builtin,
+    builtinFormFrom: opts.builtinFormFrom,
     filterAgents,
     teamHookProjectRoot: localConfig.scope === 'project' && !isSelfMode(localConfig)
       ? localConfig.projectRoot
@@ -5033,7 +5445,7 @@ export async function reconcileTeamHooksForConfig(
     const copilotBuiltin = hookScope === 'user' ? undefined : builtin;
 
     const copilotInstalled = await builtinsInstalled(
-      builtinsOnly, copilotHooksPath, COPILOT_TOOL_ID, copilotManifestPath ?? manifestPath, copilotBuiltin);
+      builtinsOnly, copilotHooksPath, COPILOT_TOOL_ID, copilotManifestPath ?? manifestPath, copilotBuiltin, opts.builtinFormFrom ?? 'version', localConfig.toolRoots);
 
     if (copilotInstalled && hookScope === 'user') await markCopilotGlobalBuiltins(copilotHooksPath);
 
@@ -5069,6 +5481,15 @@ export async function reconcileTeamHooksForConfig(
   // The pre-#370 import and the sweep above may have emptied the old index.
   await migrateLegacyManagedHooks(localConfig);
 
+  if (pruneFolders) {
+    try {
+      await pruneHookFolders(localConfig, resolved.ok ? resolved.folders : [], await installedTeamHookCommands(localConfig, manifestPath, mainCheckout));
+    } catch (e) {
+      log.warn(`Team hook folders no hook runs from any more could not be removed: ${e instanceof Error ? e.message : String(e)}. `
+        + 'Your team hooks are applied; the next teamai pull removes those folders.');
+    }
+  }
+
   // Last, so a repository whose hooks cannot be written still gets the agent
   // hooks above; the error then reaches the caller.
   if (!opts.removeAll) await installProjectGitHook(localConfig);
@@ -5077,6 +5498,34 @@ export async function reconcileTeamHooksForConfig(
   if (builtinsOnly) return { ok: false, builtins: builtinsOnly, ...failed };
 
   return { ok: true, defs: teamDefs, ...failed };
+}
+
+/**
+ * The commands of the team hooks installed after a reconcile: every record of the manifests `localConfig`'s tools keep
+ * their team hooks in, `manifestPath` and the main checkout's (`mainCheckout`, as the reconcile resolved it) among them.
+ * A tool the member excluded, or one whose file could not be written, keeps its records with its entries.
+ */
+async function installedTeamHookCommands(localConfig: LocalConfig, manifestPath: string, mainCheckout: MainCheckoutHooks | null): Promise<string[]> {
+  const manifests = new Set([manifestPath, ...mainCheckout ? [mainCheckout.manifestPath, mainCheckout.checkoutManifestPath ?? mainCheckout.manifestPath] : []]);
+
+  if (localConfig.scope !== 'project' || localConfig.projectRoot) manifests.add(getManagedHooksPath(localConfig));
+  const commands: string[] = [];
+
+  for (const file of manifests) {
+    // The main checkout's manifest also lists its checkouts, under `checkouts`.
+    for (const [key, records] of Object.entries(await readManifest(file))) {
+      if (key === 'checkouts' || !Array.isArray(records)) continue;
+
+      for (const record of records) {
+        // CodeBuddy's Windows project gate carries the command it runs base64-encoded.
+        const payload = codebuddyTeamHookPayload(record.command);
+
+        commands.push(record.command, ...payload === null ? [] : [payload]);
+      }
+    }
+  }
+
+  return commands;
 }
 
 /**
@@ -5108,7 +5557,7 @@ export async function unreadableHookFiles(teamConfig: TeamaiConfig, localConfig:
 
   for (const { file, tool } of await projectHookFiles(teamConfig, localConfig)) {
     if (files.includes(file)) continue;
-    const read = await readJsonObject(file);
+    const read = await readJsonObject(file, hookSyntaxOf(tool));
 
     if (read.kind === 'invalid' || (read.kind === 'ok' && hookEventsProblem(isJsonValue(read.value) ? read.value : null, hookFormatOf(tool)) !== null)) files.push(file);
   }
@@ -5157,29 +5606,43 @@ async function projectHookFiles(
 }
 
 /**
- * The project's `.codex/hooks.json`, when it exists and holds anything, and
- * whether it holds only teamai's team hooks (#915): no top-level key but
- * `hooks`, and every handler one that teamai's hook manifest for that file
- * records (the main checkout's `managed-main-checkout-hooks.json`, or this
- * checkout's `managed-hooks.json` in self mode), at least one. Run after the
- * reconcile, which records the unrecorded entries that equal a team render
- * (#993). A symlink is the member's and is not judged. Read-only.
+ * The project's `.codex/hooks.json`, and each Codex instance's hooks file in its
+ * folder, when it exists and holds anything, and whether it holds only teamai's
+ * team hooks (#915): no top-level key but `hooks`, and every handler one that
+ * teamai's hook manifest for that file records (the main checkout's
+ * `managed-main-checkout-hooks.json`, or this checkout's `managed-hooks.json` in
+ * self mode), at least one. Run after the reconcile, which records the
+ * unrecorded entries that equal a team render (#993). A symlink is the member's
+ * and is not judged. Read-only.
  */
 export async function judgeTeamaiOnlyCodexHooks(
   teamConfig: TeamaiConfig,
   localConfig: LocalConfig,
+): Promise<Array<{ file: string; teamaiOnly: boolean }>> {
+  const tools = [CODEX_TOOL_ID, ...toolInstancesFor('use').flatMap(({ kind, name }) => kind === 'instance' && baseToolOf(name) === CODEX_TOOL_ID ? [name] : [])];
+  const verdicts = await Promise.all(tools.map((tool) => judgeTeamaiOnlyCodexHooksOf(teamConfig, localConfig, tool)));
+
+  return verdicts.filter((verdict) => verdict !== null);
+}
+
+/** `judgeTeamaiOnlyCodexHooks` for one Codex-format tool's file. */
+async function judgeTeamaiOnlyCodexHooksOf(
+  teamConfig: TeamaiConfig,
+  localConfig: LocalConfig,
+  tool: string,
 ): Promise<{ file: string; teamaiOnly: boolean } | null> {
   if (localConfig.scope !== 'project' || !localConfig.projectRoot) return null;
   let file: string | null;
   let manifestPath: string;
 
   if (isSelfMode(localConfig)) {
-    const settings = scopedToolPaths(teamConfig, localConfig)[CODEX_TOOL_ID]?.settings;
+    const settings = scopedToolPaths(teamConfig, localConfig)[tool]?.settings;
+    // oxlint-disable-next-line teamai/configured-tool-paths -- in self mode resolveHookScope's baseDir is the project root, never the user home
     file = settings ? path.join(resolveHookScope(localConfig).baseDir, settings) : null;
     manifestPath = getManagedHooksPath(localConfig);
   } else {
     const main = await resolveMainCheckoutHooks(localConfig, teamConfig.toolPaths);
-    file = mainCheckoutHookFile(main, CODEX_TOOL_ID);
+    file = mainCheckoutHookFile(main, tool);
     manifestPath = main?.manifestPath ?? '';
   }
 
@@ -5201,7 +5664,7 @@ export async function judgeTeamaiOnlyCodexHooks(
   const { hooks, ...others } = json;
 
   if (Object.keys(others).length > 0 || !isJsonObject(hooks)) return { file, teamaiOnly: false };
-  const records = (await readManifest(manifestPath))[CODEX_TOOL_ID] ?? [];
+  const records = (await readManifest(manifestPath))[tool] ?? [];
   let owned = 0;
 
   for (const [event, entries] of Object.entries(hooks)) {

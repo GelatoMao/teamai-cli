@@ -1,38 +1,58 @@
-import fs from 'node:fs/promises';
+import { ignorePersonalToolInstances } from './tool-instances.js';
 import path from 'node:path';
 import { z } from 'zod';
-import { autoDetectInit, loadTeamConfig, machineWorkflowAllowProblem } from './config.js';
+import { autoDetectInit, isUninitialized, loadTeamConfig, machineWorkflowAllowProblem } from './config.js';
 import { resolveWorkflowEnv, type WorkflowEnv } from './env-resolution.js';
-import { isLeaseRef } from './scorers/entry.js';
-import { log, setStderrOnly } from './utils/logger.js';
-import { collectEnvSecrets, redact, redactJson } from './utils/redact.js';
-import { parseNextPayload, parseReport, parseResponsePayload, resumableSessions, retryCommand, withIgnored, type ParsedResponsePayload } from './workflow/engine.js';
-import { claimOffered, publishRun, resumeRun } from './workflow/handoff.js';
+import { startedByPasses } from './scorers/engine-hooks.js';
+import { FINISHED_WORKFLOW } from './scorers/judging-workflows.js';
+import { PassScoring } from './scorers/pass-scoring.js';
+import { Subject } from './scorers/subject.js';
+import { log, PROGRESS_STREAMS_ENV, setStderrOnly, writeInfoLine } from '@teamai/shared/log';
+import { signalPid } from '@teamai/shared/process-group';
+import { collectEnvSecrets, redact, redactJson } from '@teamai/shared/redact';
+import { definitionNeedsAiTool } from './workflow/describe.js';
+import { admitStart, parseNextPayload, parseReport, parseResponsePayload, resumableSessions, withIgnored, type ParsedResponsePayload } from './workflow/engine.js';
+import { resumeOrPublish, retryCommand } from './workflow/runtimes/retry-command.js';
+import { claimOffered, publishRun, resumeRun, takeoverFor } from './workflow/handoff.js';
 import { PublishedRuns, type Lack, type PublishedRun, type ResumableRun, type Taker } from './workflow-published-runs.js';
 import { safeText } from './session-flow/session-cmd-shared.js';
 import type { HandoffOwner } from './workflow/snapshot.js';
 import { getRepoIdentity } from './session-flow/sync.js';
-import { readableReportsWorktree } from './utils/reports-branch.js';
-import { callerProvenance, cancelRun, respondProvenance, respondToHitl, restartCommand, retryStep } from './workflow/run-controls.js';
-import { isIsolated } from './workflow/workspace.js';
-import { localStrictCan, personAnswers, runLocalDriver, withDriverLock } from './workflow/drivers/local/local-driver.js';
+import { memberPlace, takeFleetAttempt } from './workflow/fleet/member.js';
+import { DEFAULT_FLEET_POOL, listOpenAttempts, readOfferedMarker, woken, type OpenAttempt } from './workflow/fleet/record.js';
+import { readableReportsWorktree, reportsRefusedMessage } from './utils/reports-branch.js';
+import { callerProvenance, cancelRun, endRunsPartOf, respondProvenance, respondToHitl, restartCommand, retriedRunsAgain, retryStep } from './workflow/run-controls.js';
+import { isIsolated, runCopyToMerge } from './workflow/workspace.js';
+import { headCommit } from './workflow/worktree.js';
+import { localStrictCan, personAnswers, runLocalDriver, STOP_SIGNALS, withDriverLock, type LocalDriverOptions } from './workflow/drivers/local/local-driver.js';
+import { definedDrive, driveRun, unsupportedDriver } from './workflow-drive.js';
+import { awaitsLine, awaitsOf, driveByDefault, leftOpenLine, type DefaultDrive, drivesHere } from './default-driver.js';
+import { LOCAL_DRIVER, parseDriver, type Driver, type DriverName } from './workflow/driver-name.js';
+import { checkDriver, disposeDriver, openDriver, type OpenedDriver } from './workflow/runtimes/sources.js';
+import { sessionAppOf } from './workflow/session-apps.js';
+import { resolveDriver } from './workflow/runtimes/definitions.js';
+import { stopCancelledAttempts } from './workflow/runtimes/cancelled.js';
+import type { SoleDriver } from './workflow/engine.js';
 import { driverIdentity } from './driver-identity.js';
-import { getBusinessRoot, getDataHome, usesBranchWorktree, type JsonValue, type LocalConfig, type TeamaiConfig } from './types.js';
-import { AttemptIdSchema, installOwner, readRun, RunIdSchema, runsDir } from './workflow/store.js';
-import { inProcessClient, isRefusal, resumeRefusal, workflowNotFound, type InvokeCaller, type NextPrepare } from './workflow/protocol.js';
-import { parseInputsFlag, parseSkillCall, parseSkillResume, runSkillCall, sessionDrivesRun, skillContext } from './workflow/drivers/skill/skill-driver.js';
+import { getBusinessRoot, getDataHome, usesBranchWorktree, type LocalConfig, type TeamaiConfig } from './types.js';
+import type { JsonValue } from '@teamai/shared/json';
+import { AttemptIdSchema, installOwner, readRun, RunIdSchema, runRemovalRefusal, type RunId, takeRunLock } from './workflow/store.js';
+import { startAsCli } from './workflow/cli-start.js';
+import { commandStepPart } from './workflow/part-of-step.js';
+import { commandExitMessage, inProcessClient, isRefusal, resumeRefusal, workflowNotFound, type InvokeCaller, type NextPrepare, type StartedRun, invokeRefusal } from './workflow/protocol.js';
+import { isSkillRunnerHolding, parseInputsFlag, parseSkillCall, parseSkillResume, runSkillCall, sessionDrivesRun, skillContext, whileNoDriverHere } from './workflow/drivers/skill/skill-driver.js';
 import { loadCachedWorkflow, namespaceConflictOf, resolveStart } from './workflow/cache.js';
-import { durationMs } from './workflow/parse.js';
+import { durationMs } from './utils/duration.js';
 import { findRunConfig } from './workflow/run-location.js';
-import { resolveRunMode } from './launch-context.js';
-import { memberTools } from './tool-launch/call.js';
-import { agentEvidence, isAttemptRunner, nestedCall, nestedStart, nestedWorkflowError, type Nested } from './workflow/attempt-marker.js';
+import { ATTEMPT_ENV, attemptMarker, resolveRunMode } from './launch-context.js';
+import { memberTools } from './workflow/member-tools.js';
+import { agentEvidence, isAttemptRunner, isCommandStep, nestedCall, nestedStart, nestedWorkflowError, type Nested } from './workflow/attempt-marker.js';
 import { planBenchmark, planStep, tryBenchmarkTask } from './benchmark/start.js';
+import { outdatedBenchmarkPlan } from './benchmark/trial.js';
 import { reportBenchmark } from './benchmark/report.js';
-import { regressionOf, type Regression } from './benchmark/history.js';
-import { benchmarkRecordFile, BenchmarkRunRecordSchema } from './benchmark/result.js';
-import { runCheckStep } from './benchmark/trial.js';
-import type { WorkflowEnvelope, WorkflowFailure } from './workflow/types.js';
+import { formatEstimate } from './benchmark/estimate.js';
+import type { RunState, WorkflowEnvelope, WorkflowFailure } from './workflow/types.js';
+
 
 /** Prints `envelope` with each of `secrets` masked, and sets the exit code from the envelope as the operation returned it. */
 function writeEnvelope(envelope: WorkflowEnvelope, secrets: Record<string, string>): void {
@@ -65,9 +85,22 @@ async function writeDriven(config: LocalConfig, envelope: WorkflowEnvelope, secr
   if ('error' in envelope || !('done' in envelope.data)) return;
   const failed = FailedDoneSchema.safeParse(envelope.data.done);
 
-  if (failed.success) await explainFailedSteps(config, failed.data.run, secrets);
+  if (failed.success) await explainFailedSteps(config, failed.data.run, { secrets, isProgressShown: false });
+  const succeeded = SucceededDoneSchema.safeParse(envelope.data.done);
 
+  if (succeeded.success) await nameRunCopy(config, succeeded.data.run);
+  await drainUnattended(config, envelope);
+}
+
+/**
+ * Once an unattended run is done, drains the run's scope as `teamai score --drain` does unless its unattended
+ * publishing and session scoring are both `off`. What the drain could not do is printed.
+ */
+async function drainUnattended(config: LocalConfig, envelope: WorkflowEnvelope): Promise<void> {
   if (resolveRunMode(process.env) !== 'unattended') return;
+
+  // A drain drives a teamai-finished-sessions run itself, so the end of one starts no drain.
+  if (await endsFinishedSessionsRun(config, envelope)) return;
   const { Drain } = await import('./score-drain.js');
 
   try {
@@ -81,25 +114,169 @@ async function writeDriven(config: LocalConfig, envelope: WorkflowEnvelope, secr
 
 const FailedDoneSchema = z.object({ run: z.string(), outcome: z.literal('failed') });
 
+const SucceededDoneSchema = z.object({ run: z.string(), outcome: z.literal('succeeded') });
+
+/**
+ * Says how to continue run `runId` if it is still open when this process stops driving it: once `end` finds it open,
+ * or as a stop signal arrives. A signal no driver handles then ends teamai as it would have, once the line is out.
+ */
+function resumeWhileOpen(config: LocalConfig, runId: string) {
+  let isSaid = false;
+
+  const say = (): void => {
+    if (isSaid) return;
+    isSaid = true;
+    log.info(`Run ${runId} is still open. Continue it ${resumeOrPublish(runId)}`);
+  };
+
+  const onSignal = (signal: NodeJS.Signals): void => {
+    say();
+    stopListening();
+
+    if (process.listenerCount(signal) === 0) process.stderr.write('', () => signalPid(process.pid, signal));
+  };
+
+  const stopListening = (): void => {
+    for (const signal of STOP_SIGNALS) process.off(signal, onSignal);
+  };
+
+  for (const signal of STOP_SIGNALS) process.on(signal, onSignal);
+
+  return {
+    end: async () => {
+      stopListening();
+      const run = await readRun(config, runId);
+
+      if (run !== 'missing' && run !== 'corrupt' && run.status === 'running') say();
+    },
+  };
+}
+
+/** On stderr, the branch a succeeded run whose workflow's header says `workspace: new` left its changes on, and how to bring them in. */
+async function nameRunCopy(config: LocalConfig, runId: string): Promise<void> {
+  const run = await readRun(config, runId);
+  const branch = run === 'missing' || run === 'corrupt' ? undefined : runCopyToMerge(run);
+
+  if (branch !== undefined) log.info(`Run ${runId} left its changes on branch ${branch}. Bring them in with: git merge ${branch}`);
+}
+
+const DoneRunSchema = z.object({ run: z.string() });
+
+/** Whether `envelope`, what the local driver answered, ends a run of teamai-finished-sessions. */
+async function endsFinishedSessionsRun(config: LocalConfig, envelope: WorkflowEnvelope): Promise<boolean> {
+  const ended = DoneRunSchema.safeParse('error' in envelope ? undefined : envelope.data.done);
+
+  if (!ended.success) return false;
+  const run = await readRun(config, ended.data.run);
+
+  return run !== 'missing' && run !== 'corrupt' && run.name === FINISHED_WORKFLOW;
+}
+
+/**
+ * Where the local driver of this machine drives `run` from: the workspace of its lease here, else of the local driver it
+ * last recorded here, so a driver that died is recognised and its leases taken back; else the current directory.
+ */
+function localWorkspace(run: RunState): string {
+  const { machine } = driverIdentity('local', process.cwd());
+  const leased = run.steps.flatMap((step) => (step.status === 'leased' ? [step.lease.driver] : []));
+
+  return [...leased, ...run.driver === undefined ? [] : [run.driver]].find((driver) => driver.kind === 'local' && driver.machine === machine)?.workspace ?? process.cwd();
+}
+
+/**
+ * Drives run `runId` with the local driver through `drive`, then drives each teamai-score run its reports answered its
+ * settled passes started, on the same driver definition, so their labels are written when `workflow start` or `resume`
+ * returns, attended or not; the scored run's own steps and `finally` never wait for them.
+ */
+async function withPassScoring(
+  { config, env }: { config: LocalConfig; env: WorkflowEnv },
+  runId: RunId,
+  options: LocalDriverOptions,
+  drive: (options: LocalDriverOptions) => Promise<WorkflowEnvelope>,
+): Promise<WorkflowEnvelope> {
+  const scoring = new Map<RunId, StartedRun>();
+  const keep = (runs: readonly StartedRun[]): void => { for (const started of runs) scoring.set(started.run, started); };
+
+  const driven = await drive({ ...options, started: keep });
+  // A resume whose steps had all settled reports nothing, so the runs an earlier drive started are read here too.
+  keep(await startedByPasses(config, runId, { client: inProcessClient({ config, env }), mode: resolveRunMode(process.env) }));
+
+  for (const { run, step, pass } of scoring.values()) {
+    const subject = Subject.format({ kind: 'run', subject: { runId, step, pass } });
+    const stored = await readRun(config, run);
+    const cwd = stored === 'missing' || stored === 'corrupt' ? process.cwd() : localWorkspace(stored);
+    const said = PassScoring.said(subject, run, await runLocalDriver(config, run, cwd, { tools: options.tools, toolPaths: options.toolPaths, sandbox: options.sandbox, runtimes: options.runtimes }));
+
+    if (said.kind === 'pending') log.warn(said.line);
+    else log.info(said.line);
+  }
+
+  return driven;
+}
+
 /**
  * On stderr, why each step of a failed run failed and the commands that retry it, since the `done` envelope carries
- * only the outcome. A person who ran the local driver otherwise finds the reason only in the run file.
+ * only the outcome. A person who ran the local driver otherwise finds the reason only in the run file. When the run's
+ * progress was already shown, a command step is named with its exit status only: its stderr was said as it ran. A step
+ * whose command rejected its input gets no retry: the same input fails the same way.
  */
-async function explainFailedSteps(config: LocalConfig, runId: string, secrets: Record<string, string>): Promise<void> {
+async function explainFailedSteps(
+  config: LocalConfig,
+  runId: string,
+  { secrets, isProgressShown }: { secrets: Record<string, string>; isProgressShown: boolean },
+): Promise<void> {
   const run = await readRun(config, runId);
 
   if (run === 'missing' || run === 'corrupt') return;
   const failedIds = run.steps.filter((step) => step.status === 'failed').map((step) => step.id);
   const isolated = isIsolated(run);
+  // A run with no teamai init is removed with its scope when it ends, so nothing can retry it.
+  const isRemoved = config.ephemeralConfig !== undefined;
   // A fan-out or workflow step fails, with no failure of its own, when a step under it fails: name that step instead.
   const failedUnder = (id: string): boolean => failedIds.some((other) => other.startsWith(`${id}.`) || other.startsWith(`${id}[`));
 
+  // Steps that failed the same way, such as every item of a fan-out on a tool that cannot run, are said once.
+  const sameWay = new Map<string, { code?: string; message?: string; ids: string[]; isRetryable: boolean }>();
+
   for (const step of run.steps) {
     if (step.status !== 'failed' || (!step.failure && failedUnder(step.id))) continue;
-    const why = step.failure ? ` with ${step.failure.code}: ${step.failure.message}` : step.message ? `: ${step.message}` : '';
-    log.error(redact(`Step "${step.id}" failed${why}`, { envSecrets: secrets, patterns: false }));
+    const message = isProgressShown && step.exitCode !== undefined && step.progress?.length ? commandExitMessage(step.exitCode) : step.failure?.message ?? step.message;
+    // command_failed says no more than its message, which names the exit status.
+    const code = step.failure?.code === 'command_failed' ? undefined : step.failure?.code;
+    const key = JSON.stringify([code, message]);
+    const group = sameWay.get(key) ?? { code, message, ids: [], isRetryable: !isolated && !isRemoved && step.failure?.code !== 'input_rejected' };
+    group.ids.push(step.id);
+    sameWay.set(key, group);
+  }
 
-    if (!isolated) log.info(`Retry it with ${retryCommand(runId, step.id)}, then continue the run with teamai workflow resume ${runId}`);
+  for (const { code, message, ids, isRetryable } of sameWay.values()) {
+    const why = code ? ` with ${code}` : '';
+    const said = message ? `: ${message}` : '';
+    const [only] = ids;
+
+    if (ids.length === 1 && only !== undefined) {
+      log.error(redact(`Step "${only}" failed${why}${said}`, { envSecrets: secrets, patterns: false }));
+
+      if (isRetryable) log.info(`Retry it with ${retryCommand({ run: runId, step: only })}, then continue the run with teamai workflow resume ${runId}`);
+      continue;
+    }
+
+    log.error(redact(`${ids.length} steps failed${why} (${ids.join(', ')})${said}`, { envSecrets: secrets, patterns: false }));
+
+    if (isRetryable) log.info(`Retry each of them with teamai workflow retry ${runId} <step>, then continue the run with teamai workflow resume ${runId}`);
+  }
+
+  // The run's own failure, such as its timeout or token budget, fails no step: it stops the steps still running, a step
+  // that recovers from a failed one too, so it is said whatever steps failed before it.
+  const { failure } = run;
+
+  if (failure) {
+    log.error(redact(`Run ${runId} failed with ${failure.code}: ${failure.message}`, { envSecrets: secrets, patterns: false }));
+    const stopped = isolated || isRemoved ? [] : run.steps.filter((step) => step.status === 'cancelled' && step.failure?.code === failure.code).map((step) => step.id);
+    // The limit stops a workflow step with the steps under it: retrying the one under it reopens the one around it.
+    const stoppedUnder = (id: string): boolean => stopped.some((other) => other.startsWith(`${id}.`) || other.startsWith(`${id}[`));
+
+    for (const step of stopped.filter((id) => !stoppedUnder(id))) log.info(`Retry it with ${retryCommand({ run: runId, step })}, then continue the run with teamai workflow resume ${runId}`);
   }
 
   // An isolated run refuses a retry: what it admitted or measured would change.
@@ -179,11 +356,11 @@ async function allowRefusal(): Promise<WorkflowEnvelope | undefined> {
 }
 
 /** The member's config as `Ready`, or the failure the caller prints. */
-async function readyConfig(): Promise<Ready | WorkflowEnvelope> {
+async function readyConfig(readOnly = false): Promise<Ready | WorkflowEnvelope> {
   const refusal = await allowRefusal();
 
   if (refusal) return refusal;
-  const loaded = await loadConfig();
+  const loaded = await loadConfig(readOnly);
 
   if (!('config' in loaded)) return loaded;
   const env = await resolveWorkflowEnv(loaded.config);
@@ -191,15 +368,18 @@ async function readyConfig(): Promise<Ready | WorkflowEnvelope> {
   return { ...loaded, env, secrets: env.secrets };
 }
 
-/** `readyConfig`, or the user scope's when a start of `name` runs there, as {@link resolveStart} decides. */
-async function readyStartConfig(name: string): Promise<Ready | WorkflowEnvelope> {
-  const loaded = await readyConfig();
+/**
+ * `readyConfig`, or the user scope's when a start of `name` runs there, as {@link resolveStart} decides. With `scope`,
+ * that scope's, as a shortcut that found its subject in another scope starts there.
+ */
+async function readyStartConfig(name: string, scope?: LocalConfig, readOnly = false): Promise<Ready | WorkflowEnvelope> {
+  const loaded = await readyConfig(readOnly);
 
   if (!('config' in loaded)) return loaded;
-  const { config } = await resolveStart(loaded.config, name);
+  const { config } = scope ? { config: scope } : await resolveStart(loaded.config, name);
 
   if (config === loaded.config) return loaded;
-  const teamConfig = await loadTeamConfig(config.repo.localPath);
+  const teamConfig = await loadTeamConfig(config.repo.localPath, config);
 
   if (!teamConfig) return loaded;
   const env = await resolveWorkflowEnv(config);
@@ -222,7 +402,7 @@ async function runOwner(runId: string, { allowRemote }: { allowRemote: boolean }
   }
 
   if ('config' in current && getDataHome(current.config) === getDataHome(found.config) && getBusinessRoot(current.config) === getBusinessRoot(found.config)) return { config: found.config, teamConfig: current.teamConfig };
-  const teamConfig = await loadTeamConfig(found.config.repo.localPath);
+  const teamConfig = await loadTeamConfig(found.config.repo.localPath, found.config);
 
   if (!teamConfig) return { error: { code: 'not_initialized', message: 'The run owning team configuration cannot be read' } };
 
@@ -239,9 +419,9 @@ async function readyRunConfig(runId: string, options: { allowRemote: boolean } =
   return { ...owner, env, secrets: env.secrets };
 }
 
-/** This process as `invoke` judges it: its agent evidence and run mode, and whether it passed `--confirmed`. */
-function invokeCaller(confirmed: boolean | undefined): InvokeCaller {
-  return { evidence: agentEvidence(process.env), confirmed: confirmed === true, mode: resolveRunMode(process.env) };
+/** The process `env` belongs to as `invoke` judges it: its agent evidence and run mode, and whether it passed `--confirmed`. */
+function invokeCaller(confirmed: boolean | undefined, env: NodeJS.ProcessEnv = process.env): InvokeCaller {
+  return { evidence: agentEvidence(env), confirmed: confirmed === true, mode: resolveRunMode(env) };
 }
 
 function parseTools(value: string | undefined): { ok: true; tools: Record<string, string> } | { ok: false; message: string } {
@@ -285,16 +465,28 @@ async function skillAnswer(raw: Parameters<typeof parseSkillCall>[0]): Promise<{
     return { envelope: refused, secrets: collectEnvSecrets() };
   }
 
+  const app = sessionAppOf(process.env);
+
   const context = await skillContext({
     config: loaded.config, toolPaths: loaded.teamConfig.toolPaths, env: loaded.env, cwd: process.cwd(),
     aiTools: (await memberTools(loaded.config)).map(({ tool }) => tool),
+    app: app && { session: app, canStart: () => canStartOn(loaded.config, app.driver, process.cwd()) },
     trace: (row) => log.debug(`[workflow] skill driver took row ${row}`),
   });
 
   return { envelope: await runSkillCall(call, context), secrets: loaded.secrets };
 }
 
-const TIMEOUT_MESSAGE = '--timeout must be a positive duration, such as 500ms, 30s, 10m, or 2h';
+/** Whether a run could start now on `driver`, from `checkout`. Why not is logged for `--verbose`: describe answers without it. */
+async function canStartOn(config: LocalConfig, driver: string, checkout: string): Promise<boolean> {
+  const checked = await checkDriver(config, driver, checkout);
+
+  if (!checked.ok) log.debug(`A run cannot start on driver ${driver} now, so describe does not offer it (${checked.failure.code}): ${checked.failure.message}`);
+
+  return checked.ok;
+}
+
+const TIMEOUT_MESSAGE = '--timeout must be a positive duration, such as 500ms, 30s, 10m, 2h, or 14d';
 
 /** The flags of `workflow start` and `resume` without `--driver skill`. The skill driver's flags are refused, the first given in this order. */
 const NonSkillRunOptionsSchema = z.object({
@@ -304,7 +496,7 @@ const NonSkillRunOptionsSchema = z.object({
   judge: z.boolean().optional().refine((judged) => judged !== false, '--no-judge needs --driver skill'),
 });
 
-type StartOptions = {
+export type StartOptions = {
   driver?: string; tools?: string; inputs?: string; autoApprove?: boolean; describe?: boolean; parallel?: string; confirmed?: boolean; hitl?: string; judge?: boolean;
   sandbox?: boolean; timeout?: string;
 };
@@ -314,11 +506,49 @@ export async function workflowStart(name: string, options: StartOptions): Promis
   await startWorkflow(name, options);
 }
 
-/** `workflow start`, answering what the local driver ended a run it drove with; undefined for every other answer, which it printed. */
-async function startWorkflow(name: string, options: StartOptions): Promise<WorkflowEnvelope | undefined> {
-  if (refusedNested(await nestedStart(process.env, process.cwd()), options.driver === 'skill')) return undefined;
+/**
+ * How a command that is a workflow's shortcut starts it: in `scope` rather than this directory's, and with `answer` in
+ * place of the local driver's own answer when it gives one, which is printed instead.
+ */
+export interface ShortcutStart {
+  scope?: LocalConfig;
+  /** The config the run starts in, already loaded, as a shortcut found it; it takes the place of `scope`. */
+  ready?: Ready;
+  /**
+   * Whose start it is, a person's when unset:
+   * - `cli`: a released command's shortcut, which the person or agent asked for rather than the workflow. It starts with
+   *   no agent evidence, so `invoke` and the nested-start checks do not judge it, and an agent's start is recorded as `cli`.
+   * - `step-command`: a command that starts a default workflow for you, a person's start anywhere but a command step
+   *   (`isCommandStep`), whose run is part of that step there: the attempt marker refuses it nothing, `invoke` judges the
+   *   agent session it runs in, and it starts as the CLI's. In any other process of an attempt it answers `nested_workflow`.
+   *   `runShortcut` judges a shortcut's nested start itself, since inside a step the run is part of that step.
+   */
+  startsAs?: 'cli' | 'step-command';
+  /** What the person and the agent run in place of the shortcut, when an agent session's start is refused. */
+  instead?: string;
+  answer?: (config: LocalConfig, runId: string, driven: WorkflowEnvelope) => Promise<WorkflowEnvelope | undefined>;
+  /**
+   * What `workflows.driver` decided, when no `--driver` was given: a driver this machine does not run, which the run
+   * starts unassigned awaiting, or `none`, which leaves it to any driver. Either is said with the run's id.
+   */
+  byDefault?: DefaultDrive;
+  /** Shown each line a step says as it runs on the local driver, on the stream it was meant for, as a shortcut shows its run's progress. */
+  progress?: (line: string, stream: 'stdout' | 'stderr') => void;
+  /** Says how the run the local driver drove went, or why it did not start, in place of printing the envelope. */
+  present?: (config: LocalConfig, driven: WorkflowEnvelope, secrets: Record<string, string>) => Promise<void>;
+  /** Say how to continue the run only when it is still open as this process stops driving it, instead of as it starts. */
+  isResumeSaidWhenOpen?: boolean;
+}
 
-  if (options.driver === 'skill') {
+/** `workflow start`, answering what the local driver ended a run it drove with; undefined for every other answer, which it printed. */
+export async function startWorkflow(name: string, options: StartOptions, shortcut: ShortcutStart = {}): Promise<WorkflowEnvelope | undefined> {
+  const asked = askedDriver(options.driver);
+  // Only the local driver drives a run in the step's process; the skill driver's turns run in an agent session.
+  const isInStep = shortcut.startsAs === 'step-command' && options.driver === LOCAL_DRIVER && isCommandStep(process.env);
+
+  if (shortcut.startsAs !== 'cli' && !isInStep && refusedNested(await nestedStart(process.env, process.cwd()), asks(asked, 'skill'))) return undefined;
+
+  if (asks(asked, 'skill')) {
     const { driver: _skill, timeout, ...rest } = options;
     const timeoutMs = timeout === undefined ? undefined : durationMs(timeout);
 
@@ -343,7 +573,7 @@ async function startWorkflow(name: string, options: StartOptions): Promise<Workf
   }
 
   const { timeout } = nonSkill.data;
-  const loaded = await readyStartConfig(name);
+  const loaded = shortcut.ready ?? await readyStartConfig(name, shortcut.scope);
 
   if (!('config' in loaded)) {
     refuse(loaded);
@@ -376,8 +606,10 @@ async function startWorkflow(name: string, options: StartOptions): Promise<Workf
     return;
   }
 
-  if (options.driver !== undefined && options.driver !== 'local') {
-    writeEnvelope({ error: unsupportedDriver(options.driver) }, secrets);
+  const refusedAsked = refusedDriver(asked, ['local']);
+
+  if (refusedAsked) {
+    writeEnvelope({ error: refusedAsked }, secrets);
 
     return;
   }
@@ -400,14 +632,102 @@ async function startWorkflow(name: string, options: StartOptions): Promise<Workf
   }
 
   const { inputs } = read;
-  const caller = invokeCaller(options.confirmed);
-  const alone = options.driver === 'local' ? localStrictCan(config, options) : undefined;
-  const started = await inProcessClient({ config, env }).start(name, { inputs, checkout: process.cwd(), caller, alone, timeout });
+  // A start the workflow's invoke refuses ends before any runtime of the definition opens, so none signs in. A shortcut
+  // starts as the CLI, which invoke never refuses (`startAsCli`).
+  // Inside a step, the agent session a prompt step's tool gives its commands is judged as anywhere else.
+  const caller = invokeCaller(options.confirmed, isInStep ? { ...process.env, [ATTEMPT_ENV]: undefined } : process.env);
+  const refused = shortcut.startsAs === 'cli' ? undefined : invokeRefusal((await loadCachedWorkflow(config, name))?.definition, caller, { kind: 'start', instead: shortcut.instead });
 
-  if ('error' in started || options.driver !== 'local') {
-    writeEnvelope(started, secrets);
+  if (refused) {
+    writeEnvelope({ error: refused }, secrets);
 
     return;
+  }
+
+  // A definition no one defines is refused first; resolving one starts none of its runtimes.
+  const definition = options.driver === 'local' || options.driver === 'skill' ? undefined : options.driver;
+  const unresolved = definition === undefined ? undefined : await resolveDriver(config, definition, { personal: true });
+
+  if (unresolved && !unresolved.ok) {
+    writeEnvelope({ error: unresolved.failure }, secrets);
+
+    return;
+  }
+
+  // A start its admission refuses, such as an unattended step with no sandbox, ends before any runtime opens, too.
+  const admission = await admitStart(config, name, inputs, { secrets, base: await headCommit(process.cwd()) });
+
+  if (!admission.ok) {
+    if (shortcut.present) await shortcut.present(config, admission.refused, secrets);
+    else writeEnvelope(admission.refused, secrets);
+
+    return;
+  }
+
+  const defined = await openNamedDriver(config, options.driver, { personal: true, needsAiTool: definitionNeedsAiTool(admission.admitted.definition, admission.admitted.workflows ?? {}) });
+
+  if (!defined.ok) {
+    writeEnvelope({ error: defined.failure }, secrets);
+
+    return;
+  }
+
+  try {
+    return await startDriven({ config, name, inputs, tools, timeout, options, opened: defined.opened, toolPaths: teamConfig.toolPaths, env, secrets, shortcut, isInStep });
+  } finally {
+    await closeDriver(defined.opened);
+  }
+}
+
+type StartRequest = Parameters<ReturnType<typeof inProcessClient>['start']>[1];
+
+/** Starts a run of workflow `name` and drives it here when `--driver` names a driver that does: local, or a definition. */
+async function startDriven(input: {
+  config: LocalConfig;
+  name: string;
+  inputs: StartRequest['inputs'];
+  tools: Record<string, string>;
+  timeout: StartRequest['timeout'];
+  options: Pick<StartOptions, 'driver' | 'confirmed' | 'autoApprove' | 'sandbox'>;
+  opened: OpenedDriver | undefined;
+  toolPaths: LocalDriverOptions['toolPaths'];
+  env: Parameters<typeof inProcessClient>[0]['env'];
+  secrets: Record<string, string>;
+  shortcut: ShortcutStart;
+  isInStep: boolean;
+}): Promise<WorkflowEnvelope | undefined> {
+  const { config, name, inputs, tools, timeout, options, opened, toolPaths, env, secrets, shortcut, isInStep } = input;
+  const drives = options.driver === 'local' || opened !== undefined;
+  const caller = invokeCaller(options.confirmed);
+  const alone = drives ? soleDriver(opened, localStrictCan(config, options)) : undefined;
+  const { byDefault } = shortcut;
+  const awaits = byDefault && awaitsOf(byDefault);
+  const start = { inputs, checkout: process.cwd(), alone, timeout, awaits };
+  const client = inProcessClient({ config, env });
+  // A run this process drives on the local driver inside a command step is part of that step, and ends with it.
+  const partOf = options.driver === LOCAL_DRIVER ? await commandStepPart(config, process.env) : undefined;
+
+  const started = (shortcut.startsAs === 'cli' && caller.evidence.kind !== 'none') || isInStep
+    ? await startAsCli(client, name, { ...start, mode: caller.mode, partOf })
+    : await client.start(name, { ...start, caller, instead: shortcut.instead, startedBy: 'person', partOf });
+
+  if ('error' in started && shortcut.present) {
+    await shortcut.present(config, started, secrets);
+
+    return;
+  }
+
+  if ('error' in started || !drives) {
+    if (byDefault && 'data' in started) {
+      const run = String(started.data.run);
+
+      if (byDefault.kind === 'awaits') log.info(await awaitsLine(config, run, byDefault.driver));
+      else if (byDefault.kind === 'unassigned') log.info(leftOpenLine(run, name));
+    }
+
+    writeEnvelope(started, secrets);
+
+    return undefined;
   }
 
   const startedRun = z.string().safeParse(started.data.run);
@@ -419,12 +739,286 @@ async function startWorkflow(name: string, options: StartOptions): Promise<Workf
   }
 
   const runId = startedRun.data;
+  // A run with no teamai init is removed with its scope, so it cannot be continued.
+  const isResumable = config.ephemeralConfig === undefined;
 
-  log.info(`Run ${runId} started. If it stops before it ends, continue it with: teamai workflow resume ${runId}${options.sandbox ? ' --sandbox' : ''}`);
-  const driven = await runLocalDriver(config, runId, process.cwd(), { tools, toolPaths: teamConfig.toolPaths, autoApprove: options.autoApprove, sandbox: options.sandbox });
-  await writeDriven(config, driven, secrets);
+  if (isResumable && !shortcut.isResumeSaidWhenOpen) log.info(`Run ${runId} started. If it stops before it ends, continue it ${resumeOrPublish(runId)}`);
+  const whileOpen = isResumable && shortcut.isResumeSaidWhenOpen ? resumeWhileOpen(config, runId) : undefined;
+  const drive = { ...definedDrive(opened, tools), toolPaths, autoApprove: options.autoApprove, sandbox: options.sandbox, progress: shortcut.progress };
+  const driveHere = (): Promise<WorkflowEnvelope> => withPassScoring({ config, env }, RunIdSchema.parse(runId), drive, (scored) => driveRun(config, runId, opened ? { kind: 'opened', opened } : { kind: 'named', name: LOCAL_DRIVER }, { cwd: process.cwd(), options: scored }));
+
+  if (shortcut.present) {
+    try {
+      const driven = await driveHere();
+      await shortcut.present(config, driven, secrets);
+
+      return driven;
+    } finally {
+      await whileOpen?.end();
+    }
+  }
+
+  const driven = await driveHere();
+
+  const answered = await shortcut.answer?.(config, runId, driven);
+
+  if (answered) writeEnvelope(answered, secrets);
+  else await writeDriven(config, driven, secrets);
 
   return driven;
+}
+
+/** A command that is a workflow's shortcut: the run it starts, and how it says what the run did. */
+export interface ShortcutRun {
+  /** The workflow it starts: teamai's default, or the team's file of the same name. */
+  workflow: string;
+  /** What the command gives the run. A team file that replaces the default takes each of them. */
+  inputs: Record<string, JsonValue>;
+  /** The command a person runs, as a refusal names it. */
+  command: string;
+  /** Print the run's envelope in place of its text, and the lines its steps say on stderr. */
+  json: boolean;
+  /**
+   * Said, and the shortcut exits 1 before it starts, when nobody here can answer the run's choices: it runs inside a
+   * workflow step, in an unattended run, or with no terminal. For a run that asks a person before it writes anything.
+   */
+  nobodyAnswers?: string;
+  /** Load the member's config as `--dry-run` does, so nothing migrates it, for a run whose steps write nothing. */
+  preview?: boolean;
+  /**
+   * The team repo checkout a run where no teamai init serves this directory takes in place of an empty one: its
+   * teamai.yaml, and its workflows, which replace teamai's defaults of the same name.
+   */
+  teamRepo?: string;
+}
+
+/**
+ * What a shortcut reads of its run's end: `outputs.text` it prints, and `outputs.exit_code` it exits with. The other
+ * outputs pass through, for a command that reads more of how its run ended.
+ */
+const ShortcutDoneSchema = z.object({
+  run: z.string(),
+  outcome: z.string(),
+  outputs: z.object({ text: z.string().optional(), exit_code: z.number().int().optional() }).passthrough().optional(),
+});
+
+/** How a shortcut's run ended, for a command that does more once it has: undefined when it did not start or end. */
+export type ShortcutEnd = z.infer<typeof ShortcutDoneSchema>;
+
+/**
+ * Starts `workflow` as the shortcut `command` does, as the CLI, so an agent session runs the command as it did before
+ * it was a workflow, on the driver `workflows.driver` names, else local, and inside a workflow attempt on the local
+ * driver in this process, as part of the step that runs the command: it shows the
+ * lines its steps say as they run, then prints the run's `outputs.text` and exits with its `outputs.exit_code`, 1 when
+ * the run did not succeed, saying why each failed step failed. With `json`, the envelope is printed in place of the
+ * text. A private run, or one inside a workflow step, starts no drain. Answers how the run ended, when a driver here drove it to its end.
+ */
+export async function runShortcut({ workflow, inputs, command, json, nobodyAnswers, preview = false, teamRepo }: ShortcutRun): Promise<ShortcutEnd | undefined> {
+  setStderrOnly(true);
+
+  const refused = (failure: WorkflowFailure): void => {
+    if (json) {
+      writeEnvelope({ error: failure }, collectEnvSecrets());
+
+      return;
+    }
+
+    log.error(redact(failure.message, { envSecrets: collectEnvSecrets(), patterns: false }));
+    process.exitCode = 1;
+  };
+
+  // Inside a step, the run is part of that step. Anywhere else, a place where a step of a run works refuses it as `workflow start` does.
+  const nested = nestedCall(process.env) === undefined ? await nestedStart(process.env, process.cwd()) : undefined;
+
+  if (nested !== undefined) {
+    refused(nestedWorkflowError(nested));
+
+    return undefined;
+  }
+
+  if (nobodyAnswers !== undefined && !personAnswers(resolveRunMode(process.env))) {
+    log.error(nobodyAnswers);
+    process.exitCode = 1;
+
+    return undefined;
+  }
+
+  const found = await shortcutReady(workflow, preview, teamRepo);
+
+  if (!('ready' in found)) {
+    if ('error' in found) refused(found.error);
+
+    return undefined;
+  }
+
+  try {
+    return await runShortcutIn(found.ready, { workflow, inputs, command, json }, refused);
+  } finally {
+    await found.close?.();
+  }
+}
+
+/**
+ * The config a shortcut starts its run in: the member's, else, where no teamai init serves this directory, one built for
+ * the run alone (`EphemeralScope`), which `close` removes once the run ended.
+ */
+async function shortcutReady(workflow: string, readOnly: boolean, teamRepo: string | undefined): Promise<{ ready: Ready; close?: () => Promise<void> } | WorkflowEnvelope> {
+  const loaded = await readyStartConfig(workflow, undefined, readOnly);
+
+  if ('config' in loaded) return { ready: loaded };
+
+  if (!('error' in loaded) || loaded.error.code !== 'not_initialized' || await allowRefusal() !== undefined || !await isUninitialized()) return loaded;
+  const { EphemeralScope } = await import('./workflow/ephemeral-scope.js');
+  const scope = await EphemeralScope.open(process.cwd(), teamRepo);
+
+  try {
+    // The given team repo's workflows replace teamai's defaults, as a pull would make them.
+    if (scope.config.repo.localPath === teamRepo) {
+      const { syncScorersThenWorkflows } = await import('./scorers/team-sync.js');
+      await syncScorersThenWorkflows(scope.config);
+    }
+
+    const env = await resolveWorkflowEnv(scope.config);
+
+    return { ready: { config: scope.config, teamConfig: scope.teamConfig, env, secrets: env.secrets }, close: scope.close };
+  } catch (error) {
+    await scope.close();
+    throw error;
+  }
+}
+
+/** `runShortcut` once its config is ready, saying a refusal through `refused`. */
+async function runShortcutIn(loaded: Ready, { workflow, inputs, command, json }: ShortcutRun, refused: (failure: WorkflowFailure) => void): Promise<ShortcutEnd | undefined> {
+  let ended: ShortcutEnd | undefined;
+  const { config } = loaded;
+  const cached = await loadCachedWorkflow(config, workflow);
+
+  if (!cached) {
+    const conflict = await namespaceConflictOf(config, workflow);
+    refused(conflict === undefined ? workflowNotFound(workflow) : { code: 'workflow_namespace_conflict', message: conflict });
+
+    return undefined;
+  }
+
+  // A team file of the default's name replaces it, so it must take what the command gives.
+  if (cached.source === 'team') {
+    const missing = Object.keys(inputs).filter((input) => cached.definition.inputs?.[input] === undefined);
+
+    if (missing.length > 0) {
+      refused({ code: 'invalid_inputs', message: `The team's ${cached.relativePath} replaces teamai's ${workflow} and takes no input ${missing.join(' or ')}, which ${command} gives it. Add ${missing.join(' and ')} to its inputs, or remove it to run teamai's default.` });
+
+      return undefined;
+    }
+
+    log.info(`Running the team's ${cached.relativePath}, which replaces teamai's ${workflow}.`);
+  }
+
+  // A run with no teamai init ends with this process, which removes its scope, so another driver could not take it.
+  const isEphemeral = config.ephemeralConfig !== undefined;
+  // Inside a workflow attempt the run is part of the step that runs this command, so the step's own process drives it,
+  // under the step's lease, place and timeout, rather than leaving it to the driver workflows.driver names.
+  const isInStep = nestedCall(process.env) !== undefined;
+  // A private run's sessions and outputs stay on this machine, and a run with no teamai init leaves nothing behind:
+  // neither has anything to drain. Inside a step the run is part of another run, whose driver drains when that one
+  // ends, whatever a team's copy of the workflow says about private.
+  const startsDrain = cached.definition.private !== true && !isEphemeral && !isInStep;
+  const decided: DefaultDrive = !isInStep && !isEphemeral ? await driveByDefault(config) : { kind: 'drive', driver: LOCAL_DRIVER };
+  const driver = decided.kind === 'drive' ? decided.driver : undefined;
+  // Inside a command step, whose stdout is its answer, a line for stdout goes to stderr marked as one, as a verb's does.
+  const isStepProgress = process.env[PROGRESS_STREAMS_ENV] === '1';
+
+  const say = (line: string, stream: 'stdout' | 'stderr'): void => {
+    if (json || stream === 'stderr') process.stderr.write(`${line}\n`);
+    else if (isStepProgress) writeInfoLine(line);
+    else process.stdout.write(`${line}\n`);
+  };
+
+  await startWorkflow(workflow, { driver, inputs: JSON.stringify(inputs) }, {
+    ready: loaded,
+    startsAs: 'cli',
+    isResumeSaidWhenOpen: true,
+    byDefault: decided,
+    progress: say,
+    present: async (scope, driven, secrets) => {
+      if ('error' in driven && !json) {
+        refused(driven.error);
+
+        return;
+      }
+
+      const done = ShortcutDoneSchema.safeParse('data' in driven ? driven.data.done : undefined);
+      const text = done.data?.outputs?.text;
+
+      if (json || !done.success) writeEnvelope(driven, secrets);
+      else if (text !== undefined && text !== '') process.stdout.write(`${redact(text, { envSecrets: secrets, patterns: false })}\n`);
+
+      if (!done.success) return;
+      ended = done.data;
+      const exitCode = done.data.outcome === 'succeeded' ? done.data.outputs?.exit_code ?? 0 : 1;
+
+      if (exitCode !== 0) await explainFailedSteps(scope, done.data.run, { secrets, isProgressShown: true });
+      else await nameRunCopy(scope, done.data.run);
+      process.exitCode = exitCode;
+
+      if (startsDrain) await drainUnattended(scope, driven);
+    },
+  });
+
+  return ended;
+}
+
+/**
+ * The definition `--driver` names, opened, `teamai-local` for `local`, or undefined for none and `skill`, which is no
+ * definition. `personal: false` skips the member's own definitions, for a run taken from another member.
+ */
+async function openNamedDriver(
+  config: LocalConfig,
+  name: string | undefined,
+  { personal, needsAiTool }: { personal: boolean; needsAiTool?: boolean },
+): Promise<{ ok: true; opened: OpenedDriver | undefined } | { ok: false; failure: WorkflowFailure }> {
+  if (name === undefined || name === 'skill') return { ok: true, opened: undefined };
+  const canAsk = process.stdin.isTTY && process.stderr.isTTY;
+
+  return openDriver(config, name, { personal, mode: resolveRunMode(process.env), canAsk, purpose: 'run', checkout: process.cwd(), ...(needsAiTool !== undefined && { needsAiTool }) });
+}
+
+/**
+ * The driver `workflow resume` without `--driver` drives run `runId` on: the definition it was last driven with on this
+ * install, else the driver it awaits when this machine drives that one, else none, for local.
+ */
+async function resumedDriver(config: LocalConfig, runId: RunId): Promise<string | undefined> {
+  const stored = await readRun(config, runId);
+
+  if (stored === 'missing' || stored === 'corrupt') return undefined;
+  const recorded = stored.driveOptions?.driver;
+
+  if (recorded !== undefined) return recorded;
+  const awaited = stored.awaits?.driver;
+
+  return awaited !== undefined && await drivesHere(config, awaited) ? awaited : undefined;
+}
+
+async function closeDriver(opened: OpenedDriver | undefined): Promise<void> {
+  if (opened) await disposeDriver(opened);
+}
+
+/**
+ * The run's only driver as a start checks its strict requirements before the run exists: each runtime of the
+ * definition `opened`, else `tools` alone, `tools` giving what `localStrict` says and an external one what it offered,
+ * off this host. A definition with no `tools` has the host slot last, which gives what `localStrict` says and takes no
+ * prompt step, nor an answer step when it runs alone, as on the built-in `host`. Unsaid is not met.
+ */
+function soleDriver(opened: OpenedDriver | undefined, localStrict: ReturnType<typeof localStrictCan>): SoleDriver {
+  if (!opened) return { driver: 'local', offers: [{ runtime: 'tools', inProcess: true, can: localStrict }] };
+
+  const offer = (entry: OpenedDriver['runtimes'][number]): SoleDriver['offers'][number] => (entry.kind === 'tools'
+    ? { runtime: entry.use, inProcess: true, can: localStrict }
+    : { runtime: entry.use, can: { network: entry.can.network ?? false, isolation: entry.can.isolation ?? 'none', env: entry.can.env ?? false, remote: true } });
+
+  const host: SoleDriver['offers'][number] = { runtime: 'host', inProcess: true, can: { ...localStrict, prompt: false, ...(opened.runtimes.length === 0 && { answer: false as const }) } };
+  const [first = host, ...rest] = opened.runtimes.some((entry) => entry.kind === 'tools') ? opened.runtimes.map(offer) : [...opened.runtimes.map(offer), host];
+
+  return { driver: opened.driver.name, offers: [first, ...rest] };
 }
 
 /** Aborts on the first SIGINT or SIGTERM, so `teamai benchmark try` stops the setup or check it runs. A second one ends the process. */
@@ -452,7 +1046,7 @@ function refusedDriverFlag(command: 'next' | 'report'): z.ZodOptional<z.ZodUndef
 
 /**
  * The flags of `workflow next` for a driver that sends `--json`: `--prepare`, with `--attempt` for an attempt already
- * leased to it and `--adopt` for the place its host made. The skill driver's flags are refused, the first given in
+ * leased to it and `--adopt` for the place its session host made. The skill driver's flags are refused, the first given in
  * this order.
  */
 const JsonNextOptionsSchema = z.object({
@@ -467,7 +1061,7 @@ const JsonNextOptionsSchema = z.object({
   attempt: z.string().optional(),
   adopt: z.string().optional(),
 }).superRefine((options, ctx) => {
-  if (options.adopt !== undefined && options.attempt === undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, message: '--adopt needs --attempt, the attempt whose place the host made' });
+  if (options.adopt !== undefined && options.attempt === undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, message: '--adopt needs --attempt, the attempt whose place the session host made' });
   else if (options.attempt !== undefined && !options.prepare) ctx.addIssue({ code: z.ZodIssueCode.custom, message: '--attempt needs --prepare' });
 }).transform((options, ctx): JsonNextOptions => {
   const next: JsonNextOptions = {};
@@ -501,9 +1095,52 @@ const JsonReportOptionsSchema = z.object({
   json: z.string().optional(),
 });
 
-/** The refusal of a `--driver` that is neither `local` nor `skill`. */
-function unsupportedDriver(driver: string): WorkflowFailure {
-  return { code: 'unsupported_driver', message: `Driver "${driver}" is not available. Use --driver local or --driver skill.` };
+/** What `--driver <name>` asks a run command for: no driver, the driver `name` stands for, or a name that stands for none. */
+type AskedDriver = { kind: 'unset' } | { kind: 'driver'; driver: Driver; name: string } | { kind: 'unknown'; name: string };
+
+/** `--driver`, parsed once where a run command takes it. */
+function askedDriver(name: string | undefined): AskedDriver {
+  if (name === undefined) return { kind: 'unset' };
+  const parsed = parseDriver(name);
+
+  return parsed.ok ? { kind: 'driver', driver: parsed.driver, name } : { kind: 'unknown', name };
+}
+
+/** Whether `--driver` names `driver`. */
+function asks(asked: AskedDriver, driver: 'local' | 'skill'): boolean {
+  return asked.kind === 'driver' && asked.driver === driver;
+}
+
+/**
+ * The refusal of a `--driver` that names none of `takes`, the drivers the command runs; undefined without one. A driver
+ * definition's name passes: its lookup (`openNamedDriver`) refuses a definition that does not exist.
+ */
+function refusedDriver(asked: AskedDriver, takes: ReadonlyArray<'local' | 'skill'>): WorkflowFailure | undefined {
+  switch (asked.kind) {
+    case 'unset':
+      return undefined;
+    case 'unknown':
+      return unsupportedDriver(asked.name);
+    case 'driver':
+      switch (asked.driver) {
+        case 'local':
+        case 'skill':
+        case 'none':
+          return takes.some((driver) => asks(asked, driver)) ? undefined : unsupportedDriver(asked.name);
+        default: {
+          // Only a definition's name is left, which its lookup decides: a driver teamai adds fails to compile here until a case above takes it.
+          const definition: { external: DriverName } = asked.driver;
+
+          return definition.external === asked.name ? undefined : unsupportedDriver(asked.name);
+        }
+      }
+
+    default: {
+      const unhandled: never = asked;
+
+      return unhandled;
+    }
+  }
 }
 
 /** Answers the first issue of a `--json` driver's flags, as `invalid_arguments`. */
@@ -594,12 +1231,6 @@ export async function workflowReport(runId: string, options: { json?: string; dr
 
   if (!parsedOptions.success) {
     refuseOptions(parsedOptions.error);
-
-    return;
-  }
-
-  if (isLeaseRef(runId)) {
-    writeEnvelope({ error: { code: 'judge_lease', message: `${runId} is a judge lease, which workflow report does not settle. Submit its answer with: teamai score --lease ${runId} --submit --stdin` } }, collectEnvSecrets());
 
     return;
   }
@@ -702,19 +1333,81 @@ export async function workflowRespond(runId: string, step: string, choice: strin
 
   const caller = callerProvenance(process.env, process.stdin);
   const provenance = respondProvenance(driverAnswer ? { kind: 'driver-json', driver: driverAnswer.driver, caller } : { kind: 'terminal', caller });
+  const queued = driverAnswer?.queued === undefined ? undefined : { driver: driverAnswer.driver, attempts: driverAnswer.queued };
   await workflowControl(runId, async (config, secrets) => withIgnored(await respondToHitl(config, runId, secrets, {
-    step, choice, note: options.note, pass, provenance,
+    step, choice, note: options.note, pass, provenance, queued,
   }), driverAnswer?.ignored ?? []));
 }
 
-/** Retries a step without starting another local driver. */
+/** Retries a step without starting another local driver, and says on stderr which other steps run again with it. */
 export async function workflowRetry(runId: string, step: string): Promise<void> {
-  await workflowControl(runId, (config, secrets) => retryStep(config, runId, secrets, step));
+  await workflowControl(runId, async (config, secrets) => {
+    const retried = await retryStep(config, runId, secrets, step);
+    const runsAgain = retriedRunsAgain(retried);
+
+    if (runsAgain.length > 0) log.info(`Retrying ${step} runs again: ${runsAgain.join(', ')}`);
+
+    return retried;
+  });
 }
 
-/** Cancels a run or step through the shared control operation. */
-export async function workflowCancel(runId: string, step?: string): Promise<void> {
-  await workflowControl(runId, (config, secrets) => cancelRun(config, runId, secrets, step));
+/**
+ * Cancels a run or step through the shared control operation. With no live local driver of the run on this machine, it
+ * also stops what the cancelled attempts left running on their step runtimes, then releases the logins they held. A live
+ * local driver keeps the run's lock and does both itself, as a skill driver's runner still running does for its attempt.
+ * `release` names an attempt to let go without its runtime's close.
+ */
+export async function workflowCancel(runId: string, step?: string, options: { release?: string } = {}): Promise<void> {
+  await workflowControl(runId, async (config, secrets) => {
+    const run = RunIdSchema.safeParse(runId);
+    const release = options.release === undefined ? undefined : AttemptIdSchema.safeParse(options.release);
+
+    if (release?.success === false) return { error: { code: 'invalid_arguments', message: `--release takes an attempt id, such as a0123abcd, not ${options.release}.` } };
+
+    if (!run.success) return cancelRun(config, runId, secrets, step);
+
+    // Cancelled under the run's lock, no driver of the run starts between the cancel and the stop. A run that already
+    // settled is stopped again, so an attempt its runtime could not stop before is tried once more.
+    const taken = await takeRunLock(config, run.data, async (lock): Promise<WorkflowEnvelope> => {
+      const cancelled = await cancelRun(config, runId, secrets, step, undefined, { heldLock: lock });
+      const isSettled = 'error' in cancelled && cancelled.error.code === 'run_settled';
+      const stopped = !('error' in cancelled) || isSettled ? await stopCancelledAttempts(config, lock, { isRunnerHolding: isSkillRunnerHolding, release: release?.data }) : undefined;
+      // After their processes stopped, which a run one of them drove ran in.
+      await endRunsPartOfCancelled(config, run.data);
+
+      // Of a run that had settled, what this cancel did is the places it closed or let go, which it answers with.
+      if (!isSettled || stopped === undefined || stopped.closed.length + stopped.released.length === 0) return cancelled;
+
+      return { data: { run: { id: runId, status: stopped.status }, ...(stopped.closed.length > 0 && { closed: stopped.closed }), ...(stopped.released.length > 0 && { released: stopped.released }) } };
+    }, { waitMs: 0 }).catch(runRemovalRefusal);
+
+    if (!('kind' in taken)) return taken;
+
+    if (taken.kind === 'held') return taken.value;
+
+    if (release) log.warn(`A driver of run ${runId} is still live, so attempt ${release.data} is not released. Stop that driver, then run teamai workflow cancel ${runId} --release ${release.data} again.`);
+    const cancelled = await cancelRun(config, runId, secrets, step);
+    // The live driver stops the cancelled attempts too, and ends these runs as it closes each; ended here, they stop now.
+    await endRunsPartOfCancelled(config, run.data);
+
+    return cancelled;
+  });
+}
+
+/**
+ * Ends the runs part of each attempt run `run` cancelled (`endRunsPartOf`), by this cancel or one before it, as a cancel
+ * of a run that settled stops again what its cancelled attempts left.
+ */
+async function endRunsPartOfCancelled(config: LocalConfig, run: RunId): Promise<void> {
+  const state = await readRun(config, run);
+
+  if (state === 'missing' || state === 'corrupt') return;
+
+  for (const attempt of state.cancelledAttempts ?? []) {
+    const parsed = AttemptIdSchema.safeParse(attempt);
+
+    if (parsed.success) await endRunsPartOf(config, { run, attempt: parsed.data });
+  }
 }
 
 /** Publishes a run to teamai-reports, with the sessions its unsettled steps continue when asked. */
@@ -731,7 +1424,26 @@ export async function workflowPublish(runId: string, options: { sessions?: boole
   }
 
   const { secrets } = loaded;
-  const published = await publishRun(loaded.config, runId, { checkout: process.cwd(), sessions: options.sessions ? resumableSessions : undefined });
+  const run = RunIdSchema.safeParse(runId);
+
+  if (!run.success) {
+    writeEnvelope({ error: { code: 'invalid_run', message: 'Run id must look like r followed by 8 or 16 hex digits' } }, secrets);
+
+    return;
+  }
+
+  // A driver of the run running a step here answers driver_running, since a runner could take the offered run and run
+  // that step a second time; and no driver of it starts here until the offer is up.
+  const taken = await whileNoDriverHere(loaded.config, run.data, async () => await publishRun(loaded.config, run.data, { checkout: process.cwd(), sessions: options.sessions ? resumableSessions : undefined }))
+    .catch(runRemovalRefusal);
+
+  if (!('kind' in taken) || taken.kind === 'busy') {
+    writeEnvelope({ error: taken.error }, secrets);
+
+    return;
+  }
+
+  const published = taken.value;
 
   if (published.ok && published.value.skipped) {
     const list = published.value.skipped.map((session) => `${session.tool} session ${session.id}`).join(', ');
@@ -743,6 +1455,8 @@ export async function workflowPublish(runId: string, options: { sessions?: boole
 
 type ResumeOptions = {
   driver?: string; tools?: string; autoApprove?: boolean; claim?: boolean; confirmed?: boolean; parallel?: string; hitl?: string; judge?: boolean; next?: boolean; sandbox?: boolean;
+  /** `--pool [name]`: true when given with no name. */
+  pool?: string | true;
 };
 
 /**
@@ -750,15 +1464,26 @@ type ResumeOptions = {
  * the oldest one teamai-reports offers.
  */
 export async function workflowResume(runId: string | undefined, options: ResumeOptions): Promise<void> {
-  if (refusedNested(nestedCall(process.env), options.driver === 'skill')) return;
+  const asked = askedDriver(options.driver);
 
-  if (options.next || runId === undefined) {
-    await resumeOffered(runId, options);
+  if (refusedNested(nestedCall(process.env), asks(asked, 'skill'))) return;
+
+  if (options.pool !== undefined && !options.next) {
+    setStderrOnly(true);
+    refuse({ error: { code: 'invalid_arguments', message: '--pool takes an attempt a fleet pool offers, so it goes with --next: teamai workflow resume --next --pool [name]' } });
 
     return;
   }
 
-  if (options.driver === 'skill') {
+  if (options.next || runId === undefined) {
+    // A run another member handed over runs on the team's tools, never on this member's own instances.
+    if (options.next) ignorePersonalToolInstances();
+    await resumeOffered(runId, options, asked);
+
+    return;
+  }
+
+  if (asks(asked, 'skill')) {
     const { driver: _skill, ...rest } = options;
     await workflowSkill({ kind: 'resume', run: runId, options: rest });
 
@@ -774,8 +1499,10 @@ export async function workflowResume(runId: string | undefined, options: ResumeO
     return;
   }
 
-  if (options.driver !== undefined && options.driver !== 'local') {
-    writeEnvelope({ error: unsupportedDriver(options.driver) }, collectEnvSecrets());
+  const refusedAsked = refusedDriver(asked, ['local']);
+
+  if (refusedAsked) {
+    writeEnvelope({ error: refusedAsked }, collectEnvSecrets());
 
     return;
   }
@@ -806,8 +1533,17 @@ export async function workflowResume(runId: string | undefined, options: ResumeO
   }
 
   const { tools } = parsedTools;
+  const local = await readRun(loaded.config, runId);
+  const outdated = local === 'missing' || local === 'corrupt' ? undefined : outdatedBenchmarkPlan(local);
+
+  if (outdated) {
+    writeEnvelope({ error: outdated }, secrets);
+
+    return;
+  }
+
   const caller = invokeCaller(options.confirmed);
-  const refused = await sessionDrivesRun(loaded.config, run.data) ? undefined : await resumeRefusal(loaded.config, run.data, caller, { published: true });
+  const refused = await sessionDrivesRun(loaded.config, run.data) ? undefined : await resumeRefusal(loaded.config, run.data, caller, { published: true, claim: options.claim === true });
 
   if (refused) {
     writeEnvelope({ error: refused }, secrets);
@@ -815,11 +1551,38 @@ export async function workflowResume(runId: string | undefined, options: ResumeO
     return;
   }
 
+  // Without --driver, the run resumes on the definition it was last driven with here, which may no longer resolve, else on local.
+  const stored = await readRun(loaded.config, run.data);
+  const needsAiTool = stored === 'missing' || stored === 'corrupt' || definitionNeedsAiTool(stored.definition, stored.workflows ?? {});
+  const defined = await openNamedDriver(loaded.config, options.driver ?? await resumedDriver(loaded.config, run.data) ?? LOCAL_DRIVER, { personal: true, needsAiTool });
+
+  if (!defined.ok) {
+    writeEnvelope({ error: defined.failure }, secrets);
+
+    return;
+  }
+
+  try {
+    await resumeDriven(loaded, run.data, { tools, options, caller, opened: defined.opened });
+  } finally {
+    await closeDriver(defined.opened);
+  }
+}
+
+/** Resumes run `runId` and drives it here, with the local loop or on the definition `opened`. */
+async function resumeDriven(loaded: Ready, runId: RunId, { tools, options, caller, opened }: { tools: Record<string, string>; options: ResumeOptions; caller: InvokeCaller; opened: OpenedDriver | undefined }): Promise<void> {
+  const { secrets } = loaded;
+
   // Claimed under the driver lock, so a driver of this run already running here never drives the claimed run.
   await writeDriven(loaded.config, await withDriverLock(loaded.config, runId, async (drive) => {
-    const resumed = await resumeRun(loaded.config, runId, { claim: options.claim === true, checkout: process.cwd() });
+    const resumed = await resumeRun(loaded.config, runId, { claim: options.claim === true, checkout: process.cwd(), takeover: takeoverFor(caller) });
 
     if (!resumed.ok) return { error: resumed.error };
+    // A --confirmed that answered the takeover answered no invoke: ask of the run, asked now that the run is this
+    // install's, so the same command with --confirmed answers it.
+    const invokeAsked = resumed.value?.ownership === 'took_over' ? await resumeRefusal(loaded.config, runId, { ...caller, confirmed: false }, { published: false }) : undefined;
+
+    if (invokeAsked) return { error: invokeAsked };
     const stored = await readRun(loaded.config, runId);
 
     if (stored === 'missing' || stored === 'corrupt') {
@@ -828,22 +1591,18 @@ export async function workflowResume(runId: string | undefined, options: ResumeO
         : { error: { code: 'run_unreadable', message: `Run ${runId} could not be read` } };
     }
 
-    const local = driverIdentity('local', process.cwd());
-    const lease = stored.steps.find((step) => step.status === 'leased' && step.lease.driver.kind === 'local' && step.lease.driver.machine === local.machine);
+    const cwd = localWorkspace(stored);
 
-    const cwd = lease?.status === 'leased' ? lease.lease.driver.workspace
-      : stored.driver?.kind === 'local' && stored.driver.machine === local.machine ? stored.driver.workspace : process.cwd();
-
-    return drive(cwd, { tools, toolPaths: loaded.teamConfig.toolPaths, autoApprove: options.autoApprove, sandbox: options.sandbox });
+    return withPassScoring(loaded, runId, { ...definedDrive(opened, tools), toolPaths: loaded.teamConfig.toolPaths, autoApprove: options.autoApprove, sandbox: options.sandbox }, (scored) => drive(cwd, scored));
   }), secrets);
 }
 
 /** `workflow resume` without a run id: lists the runs this checkout can resume, or with `--next` takes the oldest offered one. */
-async function resumeOffered(runId: string | undefined, options: ResumeOptions): Promise<void> {
+async function resumeOffered(runId: string | undefined, options: ResumeOptions, asked: AskedDriver): Promise<void> {
   setStderrOnly(true);
-  const isSkill = options.driver === 'skill';
+  const isSkill = asks(asked, 'skill');
   const answer = isSkill ? refuseSkill : refuse;
-  const refusal = resumeOfferedRefusal(runId, options);
+  const refusal = resumeOfferedRefusal(runId, options, asked);
 
   if (refusal) {
     answer({ error: refusal });
@@ -890,15 +1649,45 @@ async function resumeOffered(runId: string | undefined, options: ResumeOptions):
   const caller: InvokeCaller = invokeCaller(options.confirmed);
 
   if (isSkill && evidence.kind === 'none') caller.evidence = { kind: 'skill-driver' };
-  // The skill driver's session asks the person; the local driver asks at this terminal, which a cron job has not.
-  const taker: Taker = isSkill ? { caller, driver: 'skill', hasPerson: caller.mode === 'attended' } : { caller, driver: 'local', tools, hasPerson: personAnswers(caller.mode) };
 
-  if (options.next) await takeNext(loaded, taker, options);
-  else await listResumable(loaded, taker);
+  // The skill driver's session asks the person; the local driver asks at this terminal, which a cron job has not.
+  const taker: Taker = isSkill
+    ? { caller, driver: 'skill', hasPerson: caller.mode === 'attended' }
+    : { caller, driver: 'local', tools, sandbox: options.sandbox === true, hasPerson: personAnswers(caller.mode), autoApprove: options.autoApprove ?? loaded.config.workflows?.auto_approve === true };
+
+  if (!options.next) {
+    await listResumable(loaded, taker);
+
+    return;
+  }
+
+  if (options.pool !== undefined) {
+    await takeFleetNext(loaded, options.pool === true ? DEFAULT_FLEET_POOL : options.pool, options.driver);
+
+    return;
+  }
+
+  // A run taken from another member runs on the team's definition, never on one of this member's own.
+  const defined = isSkill ? { ok: true as const, opened: undefined } : await openNamedDriver(loaded.config, options.driver ?? LOCAL_DRIVER, { personal: false });
+
+  if (!defined.ok) {
+    answer({ error: defined.failure });
+
+    return;
+  }
+
+  // A runtime of the definition named that keeps each step in a sandbox takes a step strictly needing one, as --sandbox does.
+  const hasSandboxRuntime = defined.opened?.runtimes.some((entry) => entry.kind === 'external' && entry.can.isolation === 'sandbox') === true;
+
+  try {
+    await takeNext(loaded, taker.driver === 'local' && hasSandboxRuntime ? { ...taker, sandbox: true } : taker, options, defined.opened);
+  } finally {
+    await closeDriver(defined.opened);
+  }
 }
 
 /** Why `workflow resume` without a run id refuses its command line, before it reads anything. */
-function resumeOfferedRefusal(runId: string | undefined, options: ResumeOptions): WorkflowFailure | undefined {
+function resumeOfferedRefusal(runId: string | undefined, options: ResumeOptions, asked: AskedDriver): WorkflowFailure | undefined {
   if (runId !== undefined) {
     return { code: 'invalid_arguments', message: `--next takes the oldest run teamai-reports offers, so it takes no run id. To continue run ${runId}: teamai workflow resume ${runId}` };
   }
@@ -909,9 +1698,64 @@ function resumeOfferedRefusal(runId: string | undefined, options: ResumeOptions)
       : { code: 'invalid_arguments', message: '--claim takes over the run you name: teamai workflow resume <run> --claim' };
   }
 
-  if (options.driver !== undefined && options.driver !== 'local' && options.driver !== 'skill') return unsupportedDriver(options.driver);
+  if (options.pool !== undefined && asks(asked, 'skill')) {
+    return { code: 'invalid_arguments', message: '--pool runs a fleet attempt in this process, so it takes no --driver skill: teamai workflow resume --next --pool [name]' };
+  }
 
-  return undefined;
+  return refusedDriver(asked, ['local', 'skill']);
+}
+
+/**
+ * Takes and runs the oldest attempt fleet pool `pool` offers for this checkout's business repository that another
+ * member did not take first, or answers `idle` with the count of offered attempts it left.
+ */
+async function takeFleetNext({ config, secrets }: Ready, pool: string, driver: string | undefined): Promise<void> {
+  const root = process.cwd();
+  const repository = getRepoIdentity(root);
+
+  if (!usesBranchWorktree(config)) {
+    refuse({ error: { code: 'unsupported_repo', message: 'workflow resume --next --pool takes the attempts teamai-reports offers, and an http team repo has no teamai-reports.' } });
+
+    return;
+  }
+
+  if (repository === null) {
+    refuse({ error: { code: 'origin_unavailable', message: `${root} has no origin, so resume --next --pool cannot tell which business repository's attempts to take. Run it in a checkout of the business repository.` } });
+
+    return;
+  }
+
+  const unready = await refreshedReports(config);
+
+  if (unready) {
+    refuse({ error: unready });
+
+    return;
+  }
+
+  // A member runs an attempt on the team's or a shipped definition it names, never on one of its own (D4), so where the
+  // step runs does not depend on what this machine defines.
+  const defined = await openNamedDriver(config, driver ?? LOCAL_DRIVER, { personal: false });
+
+  if (!defined.ok) {
+    refuse({ error: defined.failure });
+
+    return;
+  }
+
+  try {
+    const place = memberPlace(defined.opened);
+
+    if ('refused' in place) {
+      refuse({ error: { code: 'driver_invalid', message: place.refused } });
+
+      return;
+    }
+
+    writeEnvelope(await takeFleetAttempt(config, { pool, repository, root, member: await installOwner(config), secrets, place }), secrets);
+  } finally {
+    await closeDriver(defined.opened);
+  }
 }
 
 /**
@@ -920,7 +1764,7 @@ function resumeOfferedRefusal(runId: string | undefined, options: ResumeOptions)
  * runs it skipped. Says why it left each run of this repository it skipped. The local driver runs prompt steps on the
  * taker's `tools`.
  */
-async function takeNext(loaded: Ready, taker: Taker, options: ResumeOptions): Promise<void> {
+async function takeNext(loaded: Ready, taker: Taker, options: ResumeOptions, opened: OpenedDriver | undefined): Promise<void> {
   const { config, secrets } = loaded;
   const isSkill = taker.driver === 'skill';
   const answer = isSkill ? refuseSkill : refuse;
@@ -948,7 +1792,7 @@ async function takeNext(loaded: Ready, taker: Taker, options: ResumeOptions): Pr
   for (const run of candidates) {
     const taken = taker.driver === 'skill'
       ? await skillAnswer({ kind: 'resume', run: run.run, options: { ...withoutDriver(options), next: true } })
-      : { envelope: await driveOffered(loaded, run, { tools: taker.tools, autoApprove: options.autoApprove, sandbox: options.sandbox }), secrets };
+      : { envelope: await driveOffered(loaded, run, { tools: taker.tools, autoApprove: options.autoApprove, sandbox: options.sandbox, opened }), secrets };
 
     if ('error' in taken.envelope && taken.envelope.error.code === 'state_moved') {
       moved += 1;
@@ -975,14 +1819,15 @@ function withoutDriver(options: ResumeOptions): Omit<ResumeOptions, 'driver' | '
 }
 
 /** Claims offered run `run` under this machine's driver lock, as `resume <run>` does, and drives it with the local driver. */
-async function driveOffered({ config, teamConfig }: Ready, run: PublishedRun, options: { tools: Record<string, string>; autoApprove?: boolean; sandbox?: boolean }): Promise<WorkflowEnvelope> {
+async function driveOffered({ config, teamConfig, env }: Ready, run: PublishedRun, options: { tools: Record<string, string>; autoApprove?: boolean; sandbox?: boolean; opened: OpenedDriver | undefined }): Promise<WorkflowEnvelope> {
   return withDriverLock(config, run.run, async (drive) => {
     const claimed = await claimOffered(config, run.run, { checkout: process.cwd() });
 
     if (!claimed.ok) return { error: claimed.error };
     saidClaimed(run);
+    const local = { ...definedDrive(options.opened, options.tools), toolPaths: teamConfig.toolPaths, autoApprove: options.autoApprove, sandbox: options.sandbox };
 
-    return drive(process.cwd(), { tools: options.tools, toolPaths: teamConfig.toolPaths, autoApprove: options.autoApprove, sandbox: options.sandbox });
+    return withPassScoring({ config, env }, RunIdSchema.parse(run.run), local, (scored) => drive(process.cwd(), scored));
   });
 }
 
@@ -1011,7 +1856,11 @@ async function refreshedReports(config: LocalConfig): Promise<WorkflowFailure | 
 
     return undefined;
   } catch (error) {
-    return { code: 'reports_unreachable', message: `teamai-reports could not be read from the team repo's origin (${error instanceof Error ? error.message : String(error)}). Check the connection and try again.` };
+    return {
+      code: 'reports_unreachable',
+      message: reportsRefusedMessage(error)
+        ?? `teamai-reports could not be read from the team repo's origin (${error instanceof Error ? error.message : String(error)}). Check the connection and try again.`,
+    };
   }
 }
 
@@ -1025,14 +1874,25 @@ async function listResumable({ config, env }: Ready, taker: Taker): Promise<void
   if (unread) log.warn(`${unread.message} Listing the runs this machine last saw there.`);
   const repository = getRepoIdentity(process.cwd()) ?? undefined;
   const runs = await PublishedRuns.resumable(config, { taker, env, repository });
+  const attempts = repository === undefined ? [] : await listOpenAttempts(config, repository);
 
-  if (runs.length === 0) {
-    process.stdout.write(`No runs to resume here: this machine has no running run, and teamai-reports offers none for ${repository ?? 'a checkout without an origin'}.\n`);
+  if (runs.length === 0) process.stdout.write(`No runs to resume here: this machine has no running run, and teamai-reports offers none for ${repository ?? 'a checkout without an origin'}.\n`);
+  else process.stdout.write(table([['RUN', 'WORKFLOW', 'STATUS', 'OWNER', 'WHERE'], ...runs.map(resumableRow)]));
 
-    return;
-  }
+  if (attempts.length === 0) return;
+  process.stdout.write(`\nAttempts out on a fleet (teamai workflow resume --next --pool <pool> takes an offered one):\n`);
+  const rows = await Promise.all(attempts.map(async (attempt) => attemptRow(attempt, woken(await readOfferedMarker(config, attempt.run, attempt.attempt)))));
+  process.stdout.write(table([['RUN', 'ATTEMPT', 'STEP', 'POOL', 'STATE', 'MEMBER', 'CLAIMED', 'LAST PROGRESS', 'WOKEN'], ...rows]));
+}
 
-  process.stdout.write(table([['RUN', 'WORKFLOW', 'STATUS', 'OWNER', 'WHERE'], ...runs.map(resumableRow)]));
+/**
+ * An attempt out on a fleet, as a row: who claimed it, when, and when it last wrote progress, and `woke`: where the
+ * runtime its fleet entry's `wake` names launched a member for it, which only the install that offered it knows.
+ */
+function attemptRow(attempt: OpenAttempt, woke: string | undefined): string[] {
+  const claimed = attempt.state === 'offered' ? undefined : attempt;
+
+  return [attempt.run, attempt.attempt, attempt.lease.step, attempt.pool, attempt.state, claimed ? ownerText(claimed.member) : '-', claimed?.claimedAt ?? '-', claimed?.progressAt ?? '-', woke === undefined ? '-' : safeText(woke)];
 }
 
 function ownerText(owner: HandoffOwner): string {
@@ -1054,7 +1914,10 @@ function resumableRow(resumable: ResumableRun): string[] {
 
       if (offer.needs.length > 0) return [run, workflow, 'needs a person', ownerText(owner), `offered on teamai-reports, ${offer.needs.join('; ')}: ${take}`];
 
-      return [run, workflow, 'running', ownerText(owner), 'offered on teamai-reports: teamai workflow resume --next'];
+      // A runner takes it and finds out by running whether it reaches a person, handing it back if it does.
+      const may = offer.mayNeed.length > 0 ? `, may need a person at ${offer.mayNeed.join(', ')}` : '';
+
+      return [run, workflow, 'running', ownerText(owner), `offered on teamai-reports${may}: teamai workflow resume --next`];
     }
 
     case 'here': {
@@ -1094,44 +1957,6 @@ function table(rows: string[][]): string {
   return cells.map((row) => row.map((cell, column) => (column === row.length - 1 ? cell : cell.padEnd(widths[column] ?? 0))).join('  ')).join('\n').concat('\n');
 }
 
-/**
- * `teamai benchmark check --baseline|--trial`, the command of a benchmark run's baseline and trial check steps: prints
- * `{"result":"passed"|"failed"|"could_not_run"}`, the step's output, and exits 0 once the check ran, whatever it said.
- * Exits 1, naming why on stderr, when the check could not be set up. A stop signal stops the check first.
- */
-export async function benchmarkCheck(options: { baseline?: boolean; trial?: boolean }): Promise<void> {
-  setStderrOnly(true);
-
-  if (options.baseline === options.trial) {
-    log.error('Pass exactly one of --baseline and --trial: the check of a task\'s baseline, or of a trial.');
-    process.exitCode = 1;
-
-    return;
-  }
-
-  const stop = new AbortController();
-  const onSignal = (signal: NodeJS.Signals): void => stop.abort(signal);
-
-  for (const signal of CHECK_STOP_SIGNALS) process.on(signal, onSignal);
-
-  try {
-    const checked = await runCheckStep({ mode: options.baseline ? 'baseline' : 'trial', env: process.env, cwd: process.cwd(), signal: stop.signal });
-
-    if ('failure' in checked) {
-      log.error(`${checked.failure.code}: ${checked.failure.message}`);
-      process.exitCode = 1;
-
-      return;
-    }
-
-    process.stdout.write(`${JSON.stringify({ result: checked.result })}\n`);
-  } finally {
-    for (const signal of CHECK_STOP_SIGNALS) process.off(signal, onSignal);
-  }
-}
-
-const CHECK_STOP_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
-
 /** A benchmark verb that runs as a step: what it prints on stdout, or why it failed, on stderr with exit 1. */
 function writeStepOutput(answer: { failure: WorkflowFailure } | { output: unknown }): void {
   if ('failure' in answer) {
@@ -1145,7 +1970,7 @@ function writeStepOutput(answer: { failure: WorkflowFailure } | { output: unknow
 }
 
 /** `teamai benchmark plan <suite>`: the step that plans a benchmark run. */
-export async function benchmarkPlan(suite: string, options: { aliases?: string }): Promise<void> {
+export async function benchmarkPlan(suite: string, options: { aliases?: string; tasks?: string; arms?: string }): Promise<void> {
   setStderrOnly(true);
   const aliases = options.aliases ?? 'team';
 
@@ -1155,8 +1980,33 @@ export async function benchmarkPlan(suite: string, options: { aliases?: string }
     return;
   }
 
-  const planned = await planStep(suite, process.env, { memberAliases: aliases === 'member' });
+  const tasks = namesOf(options.tasks ?? '[]');
+
+  if (tasks === undefined) {
+    writeStepOutput({ failure: { code: 'invalid_arguments', message: `--tasks takes a JSON array of task ids, such as ["fix-login"], or [] for every task; got ${options.tasks}.` } });
+
+    return;
+  }
+
+  const arms = namesOf(options.arms ?? '[]');
+
+  if (arms === undefined) {
+    writeStepOutput({ failure: { code: 'invalid_arguments', message: `--arms takes a JSON array of arm names, such as ["claude"], or [] for every arm; got ${options.arms}.` } });
+
+    return;
+  }
+
+  const planned = await planStep(suite, process.env, { memberAliases: aliases === 'member', chosen: { tasks, arms } });
   writeStepOutput('failure' in planned ? planned : { output: planned.planned });
+}
+
+/** The task ids or arm names `benchmark plan --tasks` or `--arms` takes: a JSON array of strings; undefined when `text` is not one. */
+function namesOf(text: string): string[] | undefined {
+  try {
+    return z.array(z.string().min(1)).safeParse(JSON.parse(text)).data;
+  } catch {
+    return undefined;
+  }
 }
 
 /** `teamai benchmark report`: the `finally` step that reports a benchmark run. */
@@ -1175,11 +2025,13 @@ const BenchmarkDoneSchema = z.object({
 /**
  * `teamai benchmark run <suite>`: plans the suite once without a run, so a suite that cannot run leaves none, then
  * starts the workflow `teamai-benchmark`, the team's or teamai's default, with the suite as its input and the suite's timeout as
- * the run's, on the local driver unless `--driver` names another. Exits as `workflow start` does for the run's outcome,
- * and also 1 when a `finally` step, the report, failed or was cancelled, or with `failOnRegression` when an arm dropped
- * against the newest earlier comparable record on teamai-reports. A record still pending never changes it.
+ * the run's, on the driver `--driver` names, else the one `workflows.driver` names, else local. Exits as `workflow start` does for the run's outcome,
+ * and also 1 when a `finally` step failed or was cancelled: the report; the checks gate, which fails when a check
+ * could not run; the results gate, which fails when no trial produced a result and a trial ended in an error; or the
+ * regression gate, which with `--fail-on-regression` fails when an arm dropped against the newest earlier comparable
+ * record on teamai-reports. A record still pending never changes it.
  */
-export async function benchmarkRun(suite: string, options: { driver?: string; sandbox?: boolean; memberAliases?: boolean; failOnRegression?: boolean }): Promise<void> {
+export async function benchmarkRun(suite: string, options: { driver?: string; sandbox?: boolean; memberAliases?: boolean; task?: string[]; arm?: string[]; failOnRegression?: boolean }): Promise<void> {
   setStderrOnly(true);
   const loaded = await readyStartConfig(BENCHMARK_WORKFLOW);
 
@@ -1191,15 +2043,10 @@ export async function benchmarkRun(suite: string, options: { driver?: string; sa
 
   const { config, secrets } = loaded;
 
-  if (options.failOnRegression && options.driver === 'skill') {
-    writeEnvelope({ error: { code: 'invalid_arguments', message: `--fail-on-regression needs --driver local: with --driver skill the coding session drives the run after this command returns, so it has no ended run to compare. Run with --driver local, or without --fail-on-regression.` } }, secrets);
-
-    return;
-  }
-
   const memberAliases = options.memberAliases === true;
+  const chosen = { tasks: options.task ?? [], arms: options.arm ?? [] };
   // The plan step decides unattended trials from the step that runs its plan; refusals do not depend on it.
-  const preflight = await planBenchmark(config, suite, { checkout: process.cwd(), memberAliases, unattended: false });
+  const preflight = await planBenchmark(config, suite, { checkout: process.cwd(), memberAliases, unattended: false, chosen });
 
   if ('refused' in preflight) {
     writeEnvelope(preflight.refused, secrets);
@@ -1216,6 +2063,26 @@ export async function benchmarkRun(suite: string, options: { driver?: string; sa
     return;
   }
 
+  // The inputs teamai-benchmark may leave out, and the refusal when a flag needs one a team file leaves out.
+  const optionalInputs = [
+    {
+      input: 'aliases', value: memberAliases ? 'member' : 'team', isGiven: memberAliases,
+      refusal: (file: string) => `The team's ${file} replaces teamai's benchmark workflow and takes no input aliases, so teamai benchmark run cannot give it --member-aliases. Add aliases: string to its inputs and pass it to teamai benchmark plan --aliases, or run without --member-aliases.`,
+    },
+    {
+      input: 'tasks', value: chosen.tasks, isGiven: chosen.tasks.length > 0,
+      refusal: (file: string) => `The team's ${file} replaces teamai's benchmark workflow and takes no input tasks, so teamai benchmark run cannot give it --task. Add tasks: [string] to its inputs and pass it to teamai benchmark plan --tasks, or run without --task.`,
+    },
+    {
+      input: 'arms', value: chosen.arms, isGiven: chosen.arms.length > 0,
+      refusal: (file: string) => `The team's ${file} replaces teamai's benchmark workflow and takes no input arms, so teamai benchmark run cannot give it --arm. Add arms: [string] to its inputs and pass it to teamai benchmark plan --arms, or run without --arm.`,
+    },
+    {
+      input: 'fail_on_regression', value: options.failOnRegression === true, isGiven: options.failOnRegression === true,
+      refusal: (file: string) => `The team's ${file} replaces teamai's benchmark workflow and takes no input fail_on_regression, so teamai benchmark run cannot give it --fail-on-regression. Add fail_on_regression: boolean to its inputs and pass it to teamai benchmark report as COMPARE, or run without --fail-on-regression.`,
+    },
+  ];
+
   if (workflow.source === 'team') {
     if (workflow.definition.inputs?.suite === undefined) {
       writeEnvelope({ error: { code: 'invalid_inputs', message: `The team's ${workflow.relativePath} replaces teamai's benchmark workflow and takes no input suite, so teamai benchmark run cannot give it the suite. Add inputs: { suite: string } to it, or remove it to run teamai's default.` } }, secrets);
@@ -1223,8 +2090,10 @@ export async function benchmarkRun(suite: string, options: { driver?: string; sa
       return;
     }
 
-    if (memberAliases && workflow.definition.inputs?.aliases === undefined) {
-      writeEnvelope({ error: { code: 'invalid_inputs', message: `The team's ${workflow.relativePath} replaces teamai's benchmark workflow and takes no input aliases, so teamai benchmark run cannot give it --member-aliases. Add aliases: string to its inputs and pass it to teamai benchmark plan --aliases, or run without --member-aliases.` } }, secrets);
+    const refused = optionalInputs.find(({ input, isGiven }) => isGiven && workflow.definition.inputs?.[input] === undefined);
+
+    if (refused !== undefined) {
+      writeEnvelope({ error: { code: 'invalid_inputs', message: refused.refusal(workflow.relativePath) } }, secrets);
 
       return;
     }
@@ -1232,13 +2101,27 @@ export async function benchmarkRun(suite: string, options: { driver?: string; sa
     log.info(`Running the team's ${workflow.relativePath}, which replaces teamai's benchmark workflow.`);
   }
 
-  // A team workflow without input aliases plans with the team's aliases, as teamai benchmark plan does without --aliases.
-  const aliases = workflow.definition.inputs?.aliases === undefined ? {} : { aliases: memberAliases ? 'member' : 'team' };
+  // A team workflow without one of these inputs runs as its command does without the flag: the team's aliases, the whole suite, no comparison.
+  const inputs = Object.fromEntries(optionalInputs.flatMap(({ input, value }) => (workflow.definition.inputs?.[input] === undefined ? [] : [[input, value]])));
 
-  const start: StartOptions = { driver: options.driver ?? 'local', inputs: JSON.stringify({ suite, ...aliases }), timeout: `${preflight.timeoutMs}ms` };
+  const { plan } = preflight.planned;
+
+  if (plan.estimate) {
+    const [counts, ...estimated] = formatEstimate(plan.estimate, { suite: plan.suite.name, arms: plan.arms.length, tasks: plan.tasks.length, repetitions: plan.repetitions });
+
+    if (counts !== undefined) log.info(counts);
+
+    if (estimated.length > 0) log.info(estimated.join('\n  '));
+  }
+
+  const decided = await shortcutDriver(config, options.driver);
+
+  if (!decided) return;
+  const { driver, byDefault } = decided;
+  const start: StartOptions = { driver, inputs: JSON.stringify({ suite, ...inputs }), timeout: `${preflight.timeoutMs}ms` };
 
   if (options.sandbox) start.sandbox = true;
-  const done = await startWorkflow(BENCHMARK_WORKFLOW, start);
+  const done = await startWorkflow(BENCHMARK_WORKFLOW, start, { byDefault, startsAs: 'step-command' });
 
   const ended = done && 'data' in done ? BenchmarkDoneSchema.safeParse(done.data.done) : undefined;
 
@@ -1246,47 +2129,8 @@ export async function benchmarkRun(suite: string, options: { driver?: string; sa
 
   if (ended.data.outputs?.text !== undefined) process.stderr.write(`${ended.data.outputs.text}\n`);
 
-  // The report is a finally step: one that failed or was cancelled is listed, and the results it owed are missing.
+  // A finally step that failed or was cancelled is listed: the report, whose results are then missing, or a gate.
   if ((ended.data.finally ?? []).length > 0) process.exitCode = 1;
-
-  if (options.failOnRegression && ended.data.run !== undefined) await failOnRegression(config, ended.data.run);
-}
-
-/**
- * `--fail-on-regression`: run `runId`'s record, from its run directory so a record pending publication counts, against
- * the published records Compare reads, and exit 1 when an arm dropped. A run whose report wrote no record is left to the
- * report's own exit.
- */
-async function failOnRegression(config: LocalConfig, runId: string): Promise<void> {
-  const text = await fs.readFile(benchmarkRecordFile(runsDir(config), runId), 'utf8').catch(() => undefined);
-  const record = text === undefined ? undefined : BenchmarkRunRecordSchema.safeParse(JSON.parse(text));
-
-  if (!record?.success) return;
-  const { publishedBenchmarkRuns } = await import('./dashboard/benchmarks.js');
-  const current = { run: record.data.run, source: 'local' as const, startedAt: record.data.startedAt, outcome: record.data.outcome, benchmark: record.data };
-  const regression = regressionOf(current, await publishedBenchmarkRuns(config, { refresh: true }));
-
-  for (const line of regressionLines(regression, record.data.suite.name)) process.stderr.write(`${line}\n`);
-
-  if (regression.kind === 'dropped') process.exitCode = 1;
-}
-
-function regressionLines(regression: Regression, suite: string): string[] {
-  const points = (fraction: number): number => Math.round(fraction * 100);
-
-  switch (regression.kind) {
-    case 'no_comparable':
-      return [`No earlier succeeded run of suite ${suite} ran the same tasks on the same arms on teamai-reports: recording is off, or nothing comparable has been published yet. --fail-on-regression has nothing to compare with.`];
-    case 'held':
-      return [`No arm's pass rate dropped by more than chance against run ${regression.against}.`];
-    case 'dropped':
-      return regression.arms.map(({ arm, pairs, rates, difference }) => `Arm "${arm}" passed ${rates.to.passed}/${pairs} paired trials, against ${rates.from.passed}/${pairs} in run ${regression.against}: a drop of ${points(-difference.value)} points, with a 95% interval of ${points(difference.low)} to ${points(difference.high)} points.`);
-    default: {
-      const unhandled: never = regression;
-
-      return unhandled;
-    }
-  }
 }
 
 /** `teamai benchmark try <task-file>`: whether a task's check tells its solution from no change. Needs no init and no run. */
@@ -1301,7 +2145,8 @@ const SELF_IMPROVEMENT_WORKFLOW = 'teamai-self-improvement';
 
 /**
  * `teamai self-improvement run <scorer>`: starts the workflow `teamai-self-improvement`, the team's or teamai's default,
- * with inputs scorer and suite, on the local driver unless `--driver` names another, as `benchmark run` starts its own.
+ * with inputs scorer and suite, on the driver `--driver` names, else the one `workflows.driver` names, else local, as
+ * `benchmark run` starts its own.
  */
 export async function selfImprovementRun(scorer: string, options: { suite: string; driver?: string; tools?: string; sandbox?: boolean }): Promise<void> {
   setStderrOnly(true);
@@ -1335,8 +2180,31 @@ export async function selfImprovementRun(scorer: string, options: { suite: strin
     log.info(`Running the team's ${workflow.relativePath}, which replaces teamai's self-improvement workflow.`);
   }
 
-  const start: StartOptions = { driver: options.driver ?? 'local', inputs: JSON.stringify({ scorer, suite: options.suite }), tools: options.tools };
+  const decided = await shortcutDriver(config, options.driver);
+
+  if (!decided) return;
+  const { driver, byDefault } = decided;
+  const start: StartOptions = { driver, inputs: JSON.stringify({ scorer, suite: options.suite }), tools: options.tools };
 
   if (options.sandbox) start.sandbox = true;
-  await startWorkflow(SELF_IMPROVEMENT_WORKFLOW, start);
+  await startWorkflow(SELF_IMPROVEMENT_WORKFLOW, start, { byDefault, startsAs: 'step-command' });
+}
+
+/**
+ * The driver a command's `--driver` names, else what `workflows.driver` decides, which `byDefault` carries for the start
+ * to say. Inside a command step the run is part of the step, so the step's process drives it on the local driver: any
+ * other `--driver` is refused there, printed, and answered with undefined.
+ */
+export async function shortcutDriver(config: LocalConfig, asked: string | undefined): Promise<{ driver?: string; byDefault?: DefaultDrive } | undefined> {
+  if (isCommandStep(process.env)) {
+    if (asked === undefined || asked === LOCAL_DRIVER) return { driver: LOCAL_DRIVER };
+    refuse({ error: { code: 'nested_workflow', message: `This command runs inside a command step of workflow attempt ${attemptMarker(process.env) ?? ''}, where its run is part of the step and the local driver drives it in the step's process, so --driver ${asked} does not apply there. Leave --driver out or pass --driver local; to start it on another driver, run it outside the step.` } });
+
+    return undefined;
+  }
+
+  if (asked !== undefined) return { driver: asked };
+  const byDefault = await driveByDefault(config);
+
+  return { driver: byDefault.kind === 'drive' ? byDefault.driver : undefined, byDefault };
 }

@@ -3,9 +3,12 @@ import { scorersClient } from './scorers-client.js';
 import { selfImprovementClient } from './self-improvement-client.js';
 import { improvementClient } from './improvement-client.js';
 import { handoffView } from './handoff-view.js';
+import { layeredResourcesView } from './layered-resources-view.js';
 import { agentHarnessView } from './agent-harness-view.js';
 import { chartFitView } from './chart-fit-view.js';
+import { judgingView } from './judging-view.js';
 import { runStepsView } from './run-steps-view.js';
+import { runBranchesView } from './run-branches-view.js';
 import { sessionSharingView } from './session-sharing-view.js';
 import { memberSettingsView } from './member-settings-view.js';
 import { tokensView } from './tokens-view.js';
@@ -31,6 +34,7 @@ let sessions = [], haveSessions = false, connected = false, trends = null, kb = 
 let trendError = false, kbError = false, selectedSession = null, selectedSnapshot = null, focusBeforeDialog = null;
 let trendLoading = false, kbLoading = false, eventSource = null, reconnectTimer = null, fallbackGeneration = 0;
 let rules = null, rulesError = false, rulesLoading = false;
+let layered = null, layeredError = false, layeredLoading = false, layeredOpen = new Set();
 let sharing = null, sharingError = false, sharingLoading = false;
 let memberSettings = null, memberSettingsError = false, memberSettingsLoading = false;
 let dist = null, distError = false, distLoading = false, distDraft = null, preview = null, previewError = '', previewing = false, saving = false, saveError = '', savedNote = ''; let distVersion = 0;
@@ -80,7 +84,7 @@ function overview() {
  const working=sessions.filter(s=>s.status==='running').length;
  const waiting=sessions.filter(s=>s.status==='waiting_for_input').length;
  const maintenance=kb?Object.values(kb.maintenanceCounts).reduce((a,b)=>a+b,0):null;
- return '<div class="cards"><article class="card"><div class="cardtop">'+label('Sessions')+icon('execution')+'</div><div class="source">'+label('Local live sessions')+'</div><div class="big summary-value">'+(haveSessions?number(sessions.length):'—')+'<small>'+label('sessions on this machine')+'</small></div><div class="statusline">'+number(working)+' '+label('Working')+' · '+number(waiting)+' '+label('Your turn')+'</div><div class="cardfoot">'+link('execution','View sessions')+'</div></article>'+
+ return layeredResourcesNotice(layered)+'<div class="cards"><article class="card"><div class="cardtop">'+label('Sessions')+icon('execution')+'</div><div class="source">'+label('Local live sessions')+'</div><div class="big summary-value">'+(haveSessions?number(sessions.length):'—')+'<small>'+label('sessions on this machine')+'</small></div><div class="statusline">'+number(working)+' '+label('Working')+' · '+number(waiting)+' '+label('Your turn')+'</div><div class="cardfoot">'+link('execution','View sessions')+'</div></article>'+
  '<article class="card"><div class="cardtop">'+label('Knowledge Base')+'</div>'+source()+'<div class="big summary-value">'+(kb?number(kb.overallCoveragePct)+'%':'—')+'<small>'+label('Knowledge coverage')+'</small></div><div class="statusline">'+(kb?number(kb.totalEntries)+' '+label('Entries')+' · '+number(kb.silentCount)+' '+label('Never recalled'):label(kbError?'Unavailable':'Loading…'))+'</div><div class="cardfoot">'+link('context','View KB Health')+'</div></article>'+
  '<article class="card"><div class="cardtop">'+label('Improvement Center')+'</div><div class="source">'+label('KB Health maintenance candidates')+'</div><div class="big summary-value">'+(maintenance===null?'—':number(maintenance))+'<small>'+label('candidates for review')+'</small></div><div class="statusline">'+(kb?number(kb.maintenanceCounts.promote)+' '+label('Promotion')+' · '+number(kb.maintenanceCounts.prune)+' '+label('Archive')+' · '+number(kb.maintenanceCounts.stale)+' '+label('Stale'):label(kbError?'Unavailable':'Loading…'))+'</div><div class="cardfoot">'+link('improvement','View maintenance')+'</div></article></div>'+
  (kbError?errorPanel('Could not refresh KB Health. Any displayed report is the last successful result.','kb'):'')+sharingSection()+memberSettingsSection()+trendPanel()+outcomePanel()+sessionTable(sessions);
@@ -97,7 +101,7 @@ function outcomePanel() {
  const o=outcomeSummary, head='<h2 class="section-label">'+label('What finished sessions delivered')+' <span class="tag">'+label('Local · last 30 days')+'</span></h2>';
  if(!o) return head+(outcomesError?errorPanel('Could not load session outcomes.','outcomes'):'<div class="empty" role="status">'+label('Loading…')+'</div>');
  const retry=outcomesError?errorPanel('Could not refresh session outcomes. Any displayed values are the last successful result.','outcomes'):'';
- if(!o.sessions) return head+retry+'<section class="panel"><div class="empty"><h2>'+label('No finished session counted yet')+'</h2><p>'+label('The usage report counts a session 6 hours after it goes quiet, when teamai pull reports usage. Its commits, pull requests and learnings then show here.')+'</p></div></section>';
+ if(!o.sessions) return head+retry+'<section class="panel"><div class="empty"><h2>'+label('No finished session counted yet')+'</h2><p>'+label('The usage report counts a session once it has been quiet as long as teamai-finished-sessions waits, 6 hours unless your team changed it, when teamai pull reports usage. Its commits, pull requests and learnings then show here.')+'</p></div></section>';
  const rows=Object.keys(outcomeModes).flatMap(mode=>Object.keys(outcomeKinds).filter(kind=>o.rows[mode]?.[kind]).map(kind=>[mode,kind,o.rows[mode][kind]]));
  const perSession=(r,value)=>value/r.sessions;
  return head+retry+'<div class="outcome-summary"><article class="card"><div class="cardtop">'+label('Delivered')+'</div><div class="source">'+label('Finished sessions with a commit, pull request or learning')+'</div><div class="big summary-value">'+number(Math.round(o.delivered/o.sessions*100))+'%</div><div class="statusline">'+number(o.delivered)+' / '+number(o.sessions)+' '+label('sessions')+'</div></article>'
@@ -172,7 +176,14 @@ function resources() {
  // The two panels load and fail independently: a rules outage must not hide
  // the skills list or block its exclusions, and vice versa.
  if((rules&&rules.configured===false)||(skills&&skills.configured===false))return '<section class="panel"><div class="empty"><h2>'+label('No TeamAI scope in this workspace')+'</h2><p>'+label('Pick a project workspace above, or set one up with teamai init.')+'</p></div></section>';
- return skillsPanel()+rulesPanel();
+ return layeredSection()+skillsPanel()+rulesPanel();
+}
+// Which definition of each resource applies (#1787): loads and fails apart from
+// rules and skills, since it runs pull's definition sync, dry.
+function layeredSection() {
+ if(layeredError)return errorPanel('Could not load resource layers.','layered');
+ if(!layered)return '<section class="panel"><div class="empty" role="status">'+label('Loading resource layers…')+'</div></section>';
+ return layeredResourcesPanel(layered,layeredOpen);
 }
 // The Distribution page: what pull delivers to the chosen workspace, and the
 // role and project picks that filter it (#1028). Reads never write; a save
@@ -234,10 +245,10 @@ async function saveSelection() { if(!dist||!distDraft||!preview)return; const ge
 // records the team published. Rows carry only run-record fields, and a HITL
 // answer posts the pass the page showed so a replaced request is refused.
 const runStatusNames = { running:'Running', succeeded:'Succeeded', failed:'Failed', cancelled:'Cancelled' };
-const stepStatusNames = { pending:'Pending', waiting:'Waiting for an answer', leased:'Leased', running:'Running', delivering:'Delivering PR', succeeded:'Succeeded', failed:'Failed', skipped:'Skipped', cancelled:'Cancelled' };
+const stepStatusNames = { pending:'Pending', waiting:'Waiting for an answer', leased:'Leased', running:'Running', delivering:'Delivering PR', succeeded:'Succeeded', failed:'Failed', skipped:'Skipped', cancelled:'Cancelled', elsewhere:'On another install' };
 function runStatus(status) { return '<span class="'+(status==='running'||status==='succeeded'?'good':status==='failed'||status==='waiting'?'amber':'')+'">'+label(runStatusNames[status]||stepStatusNames[status]||status)+'</span>'; }
 // A running run's duration is filled by tickRunDurations, so a poll that changes nothing leaves the HTML, and the buttons in it, alone.
-function runDurationHtml(r) { return r.durationMs==null&&r.status==='running'?'<span data-run-started="'+e(r.startedAt)+'"></span>':e(elapsed(r.durationMs ?? NaN)); }
+function runDurationHtml(r) { return r.durationMs==null&&r.status==='running'&&r.elsewhere?.kind!=='ended'?'<span data-run-started="'+e(r.startedAt)+'"></span>':e(elapsed(r.durationMs ?? NaN)); }
 function tickRunDurations() { document.querySelectorAll('[data-run-started]').forEach(span=>{span.textContent=elapsed(Date.now()-Date.parse(span.dataset.runStarted));}); }
 const shortHash = hash => e(String(hash).slice(0,12));
 function prLink(url) { return '<a class="link" href="'+e(url)+'" target="_blank" rel="noopener noreferrer" title="'+e(url)+'" data-verbatim>#'+e(url.split('/').filter(Boolean).pop())+'</a>'; }
@@ -251,14 +262,17 @@ function currentSteps(r) { const parts=[...r.waiting.map(step=>'<span class="amb
 function recordState(r) { return r.record==='pending'?'<span class="amber">'+label('Pending publication')+'</span>':label('Published'); }
 function runTable(rows, local) {
  const heads=['WORKFLOW / RUN','STATUS',...(local?['CURRENT STEP']:[]),'END','DURATION','Tokens','DEFINITION','OUTCOMES'];
- return '<div class="table-scroll"><table class="session-table"><thead><tr>'+heads.map(x=>'<th>'+label(x)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr class="'+(r.status==='running'?'':'row-ended')+'"><td><button class="link" data-run="'+e(r.run)+'" data-run-source="'+e(r.source)+'"><span class="sr-only">'+label('Details')+' </span><span data-verbatim>'+e(r.alias||r.workflow)+'</span> ↗</button><small>'+(r.alias?'<span data-verbatim>'+e(r.workflow)+'</span> · ':'')+'<span data-verbatim>'+e(r.run)+'</span>'+(local?'':' · <span data-verbatim>'+e(r.username)+'</span>')+' · '+e(when(r.startedAt))+'</small></td><td>'+runStatus(r.status)+'<small><span data-verbatim>'+e(r.driver||'—')+'</span>'+(r.record?' · '+recordState(r):'')+(local?handoffBadge(r.run):'')+'</small></td>'+(local?'<td>'+currentSteps(r)+'</td>':'')+'<td data-verbatim>'+e(r.end||'—')+'</td><td>'+runDurationHtml(r)+'</td><td>'+number(r.tokens)+'</td><td>'+revision(r)+'</td><td>'+runOutcomes(r)+'</td></tr>').join('')+'</tbody></table></div>';
+ return '<div class="table-scroll"><table class="session-table"><thead><tr>'+heads.map(x=>'<th>'+label(x)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr class="'+(r.status==='running'&&!r.elsewhere?'':'row-ended')+'"><td><button class="link" data-run="'+e(r.run)+'" data-run-source="'+e(r.source)+'"><span class="sr-only">'+label('Details')+' </span><span data-verbatim>'+e(r.alias||r.workflow)+'</span> ↗</button><small>'+(r.alias?'<span data-verbatim>'+e(r.workflow)+'</span> · ':'')+'<span data-verbatim>'+e(r.run)+'</span>'+(local?'':' · <span data-verbatim>'+e(r.username)+'</span>')+' · '+e(when(r.startedAt))+'</small></td><td>'+(r.elsewhere?takenState(r.elsewhere):runStatus(r.status))+'<small><span data-verbatim>'+e(r.driver||'—')+'</span>'+(r.record?' · '+recordState(r):'')+(local&&!r.elsewhere?handoffBadge(r.run):'')+'</small></td>'+(local?'<td>'+currentSteps(r)+'</td>':'')+'<td data-verbatim>'+e(r.end||'—')+'</td><td>'+runDurationHtml(r)+'</td><td>'+(r.tokens===undefined?'—':number(r.tokens))+'</td><td>'+revision(r)+'</td><td>'+runOutcomes(r)+'</td></tr>').join('')+'</tbody></table></div>';
 }
 // Runs handed over on teamai-reports (#1390): offered to whoever takes one next, or held by the install that claimed it.
 function handoffsOf() { return workflows&&workflows.reported&&workflows.reported.state==='ok'?workflows.reported.handoffs||[]:[]; }
 function handoffBadge(id) { const h=handoffsOf().find(x=>x.run===id); return !h?'':h.offer?' · <span class="good">'+label('Offered')+'</span>':h.isMine?'':' · <span class="amber">'+label('Held by')+' <span data-verbatim>'+e(h.owner.user)+'</span></span>'; }
 ${handoffView}
+${layeredResourcesView}
 ${agentHarnessView}
+${judgingView}
 ${runStepsView}
+${runBranchesView}
 async function copyCommand(button) { try { await navigator.clipboard.writeText(button.dataset.copy); button.textContent=t('Copied'); } catch { button.textContent=t('Select and copy'); } }
 function runPanel(title, source, rows, local, empty) { return '<section class="panel sessions"><div class="panelhead"><h2>'+label(title)+' <span class="count">'+number(rows.length)+'</span></h2><span class="tag">'+label(source)+'</span></div>'+(rows.length?runTable(rows,local):'<div class="empty"><p>'+label(empty)+'</p></div>')+'</section>'; }
 function workflowRuns() {
@@ -268,25 +282,33 @@ function workflowRuns() {
  if(!workflows.configured)return '<section class="panel"><div class="empty"><h2>'+label('No TeamAI scope in this workspace')+'</h2><p>'+label('Pick a project workspace above, or set one up with teamai init.')+'</p></div></section>';
  const waiting=workflows.local.reduce((sum,r)=>sum+r.waiting.length,0), reported=workflows.reported, offered=handoffsOf().filter(h=>h.offer), person=offered.filter(h=>needsPerson(h.offer)).length;
  return (workflowsError?errorPanel('Could not refresh workflow runs. Any displayed runs are the last successful result.','workflows'):'')
-  +'<div class="statusline"><span>'+number(workflows.local.filter(r=>r.status==='running').length)+' '+label('Running here')+'</span><span class="'+(waiting?'amber':'')+'">'+number(waiting)+' '+label('Waiting for an answer')+'</span>'+(reported.state==='ok'?'<span>'+number(offered.length)+' '+label('Offered on teamai-reports')+'</span>'+(person?'<span class="amber">'+number(person)+' '+label('Need a person')+'</span>':'')+'<span>'+number(reported.runs.length)+' '+label('Reported by the team')+'</span>':'')+'</div>'
+  +'<div class="statusline"><span>'+number(workflows.local.filter(r=>r.status==='running'&&!r.elsewhere).length)+' '+label('Running here')+'</span><span class="'+(waiting?'amber':'')+'">'+number(waiting)+' '+label('Waiting for an answer')+'</span>'+(reported.state==='ok'?'<span>'+number(offered.length)+' '+label('Offered on teamai-reports')+'</span>'+(person?'<span class="amber">'+number(person)+' '+label('Need a person')+'</span>':'')+'<span>'+number(reported.runs.length)+' '+label('Reported by the team')+'</span>':'')+'</div>'
   +runPanel('Local runs','Local live · this machine',workflows.local,true,'No workflow runs on this machine in this workspace. Start one with teamai workflow start.')
+  +(workflows.judging?judgingHealthPanel(workflows.judging):'')
   +(reported.state==='ok'?handoffPanel(handoffsOf(), new Set(workflows.local.map(r=>r.run))):'')
   +(reported.state==='ok'?runPanel('Team-reported history','Team reports · teamai-reports branch',reported.runs,false,'No run records published yet.'):errorPanel('Could not read the team run records. Local runs are unaffected.','workflows'));
 }
 function gate(s) {
  return '<div class="resource"><h3 data-verbatim>'+e(s.step)+'</h3><p>'+label(s.gate.kind==='approve'?'Approve':'Choose')+' · '+label('Pass')+' '+number(s.pass)+(s.gate.required?' · <span class="amber">'+label('Required: a person must answer')+'</span>':'')+'</p><div class="actions">'
-  +s.gate.options.map(choice=>'<button class="primary" data-answer-step="'+e(s.step)+'" data-answer-pass="'+e(s.pass)+'" data-answer-choice="'+e(choice)+'"'+(answering?' disabled':'')+' data-verbatim>'+e(choice)+'</button>').join('')+'</div></div>';
+  +s.gate.options.map(choice=>'<button class="primary" data-answer-step="'+e(s.step)+'" data-answer-pass="'+e(s.pass)+'" data-answer-choice="'+e(choice)+'"'+(answering?' disabled':'')+' data-verbatim>'+e(choice)+'</button>').join('')+'</div>'
+  +(s.gate.respond?'<p class="respond-line">'+label('Answer from a terminal')+': <code data-verbatim>'+e(s.gate.respond)+'</code></p>':'')+'</div>';
+}
+function heldHtml(h) {
+ return '<p>'+label('Each runtime of the driver held these steps back the last time it was offered them.')+'</p><ul class="held-list">'
+  +h.runtimes.flatMap(r=>r.held.map(x=>'<li><b data-verbatim>'+e(x.step)+'</b> · <span data-verbatim>'+e(r.runtime)+'</span>: <span data-verbatim>'+e(x.reason)+'</span></li>')).join('')+'</ul>';
 }
 // A benchmark cell is the CLI's own text, kept as printed; only the column names the table fixes are translated.
 function textTable(t, named) { return '<div class="table-scroll"><table><thead><tr>'+t.header.map((x,i)=>'<th>'+(i<named?label(x):'<span data-verbatim>'+e(x)+'</span>')+'</th>').join('')+'</tr></thead><tbody>'+t.rows.map(r=>'<tr>'+r.map(c=>'<td data-verbatim>'+e(c)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'; }
-function benchmarkHtml(b) { return textTable(b.results,Infinity)+textTable(b.usage,Infinity)+textTable(b.matrix,1)+(b.invalid?textTable(b.invalid,Infinity):'')+(b.skills?textTable(b.skills,Infinity):'')+'<p>'+label(b.caption)+'</p>'; }
+function benchmarkHtml(b) { return textTable(b.results,Infinity)+textTable(b.usage,Infinity)+textTable(b.matrix,1)+(b.scorers?textTable(b.scorers,Infinity):'')+(b.calibration?'<p data-verbatim>'+e(b.calibration.title)+'</p>'+textTable(b.calibration,Infinity):'')+(b.invalid?textTable(b.invalid,Infinity):'')+(b.skills?textTable(b.skills,Infinity):'')+(b.notes||[]).map(n=>'<p data-verbatim>'+e(n)+'</p>').join('')+'<p>'+label(b.caption)+'</p>'; }
 function runDetailHtml(d) {
  const r=d.run, local=r.source==='local', gates=d.steps.filter(s=>s.gate), counts=r.stepCounts;
- return '<div class="caption">'+label(local?'Local run':'Team-reported run')+'</div><h2 id="detailTitle" data-verbatim>'+e(r.alias||r.workflow)+'</h2><div class="tag">'+(r.alias?'<span data-verbatim>'+e(r.workflow)+'</span> · ':'')+'<span data-verbatim>'+e(r.run)+'</span> · '+label(runStatusNames[r.status]||r.status)+'</div>'
+ return '<div class="caption">'+label(local?'Local run':'Team-reported run')+'</div><h2 id="detailTitle" data-verbatim>'+e(r.alias||r.workflow)+'</h2><div class="tag">'+(r.alias?'<span data-verbatim>'+e(r.workflow)+'</span> · ':'')+'<span data-verbatim>'+e(r.run)+'</span> · '+(r.elsewhere?takenState(r.elsewhere):label(runStatusNames[r.status]||r.status))+'</div>'
   +(gates.length?detailSection('Waiting for an answer','<p>'+label('Read the question where the driver of this run asks it. The dashboard does not show HITL messages, because they can include step outputs.')+'</p>'+gates.map(gate).join('')+(answering?'<p role="status">'+label('Answering…')+'</p>':'')+(answerError?'<p class="amber" role="alert">'+e(answerError)+'</p>':'')):(answerError?'<p class="amber" role="alert">'+e(answerError)+'</p>':''))
-  +detailSection('Run','<p>'+label('Driver')+': <span data-verbatim>'+e(r.driver||'—')+'</span> · '+label('End')+': <span data-verbatim>'+e(r.end||'—')+'</span><br>'+label('Started')+': '+e(when(r.startedAt))+(r.endedAt?'<br>'+label('Ended')+': '+e(when(r.endedAt)):'')+'<br>'+label('Duration')+': '+runDurationHtml(r)+' · '+label('Tokens')+': '+number(r.tokens)+(local?'':'<br>'+label('Member')+': <span data-verbatim>'+e(r.username)+'</span>')+'</p><p>'+label('Definition')+': '+revision(r)+'</p>'+(counts?'<p>'+number(counts.total)+' '+label('Steps')+' · '+number(counts.succeeded)+' '+label('Succeeded')+' · '+number(counts.failed)+' '+label('Failed')+' · '+number(counts.skipped)+' '+label('Skipped')+' · '+number(counts.cancelled)+' '+label('Cancelled')+'</p>':'')+(r.prs.length?'<p>'+label('Pull requests')+': '+prLinks(r)+'</p>':'')+(r.learnings.length?'<p>'+label('Learnings')+': <span class="outcomes">'+learningTags(r)+'</span></p>':''))
+  +(d.held?detailSection('Held back',heldHtml(d.held)):'')
+  +detailSection('Run','<p>'+label('Driver')+': <span data-verbatim>'+e(r.driver||'—')+'</span> · '+label('End')+': <span data-verbatim>'+e(r.end||'—')+'</span><br>'+label('Started')+': '+e(when(r.startedAt))+(r.endedAt?'<br>'+label('Ended')+': '+e(when(r.endedAt)):'')+'<br>'+label('Duration')+': '+runDurationHtml(r)+' · '+label('Tokens')+': '+(r.tokens===undefined?'—':number(r.tokens))+(local?'':'<br>'+label('Member')+': <span data-verbatim>'+e(r.username)+'</span>')+'</p><p>'+label('Definition')+': '+revision(r)+'</p>'+(counts?'<p>'+number(counts.total)+' '+label('Steps')+' · '+number(counts.succeeded)+' '+label('Succeeded')+' · '+number(counts.failed)+' '+label('Failed')+' · '+number(counts.skipped)+' '+label('Skipped')+' · '+number(counts.cancelled)+' '+label('Cancelled')+'</p>':'')+(r.prs.length?'<p>'+label('Pull requests')+': '+prLinks(r)+'</p>':'')+(r.learnings.length?'<p>'+label('Learnings')+': <span class="outcomes">'+learningTags(r)+'</span></p>':''))
   +(d.benchmark?detailSection('Benchmark results',benchmarkHtml(d.benchmark)):'')
-  +detailSection('Steps',runStepsTable(d.steps)+(d.scoring&&d.scoring.judged?'<p>'+label('Scoring')+': '+number(d.scoring.judged)+' '+label('judged')+' · '+label('Tokens')+': '+number(d.scoring.inputTokens+d.scoring.outputTokens)+'</p>':''))
+  +detailSection('Steps',runStepsTable(d.steps,r.run)+(d.scoring&&d.scoring.judged?'<p>'+label('Scoring')+': '+number(d.scoring.judged)+' '+label('judged')+' · '+label('Tokens')+': '+number(d.scoring.inputTokens+d.scoring.outputTokens)+'</p>':''))
+  +(d.branches?detailSection('Branches',runBranchesHtml(d.branches)):'')
   +'<p class="label">'+label('The dashboard shows only what a run record publishes: never prompts, inputs, outputs, or HITL messages.')+'</p>';
 }
 function renderRun() { if(!runDetail||!runKey||!$('session-dialog').open)return; const html=runDetailHtml(runDetail); if(html===runHtml)return; runHtml=html; const scroll=$('session-dialog').scrollTop; $('detail').innerHTML=html; tickRunDurations(); $('session-dialog').scrollTop=scroll; }
@@ -333,7 +355,7 @@ ${benchmarksClient}
 ${improvementClient}
 function render() {
  const focus=document.activeElement;
- const focusKey=focus?.dataset.session, retryKey=focus?.dataset.retry, runFocus=focus?.dataset.run;
+ const focusKey=focus?.dataset.session, retryKey=focus?.dataset.retry, runFocus=focus?.dataset.run, layeredFocus=focus?.dataset.layeredToggle;
  const fieldId=focus?.id&&focus.closest('#view')?focus.id:'', caret=fieldId&&typeof focus.selectionStart==='number'?[focus.selectionStart,focus.selectionEnd]:null;
  const opened=[...document.querySelectorAll('#kb-content details[open]')].map(d=>[...d.parentElement.children].indexOf(d));
  const impOpened=[...document.querySelectorAll('#view details[open][data-imp-key]')].map(d=>d.dataset.impKey);
@@ -347,6 +369,7 @@ function render() {
  if(focusKey) [...document.querySelectorAll('[data-session]')].find(el=>el.dataset.session===focusKey)?.focus({preventScroll:true});
  else if(retryKey) document.querySelector('[data-retry="'+retryKey+'"]')?.focus({preventScroll:true});
  else if(runFocus) [...document.querySelectorAll('[data-run]')].find(el=>el.dataset.run===runFocus)?.focus({preventScroll:true});
+ else if(layeredFocus) [...document.querySelectorAll('[data-layered-toggle]')].find(el=>el.dataset.layeredToggle===layeredFocus)?.focus({preventScroll:true});
  else if(fieldId){const field=$(fieldId);field?.focus({preventScroll:true});if(caret&&field?.setSelectionRange)field.setSelectionRange(caret[0],caret[1]);}
  fitCharts();
 }
@@ -449,7 +472,7 @@ function showDetails(sessionId) {
  detailSection('Session activity','<p data-verbatim>'+e(s.cwd)+'</p><p>'+label('Started')+': '+e(when(s.startedAt))+'<br>'+label('Last activity')+': '+e(when(s.lastActivity))+'<br>'+label('Duration')+': '+e(duration(s))+' · '+label('Last tool')+': '+e(s.lastTool)+'</p>')+
  detailSection('Human interventions','<p>'+label('Interrupt')+': '+number(iv.interrupt)+' · '+label('Tool reject')+': '+number(iv.toolReject)+' · '+label('Correction')+': '+number(iv.correction)+'</p>')+
  detailSection('Token usage','<p>'+label('Input')+': '+number(usage.input)+' · '+label('Output')+': '+number(usage.output)+'<br>'+label('Cache read')+': '+number(usage.cacheRead)+' · '+label('Cache creation')+': '+number(usage.cacheCreation)+'</p>')+
- detailSection('Outcomes','<p>'+outcomesHtml(s.outcomes)+'</p><p class="label">'+label('A learning shows here once contribute records it. Commits and pull requests are counted 6 hours after the session goes quiet, and show under What finished sessions delivered on the Overview.')+'</p>')+
+ detailSection('Outcomes','<p>'+outcomesHtml(s.outcomes)+'</p><p class="label">'+label('A learning shows here once contribute records it. Commits and pull requests are counted once the session has been quiet as long as teamai-finished-sessions waits, 6 hours unless your team changed it, and show under What finished sessions delivered on the Overview.')+'</p>')+
  detailSection('User prompts','<p>'+number(s.promptCount)+' '+label('Prompt turns')+'</p>'+(s.prompts||[]).map((p,i)=>'<p data-verbatim><b>'+number(i+1)+'.</b> '+e(p)+'</p>').join(''))+
  detailSection('AI output','<div class="md-output" data-verbatim>'+ (s.stoppedOutput?renderMarkdown(s.stoppedOutput):'<p>'+label('No output captured yet.')+'</p>')+'</div>');
  if(!dialog.open)dialog.showModal();
@@ -460,7 +483,8 @@ async function loadOutcomes() { if(outcomesLoading)return;const generation=works
 async function loadKb() { if(kbLoading)return;const generation=workspaceGeneration;kbLoading=true;try{const data=await json(api('/api/context'));if(generation===workspaceGeneration){kb=data;kbError=false;}}catch{if(generation===workspaceGeneration)kbError=true;}finally{if(generation===workspaceGeneration){kbLoading=false;render();}} }
 async function loadSharing() { if(sharingLoading)return;const generation=workspaceGeneration;sharingLoading=true;try{const data=await json(api('/api/session-sharing'));if(generation===workspaceGeneration){const changed=sharingError||JSON.stringify(data)!==JSON.stringify(sharing);sharing=data;sharingError=false;if(changed&&page==='overview')render();}}catch{if(generation===workspaceGeneration){sharingError=true;if(page==='overview')render();}}finally{if(generation===workspaceGeneration)sharingLoading=false;} }
 async function loadMemberSettingsPanel() { if(memberSettingsLoading)return;const generation=workspaceGeneration;memberSettingsLoading=true;try{const data=await json(api('/api/member-settings'));if(generation===workspaceGeneration){const changed=memberSettingsError||JSON.stringify(data)!==JSON.stringify(memberSettings);memberSettings=data;memberSettingsError=false;if(changed&&page==='overview')render();}}catch{if(generation===workspaceGeneration){memberSettingsError=true;if(page==='overview')render();}}finally{if(generation===workspaceGeneration)memberSettingsLoading=false;} }
-async function loadRules() { if(rulesLoading)return;const generation=workspaceGeneration;rulesLoading=true;try{const data=await json(api('/api/resources/rules'));if(generation===workspaceGeneration){rules=data;rulesError=false;}}catch{if(generation===workspaceGeneration)rulesError=true;}finally{if(generation===workspaceGeneration){rulesLoading=false;if(page==='resources')render();}} }
+async function loadLayered() { if(layeredLoading)return;const generation=workspaceGeneration;layeredLoading=true;try{const data=await json(api('/api/resources/layered'));if(generation===workspaceGeneration){layered=data;layeredError=false;}}catch{if(generation===workspaceGeneration)layeredError=true;}finally{if(generation===workspaceGeneration){layeredLoading=false;if(page==='resources'||page==='overview')render();}} }
+async function loadRules() { if(rulesLoading)return;const generation=workspaceGeneration;rulesLoading=true;try{const data=await json(api('/api/resources/rules'));if(generation===workspaceGeneration){rules=data;rulesError=false;}}catch{if(generation===workspaceGeneration)rulesError=true;}finally{if(generation===workspaceGeneration){rulesLoading=false;if(page==='resources'||page==='overview')render();}} }
 async function postJson(route, body) { const response=await fetch(api(route),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(15000)}); const data=await response.json().catch(()=>null); if(!response.ok)throw Error(data&&data.error?data.error:'HTTP '+response.status); return data; }
 async function loadDistribution() { if(distLoading)return;const generation=workspaceGeneration;distLoading=true;try{const data=await json(api('/api/distribution'));if(generation===workspaceGeneration){dist=data;distError=false;distDraft=null;preview=null;previewError='';saveError='';savedNote='';}}catch{if(generation===workspaceGeneration)distError=true;}finally{if(generation===workspaceGeneration){distLoading=false;if(page==='distribution')render();}} }
 async function loadWorkflows() { if(workflowsLoading)return;const generation=workspaceGeneration;workflowsLoading=true;try{const data=await json(api('/api/workflows'));if(generation===workspaceGeneration){workflows=data;workflowsError=false;}}catch{if(generation===workspaceGeneration)workflowsError=true;}finally{if(generation===workspaceGeneration){workflowsLoading=false;if(page==='workflows'){const html=workflowRuns();if(html!==workflowsHtml){workflowsHtml=html;render();}}}} }
@@ -533,7 +557,7 @@ document.addEventListener('click',event=>{
  if(run)showRun(run.dataset.runSource,run.dataset.run);
  if(answer)answerGate(answer.dataset.answerStep,answer.dataset.answerPass,answer.dataset.answerChoice);
  if(event.target.closest('[data-close]'))$('session-dialog').close();
- if(retry){if(retry.dataset.retry==='trends')loadTrends();else if(retry.dataset.retry==='outcomes')loadOutcomes();else if(retry.dataset.retry==='kb')loadKb();else if(retry.dataset.retry==='rules')loadRules();else if(retry.dataset.retry==='sharing')loadSharing();else if(retry.dataset.retry==='member-settings')loadMemberSettingsPanel();else if(retry.dataset.retry==='skills')loadSkills();else if(retry.dataset.retry==='distribution')loadDistribution();else if(retry.dataset.retry==='workflows')loadWorkflows();else if(retry.dataset.retry==='run')loadRunDetail();else if(retry.dataset.retry==='tokens')loadTokens();else if(retry.dataset.retry==='scorers'){scorerError='';loadScorers();}else if(retry.dataset.retry==='benchmarks'){benchError='';loadBenchmarks();}else if(retry.dataset.retry==='self-improvement'){loopError='';loadLoop();}else{eventSource?.close();clearTimeout(reconnectTimer);connect();}}
+ if(retry){if(retry.dataset.retry==='trends')loadTrends();else if(retry.dataset.retry==='outcomes')loadOutcomes();else if(retry.dataset.retry==='kb')loadKb();else if(retry.dataset.retry==='rules')loadRules();else if(retry.dataset.retry==='layered')loadLayered();else if(retry.dataset.retry==='sharing')loadSharing();else if(retry.dataset.retry==='member-settings')loadMemberSettingsPanel();else if(retry.dataset.retry==='skills')loadSkills();else if(retry.dataset.retry==='distribution')loadDistribution();else if(retry.dataset.retry==='workflows')loadWorkflows();else if(retry.dataset.retry==='run')loadRunDetail();else if(retry.dataset.retry==='tokens')loadTokens();else if(retry.dataset.retry==='scorers'){scorerError='';loadScorers();}else if(retry.dataset.retry==='benchmarks'){benchError='';loadBenchmarks();}else if(retry.dataset.retry==='self-improvement'){loopError='';loadLoop();}else{eventSource?.close();clearTimeout(reconnectTimer);connect();}}
  const copy=event.target.closest('[data-copy]');
  if(copy)copyCommand(copy);
  if(event.target.closest('[data-preview-button]'))previewSelection();
@@ -549,6 +573,7 @@ function switchWorkspace(id) {
  sessions=[];haveSessions=false;connected=false;trends=null;kb=null;trendLoading=false;kbLoading=false;trendError=false;kbError=false;
  outcomeSummary=null;outcomesError=false;outcomesLoading=false;
  rules=null;rulesError=false;rulesLoading=false;
+ layered=null;layeredError=false;layeredLoading=false;layeredOpen=new Set();
  sharing=null;sharingError=false;sharingLoading=false;
  memberSettings=null;memberSettingsError=false;memberSettingsLoading=false;
  dist=null;distError=false;distLoading=false;distDraft=null;preview=null;previewError='';previewing=false;saving=false;saveError='';savedNote='';
@@ -556,13 +581,14 @@ function switchWorkspace(id) {
  resetScorers();resetBenchmarks();resetLoop();
  resetTokens();
  skills=null;skillsError=false;skillsLoading=false;skillBusy='';skillFilterDelivery='';skillFilterNamespace='';skillFilterAgent='';
- $('repo').value='';$('agent').value='';workspaceOptions();filters();render();connect();loadTrends();loadOutcomes();loadKb();loadSharing();loadMemberSettingsPanel();loadRules();loadSkills();
+ $('repo').value='';$('agent').value='';workspaceOptions();filters();render();connect();loadTrends();loadOutcomes();loadKb();loadSharing();loadMemberSettingsPanel();loadRules();loadLayered();loadSkills();
 }
 $('workspace').onchange=()=>switchWorkspace($('workspace').value);
+document.addEventListener('click',event=>{const toggle=event.target.closest('[data-layered-toggle]');if(toggle){const key=toggle.dataset.layeredToggle;if(layeredOpen.has(key))layeredOpen.delete(key);else layeredOpen.add(key);render();}});
 document.addEventListener('click',event=>{const button=event.target.closest('[data-skill-exclude]');if(button){toggleSkillExclude(button.dataset.skillExclude,button.dataset.excluded==='true');}});
 document.addEventListener('change',event=>{if(event.target.id==='skill-delivery'){skillFilterDelivery=event.target.value;if(page==='resources')render();}else if(event.target.id==='skill-namespace'){skillFilterNamespace=event.target.value;if(page==='resources')render();}else if(event.target.id==='skill-agent'){skillFilterAgent=event.target.value;if(page==='resources')render();}});
 preferences();
-json('/api/workspaces').then(data=>{workspaces=data;const saved=read('teamai-dashboard-workspace','');const fallback=(workspaces.find(w=>w.scope==='project')||workspaces[0])?.id;switchWorkspace(workspaces.some(w=>w.id===saved)?saved:(fallback??''));}).catch(()=>{workspaceOptions();connect();loadTrends();loadOutcomes();loadKb();loadSharing();loadMemberSettingsPanel();loadRules();loadSkills();});
+json('/api/workspaces').then(data=>{workspaces=data;const saved=read('teamai-dashboard-workspace','');const fallback=(workspaces.find(w=>w.scope==='project')||workspaces[0])?.id;switchWorkspace(workspaces.some(w=>w.id===saved)?saved:(fallback??''));}).catch(()=>{workspaceOptions();connect();loadTrends();loadOutcomes();loadKb();loadSharing();loadMemberSettingsPanel();loadRules();loadLayered();loadSkills();});
 setInterval(()=>{loadTrends();loadOutcomes();},30000);
 setInterval(loadSharing,30000);
 setInterval(loadMemberSettingsPanel,30000);

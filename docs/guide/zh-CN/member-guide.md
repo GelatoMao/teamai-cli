@@ -32,6 +32,14 @@ teamai init --http https://your-team-host/api --token <api-key>
 
 Agent 接入凭证（`sk-`）只能给一个 Agent 用。用 `--agent <tool>` 指明是哪个 Agent，每个 Agent 各存各的。某个 Agent 现有的凭证还能用时，再给它新凭证不会启用，已下发的模型继续可用。
 
+需要明确替换仍有效的旧凭证时，在 `init --http` 或 `source add-http` 上使用 `--replace-token --token <new-key>`。`sk-` 仍归属单个 Agent，照旧用 `--agent <tool>` 指明即可；TeamAI 不检查旧凭证是否有效，直接使用新值，同一端点下其他 Agent 的凭证和工作区绑定保持不变。共享 `hk-` 凭证无需该参数即会替换，因此它只对 `sk-` 生效。`--force` 仍只负责允许覆盖已有初始化配置，不负责选择凭证：
+
+```bash
+teamai init --http https://your-team-host/api --agent workbuddy --token <new-key> --force --replace-token
+```
+
+新凭证绑定后，后端可能立即使旧凭证失效。此参数只替换连接凭证，不直接修改现有模型文件里的 key；模型仍需成功执行配置同步。
+
 然后把要同步的工作区纳入管理：在每个工作区里跑一次 `teamai bind-project`。绑定 ClawPro 项目是可选的，不绑定就加 `--skip`（以后不再提示）。同一个仓库的 worktree 会继承主检出的选择。没跑过这条命令的工作区，HTTP Agent 不会上报也不会同步，每个会话会提示一次；已纳管但还没绑定项目的工作区，每个新会话（以及隔了一段时间后）都会再提示，直到绑定或选择不绑定；在脚本等非交互环境里跑 `teamai bind-project` 会直接列出账号下的项目，供脚本执行者展示给用户。
 
 用同一个地址和 key 再运行一次，会保留它们。换到另一个地址或 key 需要 `--force`，不加时什么都不会改：
@@ -52,7 +60,7 @@ teamai list
 
 ### 自动同步
 
-会话启动时会 `teamai pull`。工具没有这条 hook 时，自己跑一次。
+会话启动时会在后台同步。Git 团队会在 60 秒内复用成功刷新的仓库。并发启动会等待同一安装范围的同步锁，再从已刷新的克隆检查本地下发。新的 checkout 和工具目标仍会收到资源。拉取或子模块更新失败不算作刷新，60 秒过后的第一次启动会重试。执行 `teamai pull` 可立即刷新；工具没有会话启动 hook 时，也请手动执行。
 
 你改过的 skill、rule、agent，pull 会留下。
 
@@ -80,6 +88,17 @@ teamai pull
 ```
 
 只影响本机。
+
+同一份列表也按名字排除团队的 MCP server——适用于已经自己在跑同名 server 的成员：
+
+```bash
+teamai skill exclude add tracker
+teamai pull
+```
+
+`pull` 之后就不再投放这个 server，`teamai doctor` 也不再报它。
+
+这份列表按**名字**排，不分类型：排除 `tracker` 会同时排掉团队里叫 `tracker` 的 skill 和 MCP server。
 
 ### 推送本地资源
 
@@ -162,7 +181,7 @@ sharing:
 
 `teamai pull` 把下发的路径写进本机 `.git/info/exclude`，不改 `.gitignore`。这些文件工具照常加载，`git status` 看不到。
 
-在单仓库团队中，下列工具提交的 hook 配置只保留 teamai 的内置 hook，新克隆的仓库照样有。团队自己的 hook 写进旁边那个工具视为你个人的文件：
+在 self 模式的团队中，下列工具提交的 hook 配置只保留 teamai 的内置 hook，新克隆的仓库照样有。团队自己的 hook 写进旁边那个工具视为你个人的文件：
 
 | 工具 | 提交的文件 | 团队 hook |
 |---|---|---|

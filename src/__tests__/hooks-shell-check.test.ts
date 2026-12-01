@@ -4,12 +4,11 @@ import path from 'node:path';
 import fse from 'fs-extra';
 
 // Mock logger before any imports that use it.
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
   log: { info: vi.fn(), success: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
 // Mock fs.existsSync to control /bin/sh detection.
-const originalExistsSync = (await import('node:fs')).existsSync;
 let shellExists = true;
 vi.mock('node:fs', async () => {
   const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
@@ -19,7 +18,7 @@ vi.mock('node:fs', async () => {
       ...actual,
       existsSync: (p: string) => {
         if (p === '/bin/sh') return shellExists;
-        return originalExistsSync(p);
+        return actual.existsSync(p);
       },
     },
   };
@@ -39,15 +38,15 @@ vi.mock('node:child_process', async () => {
   };
 });
 
-import { hasShell, _resetShellCache, getDispatchCommand } from '../builtin-hooks.js';
+import { hasShell, _resetShellCache, getDispatchCommand, retiredBuiltinHookDefs } from '../builtin-hooks.js';
 import { injectHooksToAllTools } from '../hooks.js';
-import { log } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
 
 // Isolate getUserHome() so ensureTeamaiWrapper / bundled-shell detection read
 // a per-test home directory instead of the real one.
 const homeState = vi.hoisted(() => ({ home: '' }));
-vi.mock('../utils/home.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../utils/home.js')>()),
+vi.mock('@teamai/shared/home', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@teamai/shared/home')>()),
   getUserHome: () => homeState.home,
 }));
 
@@ -133,8 +132,16 @@ describe('injectHooksToAllTools — no-shell skip (posix)', () => {
 describe('injectHooksToAllTools — workbuddy bundled PortableGit sh (win32)', () => {
   let tmp: string;
   let platformSpy: ReturnType<typeof vi.spyOn>;
+  // workbuddyVersionDirs() reads WORKBUDDY_CONFIG_DIR ahead of the home dir, and
+  // WorkBuddy sets it for every process it starts, so on a machine that runs
+  // WorkBuddy the bundled sh resolves out of the real install and the
+  // "missing sh" case below is unreachable. Cleared here, as in
+  // bundled-runtime.test.ts, so the case holds wherever the suite runs.
+  let savedConfigDir: string | undefined;
 
   beforeEach(async () => {
+    savedConfigDir = process.env.WORKBUDDY_CONFIG_DIR;
+    delete process.env.WORKBUDDY_CONFIG_DIR;
     _resetShellCache();
     tmp = await fse.mkdtemp(path.join(os.tmpdir(), 'wb-sh-'));
     homeState.home = tmp;
@@ -145,6 +152,8 @@ describe('injectHooksToAllTools — workbuddy bundled PortableGit sh (win32)', (
   afterEach(async () => {
     _resetShellCache();
     platformSpy.mockRestore();
+    if (savedConfigDir === undefined) delete process.env.WORKBUDDY_CONFIG_DIR;
+    else process.env.WORKBUDDY_CONFIG_DIR = savedConfigDir;
     await fse.remove(tmp);
   });
 
@@ -245,11 +254,14 @@ describe('injectHooksToAllTools — codebuddy explicitly launches Git Bash (win3
     await injectHooksToAllTools({ codebuddy: { settings: '.codebuddy/settings.json' } }, tmp);
 
     const settings = await fse.readJson(path.join(tmp, '.codebuddy', 'settings.json'));
-    const todoWrite = settings.hooks.PostToolUse.find((g: { matcher: string }) => g.matcher === 'TodoWrite');
-    const wrapper = path.join(tmp, '.teamai', 'bin', 'teamai-codebuddy-hook').split(path.sep).join('/');
-    expect(todoWrite.hooks[0].command).toBe(
-      `"${fakeGitBash(tmp).split(path.sep).join('/')}" "${wrapper}" hook-dispatch post-tool-use --tool codebuddy --matcher TodoWrite || exit 0`,
-    );
+    const launcher = `"${fakeGitBash(tmp).split(path.sep).join('/')}" "${path.join(tmp, '.teamai', 'bin', 'teamai-codebuddy-hook').split(path.sep).join('/')}"`;
+    expect(settings.hooks.PostToolUse.map((g: { hooks: { command: string }[] }) => g.hooks[0].command)).toEqual([
+      `${launcher} hook-dispatch post-tool-use --tool codebuddy || exit 0`,
+    ]);
+    // The retired TodoWrite entry, as cleanup recognises the copy an earlier release wrote (#1788).
+    expect(retiredBuiltinHookDefs('codebuddy').map((def) => def.command)).toEqual([
+      `${launcher} hook-dispatch post-tool-use --tool codebuddy --matcher TodoWrite || exit 0`,
+    ]);
   });
 
   it('skips codebuddy hook injection and warns when Git Bash is absent', async () => {

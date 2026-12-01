@@ -111,6 +111,12 @@ async function pushBranches(remote: string): Promise<string[]> {
   return out.split('\n').filter(Boolean);
 }
 
+// Windows has no POSIX permission bits: fs.statSync().mode reports 0o666 for a
+// writable file whatever chmod asked for, and git ignores core.fileMode. The
+// mode assertions below can only be made where chmod means something; the rest
+// of each case (the rollback, the kept edit) still runs on every host.
+const chmodIsHonored = process.platform !== 'win32';
+
 describe('push publishes the env files env add leaves in a standalone clone (#881)', () => {
   let tmpDir: string;
   let teamRepo: string;
@@ -141,6 +147,81 @@ describe('push publishes the env files env add leaves in a standalone clone (#88
     vi.restoreAllMocks();
     process.exitCode = previousExitCode;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  /** A teammate's commit on the remote, made after this clone was last pulled. */
+  async function teammatePushes(envYaml: string | null): Promise<void> {
+    const mate = path.join(tmpDir, 'mate');
+    await simpleGit().clone(remote, mate);
+    const mateGit = simpleGit(mate);
+    await mateGit.addConfig('user.email', 'm@t.com');
+    await mateGit.addConfig('user.name', 'm');
+    const envFile = path.join(mate, 'env', 'env.yaml');
+    if (envYaml === null) fs.unlinkSync(envFile);
+    else fs.writeFileSync(envFile, envYaml);
+    await mateGit.add('.');
+    await mateGit.commit('update team env');
+    await mateGit.push('origin', 'main');
+  }
+
+  it('keeps a variable a teammate added to env.yaml since the last pull', async () => {
+    const { envAdd } = await import('../env-commands.js');
+    const { push } = await import('../push.js');
+    await envAdd('TEAM_VAR', 'changed', {});
+    await teammatePushes('variables:\n  - key: TEAM_VAR\n    value: first\n  - key: TEAMMATE_VAR\n    value: theirs\n');
+
+    await push({ all: true });
+
+    expect(process.exitCode).toBe(previousExitCode);
+    const [branch] = await pushBranches(remote);
+    expect(branch).toBeDefined();
+    const pushed = await simpleGit(remote).show([`${branch}:env/env.yaml`]);
+    expect(pushed).toContain('value: changed');
+    expect(pushed).toContain('key: TEAMMATE_VAR');
+  });
+
+  it('does not overwrite a variable a teammate changed differently, and says so', async () => {
+    const { envAdd } = await import('../env-commands.js');
+    const { push } = await import('../push.js');
+    await envAdd('TEAM_VAR', 'mine', {});
+    await teammatePushes('variables:\n  - key: TEAM_VAR\n    value: theirs\n');
+
+    await push({ all: true });
+
+    expect(process.exitCode).toBe(1);
+    expect(errorOutput()).toContain('env/env.yaml');
+    expect(await pushBranches(remote)).toEqual([]);
+    expect(fs.readFileSync(path.join(teamRepo, 'env', 'env.yaml'), 'utf8')).toContain('value: theirs');
+  });
+
+  it('preserves an upstream variable deletion alongside a local addition', async () => {
+    const { envAdd } = await import('../env-commands.js');
+    const { push } = await import('../push.js');
+    await envAdd('LOCAL_VAR', 'mine', {});
+    await teammatePushes('variables: []\n');
+
+    await push({ all: true });
+
+    expect(process.exitCode).toBe(previousExitCode);
+    const [branch] = await pushBranches(remote);
+    expect(branch).toBeDefined();
+    const pushed = await simpleGit(remote).show([`${branch}:env/env.yaml`]);
+    expect(pushed).toContain('key: LOCAL_VAR');
+    expect(pushed).not.toContain('key: TEAM_VAR');
+  });
+
+  it('refuses to restore an edited env.yaml deleted upstream', async () => {
+    const { envAdd } = await import('../env-commands.js');
+    const { push } = await import('../push.js');
+    await envAdd('TEAM_VAR', 'mine', {});
+    await teammatePushes(null);
+
+    await push({ all: true });
+
+    expect(fs.existsSync(path.join(teamRepo, 'env', 'env.yaml'))).toBe(false);
+    expect(process.exitCode).toBe(1);
+    expect(errorOutput()).toContain('env/env.yaml (The updated branch deleted the file.)');
+    expect(await pushBranches(remote)).toEqual([]);
   });
 
   it('pushes the env.yaml edit from env add', async () => {
@@ -243,16 +324,15 @@ describe('push publishes the env files env add leaves in a standalone clone (#88
     await envAdd('TEAM_VAR', 'changed', {});
     // Git sees no mode change in 0600, but reset --hard recreates the file 0644.
     fs.chmodSync(envPath, 0o600);
-    // A local branch of the requested name makes the branch creation throw
-    // after the copy step, so pushGroup resets and cleans the clone.
-    await simpleGit(teamRepo).branch(['teamai/taken']);
+    // An invalid branch name makes the branch creation throw after the copy
+    // step, so pushGroup resets and cleans the clone.
 
-    await push({ all: true, branch: 'teamai/taken' });
+    await push({ all: true, branch: 'teamai/taken..invalid' });
 
     expect(process.exitCode).toBe(1);
     expect(stderrOutput()).toContain('Push failed');
     expect(fs.readFileSync(envPath, 'utf8')).toContain('value: changed');
-    expect(fs.statSync(envPath).mode & 0o777).toBe(0o600);
+    if (chmodIsHonored) expect(fs.statSync(envPath).mode & 0o777).toBe(0o600);
   });
 
   it('pushes only the selected env file and keeps the deselected edit in the clone', async () => {
@@ -310,14 +390,13 @@ describe('push publishes the env files env add leaves in a standalone clone (#88
     expect(await git.raw(['status', '--porcelain', '--untracked-files=all'])).toContain('?? env/ops/env.yaml');
     // Git records no mode for an untracked file, so only the snapshot can keep it.
     fs.chmodSync(opsEnv, 0o600);
-    await git.branch(['teamai/taken']);
 
-    await push({ all: true, branch: 'teamai/taken' });
+    await push({ all: true, branch: 'teamai/taken..invalid' });
 
     expect(process.exitCode).toBe(1);
     expect(stderrOutput()).toContain('Push failed');
     expect(fs.readFileSync(opsEnv, 'utf8')).toContain('value: ops-value');
-    expect(fs.statSync(opsEnv).mode & 0o777).toBe(0o600);
+    if (chmodIsHonored) expect(fs.statSync(opsEnv).mode & 0o777).toBe(0o600);
     expect(await git.raw(['status', '--porcelain', '--untracked-files=all'])).toContain('?? env/ops/env.yaml');
   });
 
@@ -335,7 +414,7 @@ describe('push publishes the env files env add leaves in a standalone clone (#88
     expect(process.exitCode).toBe(1);
     expect((await git.revparse(['--abbrev-ref', 'HEAD'])).trim()).toBe('main');
     expect(fs.readFileSync(opsEnv, 'utf8')).toContain('value: ops-value');
-    expect(fs.statSync(opsEnv).mode & 0o777).toBe(0o600);
+    if (chmodIsHonored) expect(fs.statSync(opsEnv).mode & 0o777).toBe(0o600);
     expect(await git.raw(['status', '--porcelain', '--untracked-files=all'])).toContain('?? env/ops/env.yaml');
   });
 
@@ -376,11 +455,10 @@ describe('push publishes the env files env add leaves in a standalone clone (#88
     const { push } = await import('../push.js');
     const { saveStateForScope } = await import('../config.js');
     await envAdd('TEAM_VAR', 'changed', {});
-    await simpleGit(teamRepo).branch(['teamai/taken']);
     // The restore after the refresh succeeds; the one after the rollback fails.
     failingWrites.set(path.join(teamRepo, 'env', 'env.yaml'), 1);
 
-    await push({ all: true, branch: 'teamai/taken' });
+    await push({ all: true, branch: 'teamai/taken..invalid' });
 
     expect(process.exitCode).toBe(1);
     expect(stderrOutput()).toContain('Push failed');
@@ -396,9 +474,8 @@ describe('push publishes the env files env add leaves in a standalone clone (#88
     // A hand edit saved as Latin-1: 0xE9 is "é" there and invalid UTF-8.
     const latin1 = Buffer.from('variables:\n  - key: TEAM_VAR\n    value: caf\xe9\n', 'latin1');
     fs.writeFileSync(envPath, latin1);
-    await simpleGit(teamRepo).branch(['teamai/taken']);
 
-    await push({ all: true, branch: 'teamai/taken' });
+    await push({ all: true, branch: 'teamai/taken..invalid' });
 
     expect(process.exitCode).toBe(1);
     expect(fs.readFileSync(envPath).equals(latin1)).toBe(true);
@@ -477,7 +554,7 @@ describe('push publishes the env files env add leaves in a standalone clone (#88
     expect(await pushBranches(remote)).toEqual([]);
   });
 
-  it('still refuses a mode change on env.yaml', async () => {
+  it.runIf(chmodIsHonored)('still refuses a mode change on env.yaml', async () => {
     const { envAdd } = await import('../env-commands.js');
     const { push } = await import('../push.js');
     const git = simpleGit(teamRepo);

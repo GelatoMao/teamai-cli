@@ -6,13 +6,14 @@ import { pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import { parseDocument } from 'yaml';
 import {
-  removeOpenClawAgentHook, injectOpenClawHooks, removeOpenClawHookEntry, removeOpenClawHooks, OPENCLAW_HOOK_DIR,
+  removeOpenClawAgentHook, injectOpenClawHooks, refreshOpenClawA2aControl, removeOpenClawA2aControl,
+  removeOpenClawHookEntry, removeOpenClawHooks, OPENCLAW_HOOK_DIR,
 } from '../openclaw-hooks.js';
 import { injectHooksToAllTools, reconcileHooksToAllTools } from '../hooks.js';
 import { openclawWorkspaceDir } from '../locate.js';
 import { bridgedTeamHookFile } from '../bridged-team-hooks.js';
 import type { HookDef } from '../types.js';
-import { log } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
 import * as builtinHooks from '../builtin-hooks.js';
 import { OPENCLAW_EVENT_KEYS, openclawEvents, type OpenClawHookEvent } from './fixtures/openclaw/events.js';
 
@@ -77,6 +78,112 @@ describe('injectOpenClawHooks', () => {
   });
 });
 
+describe('OpenClaw A2A control service', () => {
+  it('registers a Gateway service without team hooks and cleans up only its own entry', async () => {
+    const id = 'teamai-a2a-control';
+    const configPath = path.join(tmpDir, 'openclaw.json');
+    const entry = path.join(tmpDir, 'cli.mjs');
+    const output = path.join(tmpDir, 'args.json');
+    const plugin = path.join(tmpDir, id, 'index.mjs');
+    const original = { agents: { defaults: { workspace: wsDir } }, plugins: { entries: { other: { enabled: true } } } };
+    fs.writeFileSync(configPath, JSON.stringify(original));
+    fs.writeFileSync(entry, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify(process.argv.slice(2)));\n`);
+    const local = await import('../local-agent.js');
+    const eligible = vi.spyOn(local, 'canRunOpenClawA2aControl').mockReturnValue(true);
+    const config = vi.spyOn(local, 'loadLocalAgentConfig').mockResolvedValue({ endpoint: 'https://example.test', workspaceBindings: {} });
+    let service: { id: string; start(): void; stop(): void } | undefined;
+
+    try {
+      await refreshOpenClawA2aControl(entry);
+      expect(JSON.parse(fs.readFileSync(configPath, 'utf8')).plugins).toEqual({
+        entries: { other: { enabled: true }, [id]: { enabled: true } },
+        load: { paths: [plugin] },
+      });
+      expect(JSON.parse(fs.readFileSync(path.join(tmpDir, id, 'openclaw.plugin.json'), 'utf8')).id).toBe(id);
+      const { default: installed } = await import(pathToFileURL(plugin).href);
+      installed.register({ registerService(value: typeof service) { service = value; } });
+      expect(service?.id).toBe(id);
+      service?.start();
+      service?.start();
+      await expect.poll(() => fs.existsSync(output)).toBe(true);
+      expect(JSON.parse(fs.readFileSync(output, 'utf8'))).toEqual(['source', 'a2a-control', '--report']);
+
+      await removeOpenClawA2aControl();
+      expect(JSON.parse(fs.readFileSync(configPath, 'utf8'))).toEqual(original);
+      expect(fs.existsSync(plugin)).toBe(false);
+    } finally {
+      service?.stop();
+      config.mockRestore();
+      eligible.mockRestore();
+    }
+  });
+
+  it.each([
+    { kind: 'malformed', legacy: false },
+    { kind: 'JSON5', legacy: false },
+    { kind: 'malformed', legacy: true },
+  ])('retries removal in the original profile after its $kind config is repaired (legacy=$legacy)', async ({ kind, legacy }) => {
+    const id = 'teamai-a2a-control';
+    const localAgentDir = path.join(tmpDir, 'home', '.teamai', 'local-agent');
+    const agentConfig = path.join(localAgentDir, 'config.json');
+    const cfgPath = path.join(tmpDir, 'settings', 'custom-openclaw.json');
+    const plugin = path.join(tmpDir, id, 'index.mjs');
+    const otherState = path.join(tmpDir, 'other-state');
+    const otherConfig = path.join(otherState, 'openclaw.json');
+    const note = path.join(tmpDir, id, 'member-note.txt');
+    const original = { agents: { defaults: { workspace: wsDir } }, plugins: { entries: { other: { enabled: true } } } };
+    const { shutdownLocalAgentHttp } = await import('../local-agent.js');
+    const exitCode = process.exitCode;
+    const platform = vi.spyOn(os, 'platform').mockReturnValue('linux');
+    vi.stubEnv('HOME', path.join(tmpDir, 'home'));
+    vi.stubEnv('OPENCLAW_CONFIG_PATH', cfgPath);
+
+    try {
+      fs.mkdirSync(localAgentDir, { recursive: true });
+      fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+      fs.mkdirSync(otherState);
+      fs.writeFileSync(agentConfig, JSON.stringify({ endpoint: 'https://example.test', agentTokens: { openclaw: 'sk-fixture' }, workspaceBindings: {} }));
+      fs.writeFileSync(cfgPath, JSON.stringify(original));
+      fs.writeFileSync(otherConfig, '{"differentProfile":true}');
+      await refreshOpenClawA2aControl(path.join(tmpDir, 'cli.mjs'));
+      fs.writeFileSync(note, 'member-owned note');
+      const installed = fs.readFileSync(cfgPath, 'utf8');
+      expect(JSON.parse(installed).plugins.load.paths).toEqual([plugin]);
+      const broken = kind === 'malformed' ? `${installed},` : `// member comment\n${installed}`;
+      fs.writeFileSync(cfgPath, broken);
+
+      if (legacy) {
+        fs.rmSync(path.join(localAgentDir, 'openclaw-a2a-control.json'));
+      } else {
+        vi.stubEnv('OPENCLAW_STATE_DIR', otherState);
+        vi.stubEnv('OPENCLAW_CONFIG_PATH', otherConfig);
+      }
+
+      expect(await shutdownLocalAgentHttp('teamai source remove-http')).toBe('incomplete');
+      expect(JSON.parse(fs.readFileSync(agentConfig, 'utf8'))).toEqual({ disabled: true });
+      expect(process.exitCode).toBe(1);
+      vi.stubEnv('OPENCLAW_STATE_DIR', otherState);
+      vi.stubEnv('OPENCLAW_CONFIG_PATH', otherConfig);
+      expect(await shutdownLocalAgentHttp('teamai source remove-http')).toBe('incomplete');
+      expect(fs.readFileSync(cfgPath, 'utf8')).toBe(broken);
+      expect(fs.existsSync(plugin)).toBe(true);
+
+      fs.writeFileSync(cfgPath, installed);
+      expect(await shutdownLocalAgentHttp('teamai source remove-http')).toBe('removed');
+      expect(JSON.parse(fs.readFileSync(cfgPath, 'utf8'))).toEqual(original);
+      expect(fs.existsSync(plugin)).toBe(false);
+      expect(fs.existsSync(path.join(path.dirname(plugin), 'openclaw.plugin.json'))).toBe(false);
+      expect(fs.readFileSync(note, 'utf8')).toBe('member-owned note');
+      expect(fs.readFileSync(otherConfig, 'utf8')).toBe('{"differentProfile":true}');
+      expect(fs.readdirSync(localAgentDir)).toEqual(['config.json']);
+    } finally {
+      process.exitCode = exitCode;
+      vi.unstubAllEnvs();
+      platform.mockRestore();
+    }
+  });
+});
+
 /** HOOK.md's frontmatter, parsed the way OpenClaw's loader parses it (YAML core schema). */
 function readHookFrontmatter(dir: string): { errors: string[]; data: Record<string, unknown> } {
   const raw = fs.readFileSync(path.join(dir, 'HOOK.md'), 'utf-8');
@@ -124,6 +231,24 @@ describe('injectOpenClawHooks enables the hook in openclaw.json', () => {
     expect(JSON.parse(fs.readFileSync(target, 'utf-8'))).toEqual({ agents: { defaults: { workspace: wsDir } } });
   });
 
+  it('on removal, says nothing for a JSON5 openclaw.json without its entry, and names the command for one with it', async () => {
+    const without = `{ // JSON5\n  agents: { defaults: { workspace: ${JSON.stringify(wsDir)} } },\n}\n`;
+    fs.writeFileSync(cfgPath(), without);
+
+    await removeOpenClawHookEntry();
+
+    expect(fs.readFileSync(cfgPath(), 'utf-8')).toBe(without);
+    expect(warn).not.toHaveBeenCalled();
+
+    const withEntry = `{ // JSON5\n  hooks: { internal: { entries: { 'teamai-status-report': { enabled: true } } } },\n}\n`;
+    fs.writeFileSync(cfgPath(), withEntry);
+
+    await removeOpenClawHookEntry();
+
+    expect(fs.readFileSync(cfgPath(), 'utf-8')).toBe(withEntry);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('openclaw hooks disable teamai-status-report'));
+  });
+
   it('adds the entry beside existing named entries', async () => {
     writeCfg({
       agents: { defaults: { workspace: wsDir } },
@@ -167,12 +292,13 @@ describe('injectOpenClawHooks enables the hook in openclaw.json', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('openclaw hooks enable teamai-status-report'));
   });
 
-  it('leaves a config it cannot parse unchanged and warns', async () => {
-    const json5 = '{\n  // comment\n  agents: { defaults: { workspace: "x" } },\n}\n';
+  it('injects into the workspace a JSON5 config names, leaves the file and its comments as written, and warns', async () => {
+    const json5 = `{\n  // the team laptop\n  agents: { defaults: { workspace: ${JSON.stringify(wsDir)} } },\n}\n`;
     fs.writeFileSync(cfgPath(), json5);
 
     await injectOpenClawHooks('openclaw');
 
+    expect(fs.existsSync(path.join(wsDir, 'hooks', OPENCLAW_HOOK_DIR, 'HOOK.md'))).toBe(true);
     expect(fs.readFileSync(cfgPath(), 'utf-8')).toBe(json5);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('openclaw hooks enable teamai-status-report'));
   });
@@ -393,6 +519,21 @@ describe('removeOpenClawAgentHook', () => {
 
     expect(fs.existsSync(dir)).toBe(false);
     expect(JSON.parse(fs.readFileSync(cfgPath, 'utf-8')).hooks.internal.entries).toEqual({ 'teamai-status-report': { enabled: true } });
+  });
+
+  it('rejects traversal and dot slugs without deleting directories outside or equal to hooksDir', async () => {
+    const hooksDir = path.join(tmpDir, 'hooks');
+    const keepInHooks = path.join(hooksDir, 'existing-hook');
+    const victimDir = path.join(tmpDir, 'victim');
+    fs.mkdirSync(keepInHooks, { recursive: true });
+    fs.mkdirSync(victimDir, { recursive: true });
+
+    await expect(removeOpenClawAgentHook({ slug: '../victim' })).rejects.toThrow(/invalid resource name/i);
+    await expect(removeOpenClawAgentHook({ slug: '.' })).rejects.toThrow(/invalid resource name/i);
+    await expect(removeOpenClawAgentHook({ slug: '..' })).rejects.toThrow(/invalid resource name/i);
+
+    expect(fs.existsSync(victimDir)).toBe(true);
+    expect(fs.existsSync(keepInHooks)).toBe(true);
   });
 });
 
@@ -656,7 +797,19 @@ if (process.argv.includes('--team-hooks') && process.argv[3] === 'Stop') process
     await injectOpenClawHooks('openclaw');
 
     expect(fs.readFileSync(cfgPath(), 'utf-8')).toBe('{ // JSON5\n  agents: {} }\n');
-    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/team's hooks do not run\. Add .*teamai-team-hooks\.mjs to plugins\.load\.paths by hand/));
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/comments or other JSON5 syntax.*team's hooks do not run until you add .*teamai-team-hooks\.mjs to plugins\.load\.paths/));
+  });
+
+  it('says nothing about a JSON5 openclaw.json when the team has no hooks for OpenClaw and the file lists no plugin', async () => {
+    const json5 = `{ // JSON5\n  agents: { defaults: { workspace: ${JSON.stringify(wsDir)} } },\n  hooks: { internal: { entries: { 'teamai-status-report': { enabled: true } } } },\n}\n`;
+    fs.writeFileSync(cfgPath(), json5);
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    teamHooksOn([]);
+
+    await injectOpenClawHooks('openclaw');
+
+    expect(fs.readFileSync(cfgPath(), 'utf-8')).toBe(json5);
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('takes the plugin and its config back out once the team has no hooks for OpenClaw', async () => {

@@ -10,7 +10,9 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { locate, unreadWrites, writesOf, type Install, type Location, type Place, type Resource, type Retired } from '../../locate.js';
-import { isToolId, TOOLS, type BlocksHeader, type ChannelProbe, type HomeMove, type ReadGateKind, type RunTimeVia, type ToolDescriptor } from '../../tools.js';
+import { TOOLS, type ShippedDescriptor } from '../../tools.js';
+import { type BlocksHeader, type ChannelProbe, type HomeMove, type ReadGateKind, type RunTimeVia } from '@teamai/tool-core/definition';
+import { isToolId } from '../../tool-registry.js';
 import type { Host } from '../../tool-home.js';
 import { DEFAULT_TOOL_PATHS, type TeamaiConfig } from '../../types.js';
 import type { ToolId } from '../../tools.js';
@@ -157,7 +159,7 @@ function hostFor(row: MatrixRow, cell: Cell): Host {
     toolHomes: { kind: 'ok', homes: expand(row.toolHomes, cell) },
     cwd: () => cwdOf(cell.platform, cell.cwd),
     exists: async (dir) => existing.has(dir),
-    readJson: async (file) => {
+    readOpenclawConfig: async (file) => {
       if (invalid.has(file)) return { kind: 'invalid', error: 'Unexpected token' };
       const value = files.get(file);
       return value === undefined ? { kind: 'missing' } : { kind: 'ok', value };
@@ -276,7 +278,7 @@ function moveSettingsOf(tool: ToolId, move: HomeMove): MoveSetting[] {
 
 function moveSettings(): MoveSetting[] {
   return Object.keys(TOOLS).filter(isToolId).flatMap((tool) => {
-    const { home }: ToolDescriptor = TOOLS[tool];
+    const { home }: ShippedDescriptor = TOOLS[tool];
     return (home.moves?.by ?? []).flatMap((move) => moveSettingsOf(tool, move));
   });
 }

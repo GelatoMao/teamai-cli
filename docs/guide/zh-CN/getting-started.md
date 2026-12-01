@@ -6,11 +6,11 @@
 | --- | --- |
 | 建团队仓库 | [搭建团队](#搭建团队) |
 | 加入已有仓库 | [加入团队](#加入团队) |
-| 把写好的 skill 或 rule 等 AI 资产分享给团队 | [分享给团队](#分享给团队) |
+| 把写好的 skill 或 rule 等 Agent 资源分享给团队 | [分享给团队](#分享给团队) |
 
 ### 搭建团队
 
-1. 在 GitHub、GitLab、GitCode、CNB、工蜂或私有 Git 上建一个空仓库。名字用 `<团队名>-teamai` 比较好认。给同事分支写权限，主干保持保护。还没有仓库？到 [teamai-hub](https://github.com/teamai-hub) Fork 一个。
+1. 在 GitHub、GitLab、GitCode、Codeup、CNB、工蜂或私有 Git 上建一个空仓库。名字用 `<团队名>-teamai` 比较好认。给同事分支写权限，主干保持保护。还没有仓库？到 [teamai-hub](https://github.com/teamai-hub) Fork 一个。
 2. 在你使用 AI 工具的项目里初始化。
 
    在 AI 工具里：
@@ -56,7 +56,7 @@
    teamai doctor
    teamai list        # 团队的 skills、rules、docs、env、agents、hooks 和 MCP server
    ```
-3. 在这个项目里打开 AI 工具。
+3. 在这个项目或子目录里打开 AI 工具。会话启动同步会使用工作区配置，把资源同步到工作区根目录。非 Git 目录使用最近的上层工作区配置；嵌套 Git 仓库不会继承外层工作区配置。
 
 日常命令见[成员使用](./member-guide.md)。检索同事记下的经验，看[团队上下文](./knowledge.md)。
 

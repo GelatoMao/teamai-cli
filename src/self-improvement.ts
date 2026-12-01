@@ -7,7 +7,7 @@
  *              task of the suite on origin's default branch or on the proposal naming its subject yet), each subject
  *              once, newest first, the tasks that cover the others, and whether the run is ready
  *   improve  a prompt step in workspace { team: { branch: teamai/self-improvement/<scorer> } }, with deliver: pr: it
- *              changes the team's assets and writes one task per failure, and teamai pushes and proposes them as one
+ *              changes the team's resources and writes one task per failure, and teamai pushes and proposes them as one
  *              pull request, which the next run updates
  */
 import { execFile } from 'node:child_process';
@@ -21,6 +21,7 @@ import { getDataHome, SYNC_LOCK_FILENAME, type LocalConfig } from './types.js';
 import { acquireLock, releaseLock } from './update.js';
 import { canonicalJson } from './utils/canonical-json.js';
 import { evaluateExpression, isTruthy, parseExpression } from './workflow/expression.js';
+import { gitAnswer, git as gitAt, saidYes } from './workflow/worktree.js';
 import type { WorkflowDefinition } from './workflow/types.js';
 
 const run = promisify(execFile);
@@ -143,7 +144,7 @@ const TASK_FILE = /(^|\/)benchmarks\/.+\/tasks\/[^/]+\.yaml$/;
  * the task since. Both are refs of the team checkout `cwd`.
  */
 async function holdsProposal(cwd: string, { base, head }: { base: string; head: string }): Promise<boolean> {
-  if (await git(cwd, ['merge-base', '--is-ancestor', head, base]).then(() => true, () => false)) return true;
+  if (saidYes(gitAnswer(await gitAt(cwd, ['merge-base', '--is-ancestor', head, base])), `whether ${base} holds ${head}`)) return true;
   const added = (await git(cwd, ['diff', '--relative', '--no-renames', '--name-only', '--diff-filter=A', `${base}...${head}`])).split('\n').filter((file) => TASK_FILE.test(file));
 
   if (added.length === 0) return false;

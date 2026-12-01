@@ -2,12 +2,12 @@ import { isMap, isScalar, isSeq, LineCounter, parseDocument, type Node, type YAM
 import { z } from 'zod';
 import { fieldsText, parseExpression, type ExpressionPath } from './expression.js';
 import {
-  findTemplate, parseTemplate, stepRoleSpec, stepExpressions, templatedTexts, templateExpressions, templateWithPaths, type StepExpression, type StepRoleSpec, type Template,
+  confinedTemplateErrors, findTemplate, maxParallelTemplateErrors, modelTemplateErrors, writesTemplateErrors, parseTemplate, stepRoleSpec, stepExpressions, templatedTexts, templateExpressions, templateWithPaths, type StepExpression, type StepRoleSpec, type Template,
 } from './template.js';
 import type {
-  Budget, EndOutcome, ForEach, InlineWorkflow, OutputSchema, StepLoop, StepScorers, StepWorkspace, WorkflowDefaults, WorkflowDefinition, WorkflowDiagnostic, WorkflowLoop, WorkflowStep,
+  Budget, EndOutcome, ForEach, InlineWorkflow, OutputSchema, StepLoop, StepScorers, StepWorkspace, TeamPlace, WorkflowDefaults, WorkflowDefinition, WorkflowDiagnostic, WorkflowLoop, WorkflowStep,
 } from './types.js';
-import { INVOKE_VALUES, STEP_ACTIONS, stepWorkflow } from './types.js';
+import { INVOKE_VALUES, SCORING_STARTS, STEP_ACTIONS, stepWorkflow } from './types.js';
 import {
   isYamlNode, locate, position, scalarOf, scalarString, scalarText, unknownKey, valueNode, unavailableField, undeclaredField, undeclaredOutput,
   type Child, type GraphNode, type ParseContext, type WorkflowFiles,
@@ -16,6 +16,10 @@ import {
   conditionDiagnostics, endDiagnostics, expressionSite, readDiagnostics, readScope, splitReads, type ConditionNode, type Ending, type ReadSite,
 } from './reads.js';
 import { parseHitl } from './parse-hitl.js';
+import { isDataBranch } from '../types.js';
+import { JsonValueSchema, type JsonValue } from '@teamai/shared/json';
+import { durationMs } from '../utils/duration.js';
+import { outputMismatch } from './output.js';
 import { roleDiagnostics } from './parse-roles.js';
 import { loopProblems, stepLoops } from './loop.js';
 import { modelValueProblem } from '../models/aliases.js';
@@ -24,6 +28,9 @@ import type { StepModel } from './step-model.js';
 import { ClonePlaceSchema } from './clone.js';
 import { mergeRequirements, ON_LIMIT, REQUIREMENT_KEYS, RequirementsSchema, SANDBOX_WITHHELD_ENV, SetupSchema, type InEffect, type OnLimit, type Requirements, type Setup } from './requirements.js';
 import { sameEnvName } from '../resources/env-key.js';
+import { Writes } from './writes.js';
+import type { WorkflowFolderFile } from './folder.js';
+import { markerFolderOf, RESOURCE_LAYOUTS } from '../resources/resolver.js';
 
 /**
  * The first release that reads `invoke` and `alias`. An older CLI refuses either as an unknown key and drops the
@@ -37,9 +44,9 @@ export const INVOKE_ALIAS_SINCE = '0.28.0';
  */
 export const STEP_ROLE_SINCE = '0.29.0';
 
-const HEADER_KEYS = new Set(['schemaVersion', 'name', 'description', 'inputs', 'defaults', 'ends', 'outputs', 'loop', 'timeout', 'budget', 'setup', 'steps', 'finally', 'invoke', 'alias']);
+const HEADER_KEYS = new Set(['schemaVersion', 'name', 'description', 'inputs', 'defaults', 'ends', 'outputs', 'loop', 'timeout', 'budget', 'setup', 'workspace', 'steps', 'finally', 'invoke', 'alias', 'private']);
 const ACTION_KEYS = Object.keys(STEP_ACTIONS);
-const STEP_KEYS = new Set(['id', 'needs', 'if', ...ACTION_KEYS, 'env', 'with', 'agent', 'tool', 'model', 'output', 'end', 'loop', 'break', 'for_each', 'approve', 'choose', 'interactive', 'workspace', 'role', 'session', 'scorers', 'requires', 'timeout', 'budget', 'max_turns', 'on_limit', 'permissions', 'deliver']);
+const STEP_KEYS = new Set(['id', 'needs', 'if', ...ACTION_KEYS, 'writes', 'env', 'with', 'agent', 'tool', 'model', 'output', 'end', 'loop', 'break', 'for_each', 'approve', 'choose', 'interactive', 'workspace', 'role', 'session', 'scorers', 'requires', 'timeout', 'budget', 'max_turns', 'on_limit', 'permissions', 'deliver', 'continue_on_failure']);
 const EXACT_MODEL_KEYS: ReadonlySet<string> = new Set(['name', 'effort']);
 const STEP_LOOP_KEYS = new Set(['back_to', 'while', 'max_iterations']);
 const FOR_EACH_KEYS = new Set(['items', 'max_parallel']);
@@ -48,18 +55,28 @@ const WORKFLOW_LOOP_KEYS = new Set(['while', 'max_iterations']);
 /** Keys a step without an action may carry. */
 const ACTIONLESS_KEYS = new Set(['id', 'needs', 'if', 'end', 'approve', 'choose', 'loop', 'break']);
 
-/** What a `finally` step may carry: it runs a command, read-only, in no workspace of its own. */
-const FINALLY_STEP_KEYS = new Set(['id', 'needs', 'if', 'command', 'env', 'output', 'timeout']);
+/**
+ * What a step confined to a directory may carry: one prompt, which a confined launch runs headless with that directory as
+ * its only readable root, so no key that names a tool, an agent, a session, a role, a person or what it may change.
+ */
+const CONFINED_STEP_KEYS = new Set(['id', 'needs', 'if', 'prompt', 'prompt_file', 'with', 'model', 'output', 'end', 'loop', 'break', 'timeout', 'requires', 'workspace', 'continue_on_failure']);
 
-/** The actions as a sentence: `command, prompt, prompt_file, or workflow`. */
+/**
+ * What an answer step may carry: one prompt the member's AI tool answers, read-only and with no session, in the checkout
+ * or with `workspace: new` in a worktree of its own, so no key that names a tool, an agent, a model, a role or a person.
+ */
+const ANSWER_STEP_KEYS = new Set(['id', 'needs', 'if', 'answer', 'answer_file', 'output', 'end', 'loop', 'break', 'for_each', 'timeout', 'continue_on_failure', 'workspace']);
+
+/** What a `finally` step may carry: it runs a command, read-only, in no workspace of its own, where its `requires` hold. */
+const FINALLY_STEP_KEYS = new Set(['id', 'needs', 'if', 'command', 'env', 'output', 'timeout', 'requires']);
+
+/** The actions as a sentence: `command, prompt, prompt_file, answer, answer_file, or workflow`. */
 const ACTION_LIST = `${ACTION_KEYS.slice(0, -1).join(', ')}, or ${ACTION_KEYS.at(-1)}`;
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** A scorer a step lists: a token, the name of a file in scorers/, or a scorer a run generates, whose name holds a colon. */
 const SCORER_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const DURATION = /^(\d+)(ms|s|m|h)$/;
-const DURATION_UNITS = new Map([['ms', 1], ['s', 1000], ['m', 60_000], ['h', 3_600_000]]);
 
 /** The type names of the output shorthand. */
 function isTypeName(name: string | undefined): name is 'string' | 'number' | 'boolean' {
@@ -75,6 +92,17 @@ const EXPRESSION_SITES: Record<Exclude<StepExpression['what'], 'if'>, { code: Wo
   break: { code: 'bad_loop' },
   for_each: undefined,
 };
+
+/**
+ * The name of the folder whose marker `file` is, as `workflows/release/WORKFLOW.yaml` and
+ * `workflows/payments/release/WORKFLOW.yaml` are `release`'s, or undefined for a workflow file of its own: a folder sits
+ * where the scan meets one (`markerFolderOf`).
+ */
+export function workflowFolderName(file: string): string | undefined {
+  const { workflows } = RESOURCE_LAYOUTS;
+
+  return file.startsWith(`${workflows.dir}/`) ? markerFolderOf(workflows, file.slice(workflows.dir.length + 1))?.split('/').at(-1) : undefined;
+}
 
 export function formatDiagnostic(diagnostic: WorkflowDiagnostic): string {
   return `${diagnostic.file}:${diagnostic.line}: field "${diagnostic.field}": ${diagnostic.message}`;
@@ -245,7 +273,9 @@ export function parseWorkflow(file: string, content: string, files?: WorkflowFil
   for (const pair of root.items) {
     const key = scalarString(pair.key);
 
-    if (!key || !HEADER_KEYS.has(key)) {
+    if (key === 'deliver') {
+      diagnostics.push({ ...locate(file, lineCounter, pair.key ?? root, 'deliver', 'a workflow header takes no deliver; delivery belongs to a step, so run this workflow from a step with deliver: pr'), code: 'bad_delivery' });
+    } else if (!key || !HEADER_KEYS.has(key)) {
       diagnostics.push(unknownKey(file, lineCounter, pair.key ?? root, key ?? '(root)', key ?? '(root)'));
     }
   }
@@ -259,11 +289,14 @@ export function parseWorkflow(file: string, content: string, files?: WorkflowFil
 
   const namePair = root.items.find((pair) => scalarString(pair.key) === 'name');
   const name = scalarString(namePair?.value);
+  const folderName = workflowFolderName(file);
   const fileName = file.slice(file.lastIndexOf('/') + 1).replace(/\.yaml$/, '');
 
   if (!name || !TOKEN.test(name)) {
     diagnostics.push(locate(file, lineCounter, namePair?.value ?? namePair?.key ?? root, 'name', 'name must be a non-empty token'));
-  } else if (name !== fileName) {
+  } else if (folderName !== undefined && name !== folderName) {
+    diagnostics.push(locate(file, lineCounter, namePair?.value ?? namePair?.key ?? root, 'name', `name must match the folder name "${folderName}"`));
+  } else if (folderName === undefined && name !== fileName) {
     diagnostics.push(locate(file, lineCounter, namePair?.value ?? namePair?.key ?? root, 'name', `name must match the file name "${fileName}"`));
   }
 
@@ -284,6 +317,11 @@ export function parseWorkflow(file: string, content: string, files?: WorkflowFil
   if (aliasNode && (!alias || !TOKEN.test(alias))) diagnostics.push({ ...locate(file, lineCounter, aliasNode, 'alias', 'alias must be a non-empty token'), code: 'bad_alias' });
   else if (alias !== undefined && alias === name) diagnostics.push({ ...locate(file, lineCounter, aliasNode ?? root, 'alias', `alias must differ from the workflow name "${name}"`), code: 'bad_alias' });
 
+  const privateNode = valueNode(root, 'private');
+  const isPrivate = privateNode ? scalarOf(privateNode, z.boolean()) : undefined;
+
+  if (privateNode && isPrivate === undefined) diagnostics.push(locate(file, lineCounter, privateNode, 'private', 'private must be true or false'));
+
   const inputsPair = root.items.find((pair) => scalarString(pair.key) === 'inputs');
   let inputs: Record<string, OutputSchema> | undefined;
 
@@ -296,13 +334,19 @@ export function parseWorkflow(file: string, content: string, files?: WorkflowFil
   }
 
   const defaultsPair = root.items.find((pair) => scalarString(pair.key) === 'defaults');
-  const defaults = defaultsPair ? parseDefaults(defaultsPair.value ?? defaultsPair.key, ctx) : undefined;
+  const defaults = defaultsPair ? parseDefaults(defaultsPair.value ?? defaultsPair.key, ctx, inputs) : undefined;
   const timeoutPair = root.items.find((pair) => scalarString(pair.key) === 'timeout');
   const timeout = timeoutPair ? parseTimeout(timeoutPair.value ?? timeoutPair.key, 'timeout', ctx) : undefined;
   const budgetPair = root.items.find((pair) => scalarString(pair.key) === 'budget');
   const budget = budgetPair ? parseBudget(budgetPair.value ?? budgetPair.key, 'budget', ctx) : undefined;
   const setupPair = root.items.find((pair) => scalarString(pair.key) === 'setup');
   const setup = setupPair ? parseSetup(setupPair.value ?? setupPair.key, ctx) : undefined;
+  const workspaceNode = valueNode(root, 'workspace');
+  const workspace = workspaceNode && scalarString(workspaceNode) === 'new' ? 'new' : undefined;
+
+  if (workspaceNode && !workspace) {
+    diagnostics.push({ ...locate(file, lineCounter, workspaceNode, 'workspace', 'workspace in a workflow header must be new, so its steps work in one copy; set workspace on a step for any other mode'), code: 'bad_workspace' });
+  }
 
   // A malformed inputs header is already reported; checking reads against it would only add noise.
   const readInputs = inputsPair && !inputs ? undefined : inputs ?? {};
@@ -320,7 +364,7 @@ export function parseWorkflow(file: string, content: string, files?: WorkflowFil
 
   if (diagnostics.length === 0) withheldEnvRequired(root, { defaults, steps }, '', {}, ctx, { says: '', runs: [] });
 
-  if (diagnostics.length === 0) diagnostics.push(...roleDiagnostics(root, { defaults, steps }, ctx));
+  if (diagnostics.length === 0) diagnostics.push(...roleDiagnostics(root, { defaults, workspace, steps }, ctx));
 
   if (diagnostics.length > 0 || !name || !description) return { ok: false, diagnostics };
   const header: Omit<WorkflowDefinition, 'schemaVersion' | 'name' | 'description' | 'steps' | 'finally'> = {};
@@ -328,6 +372,8 @@ export function parseWorkflow(file: string, content: string, files?: WorkflowFil
   if (invoke) header.invoke = invoke;
 
   if (alias) header.alias = alias;
+
+  if (isPrivate) header.private = true;
 
   if (inputs) header.inputs = inputs;
 
@@ -344,6 +390,8 @@ export function parseWorkflow(file: string, content: string, files?: WorkflowFil
   if (budget) header.budget = budget;
 
   if (setup) header.setup = setup;
+
+  if (workspace) header.workspace = workspace;
   const definition: WorkflowDefinition = { schemaVersion: 'v1alpha1', name, description, ...header, steps };
 
   if (finallySteps) definition.finally = finallySteps;
@@ -503,6 +551,12 @@ function parseBody(
       const prompt = scalarString(promptPair?.value);
       const promptFilePair = item.items.find((pair) => scalarString(pair.key) === 'prompt_file');
       const promptFile = scalarString(promptFilePair?.value);
+      const answerPair = item.items.find((pair) => scalarString(pair.key) === 'answer');
+      const answer = scalarString(answerPair?.value);
+      const answerFilePair = item.items.find((pair) => scalarString(pair.key) === 'answer_file');
+      const answerFile = scalarString(answerFilePair?.value);
+      // A step that answers its prompt with text: from `answer`, or from the file `answer_file` names.
+      const answerStep = answerPair ?? answerFilePair;
       const workflowPair = item.items.find((pair) => scalarString(pair.key) === 'workflow');
       const workflow = scalarString(workflowPair?.value)?.trim();
       const forEachPair = item.items.find((pair) => scalarString(pair.key) === 'for_each');
@@ -542,6 +596,13 @@ function parseBody(
         diagnostics.push(locate(file, lineCounter, interactivePair.value, `${field}.interactive`, 'interactive must be a boolean'));
       } else if (interactive && !promptPair && !promptFilePair) {
         diagnostics.push(locate(file, lineCounter, interactivePair?.value, `${field}.interactive`, 'interactive needs a prompt or prompt_file: a person works in the tool on that prompt'));
+      }
+
+      const continuePair = item.items.find((pair) => scalarString(pair.key) === 'continue_on_failure');
+      const continueOnFailure = continuePair ? scalarOf(continuePair.value, z.boolean()) : undefined;
+
+      if (continuePair && continueOnFailure === undefined) {
+        diagnostics.push(locate(file, lineCounter, continuePair.value ?? continuePair.key, `${field}.continue_on_failure`, `${stepLabel} continue_on_failure must be true or false`));
       }
 
       const actions = ACTION_KEYS.map((key) => item.items.find((pair) => scalarString(pair.key) === key)).filter(Boolean);
@@ -588,12 +649,39 @@ function parseBody(
         diagnostics.push(locate(file, lineCounter, promptPair.value ?? promptPair.key ?? item, `${field}.prompt`, 'prompt must be a non-empty string'));
       }
 
-      if (promptFilePair) {
-        if (!isPromptFilePath(promptFile)) {
-          diagnostics.push(locate(file, lineCounter, promptFilePair.value ?? promptFilePair.key ?? item, `${field}.prompt_file`, 'prompt_file must be a relative path under prompts/'));
-        } else if (isYamlNode(promptFilePair.value)) {
-          const promptFileLocate = locate(file, lineCounter, promptFilePair.value, `${field}.prompt_file`, '');
-          promptFileLocations[field] = { line: promptFileLocate.line, column: promptFileLocate.column };
+      if (answerStep) {
+        if (answerPair && (answer === undefined || answer.trim() === '')) {
+          diagnostics.push(locate(file, lineCounter, answerPair.value ?? answerPair.key ?? item, `${field}.answer`, 'answer must be a non-empty string'));
+        }
+
+        for (const pair of item.items) {
+          const key = scalarString(pair.key);
+
+          if (key !== undefined && STEP_KEYS.has(key) && !ANSWER_STEP_KEYS.has(key) && !ACTION_KEYS.includes(key)) {
+            diagnostics.push(locate(file, lineCounter, pair.key, `${field}.${key}`, `${stepLabel} answer takes no ${key}: the member's AI tool answers its prompt with text, in the checkout read-only`));
+          }
+        }
+
+        const outputValue = item.items.find((pair) => scalarString(pair.key) === 'output')?.value;
+
+        if (!isMap(outputValue)) {
+          diagnostics.push(locate(file, lineCounter, outputValue ?? answerStep.key ?? item, `${field}.output`, `${stepLabel} answer needs output: { text: string } to take the reply as text, or the fields of the JSON object the reply holds`));
+        }
+      }
+
+      // Inside a workflow folder, a file is one of the folder's own; outside, one under prompts/.
+      const inFolder = workflowFolderName(file) !== undefined;
+
+      for (const [key, pair, value] of [['prompt_file', promptFilePair, promptFile], ['answer_file', answerFilePair, answerFile]] as const) {
+        if (!pair) continue;
+
+        if (inFolder && !isFolderFilePath(value)) {
+          diagnostics.push(locate(file, lineCounter, pair.value ?? pair.key ?? item, `${field}.${key}`, `${key} must be a relative path inside the workflow folder, without ..`));
+        } else if (!inFolder && !isPromptFilePath(value)) {
+          diagnostics.push(locate(file, lineCounter, pair.value ?? pair.key ?? item, `${field}.${key}`, `${key} must be a relative path under prompts/`));
+        } else if (isYamlNode(pair.value)) {
+          const located = locate(file, lineCounter, pair.value, `${field}.${key}`, '');
+          promptFileLocations[field] = { line: located.line, column: located.column };
         }
       }
 
@@ -669,6 +757,14 @@ function parseBody(
 
       const envPair = item.items.find((pair) => scalarString(pair.key) === 'env');
       const env = envPair ? parseEnv(envPair.value ?? envPair.key, `${field}.env`, stepLabel, ctx) : undefined;
+      const writesPair = item.items.find((pair) => scalarString(pair.key) === 'writes');
+      const writes = writesPair && commandPair ? parseWrites(writesPair.value ?? writesPair.key, `${field}.writes`, stepLabel, ctx) : undefined;
+
+      // A step with no action already reports every key it may not carry.
+      if (writesPair && !commandPair && actions.length > 0) {
+        diagnostics.push(locate(file, lineCounter, writesPair.key, `${field}.writes`, `${stepLabel} writes is only allowed on a command step`));
+      }
+
       const withPair = item.items.find((pair) => scalarString(pair.key) === 'with');
       let withValues: WorkflowStep['with'];
 
@@ -713,9 +809,63 @@ function parseBody(
         }));
       }
 
-      const templates = templatedTexts({ prompt, env, with: withValues, hitl }).map(({ what, text }) => {
+      const workspacePair = item.items.find((pair) => scalarString(pair.key) === 'workspace');
+      const workspace = parseStepWorkspace(workspacePair?.value);
+
+      if (workspacePair && !workspace) {
+        diagnostics.push({
+          ...locate(file, lineCounter, workspacePair.value ?? workspacePair.key ?? item, `${field}.workspace`, `${stepLabel} workspace must be read-only, new, continue, { team: { branch? } }, { confined: <dir> }, or { clone: { commit, repo?, team } } with a full commit and team { treatment: none } or { revision, selection, treatment }`),
+          code: 'bad_workspace',
+        });
+      }
+
+      if (workspace === 'read-only' && workflow && TOKEN.test(workflow) && files && !files.cycle(workflow) && files.runnable(workflow)?.workspace === 'new') {
+        diagnostics.push({
+          ...locate(file, lineCounter, workspacePair?.value ?? item, `${field}.workspace`, `${stepLabel} has workspace: read-only but runs workflow "${workflow}", whose header says workspace: new, so its steps work in a copy; remove workspace from ${stepLabel} so it opens or continues one`),
+          code: 'bad_workspace',
+        });
+      }
+
+      const confined = workspace instanceof Object && 'confined' in workspace;
+
+      if (answerStep && workspace !== undefined && workspace !== 'new' && !confined) {
+        diagnostics.push({
+          ...locate(file, lineCounter, workspacePair?.value ?? item, `${field}.workspace`, `${stepLabel} answer takes workspace only as new: a worktree of its own, which it reads and leaves as it found it`),
+          code: 'bad_workspace',
+        });
+      }
+
+      if (workspacePair && confined) {
+        const refuse = (node: Node | null | undefined, where: string, message: string): void => {
+          diagnostics.push({ ...locate(file, lineCounter, node ?? item, where, `${stepLabel} workspace confined ${message}`), code: 'bad_workspace' });
+        };
+
+        if (!promptPair && !promptFilePair) refuse(workspacePair.value ?? workspacePair.key, `${field}.workspace`, 'is only allowed on a prompt or prompt_file step');
+        else {
+          for (const pair of item.items) {
+            const key = scalarString(pair.key);
+
+            if (key !== undefined && STEP_KEYS.has(key) && !CONFINED_STEP_KEYS.has(key)) refuse(pair.key, `${field}.${key}`, `runs one prompt that reads only its directory, so it takes no ${key}`);
+          }
+
+          if (requires?.env !== undefined && requires.env.length > 0) {
+            refuse(valueNode(requiresPair?.value, 'env') ?? requiresPair?.key, `${field}.requires.env`, 'takes no requires.env: a confined prompt gets no team env or secrets');
+          }
+        }
+      }
+
+      // A model or a confined directory on another step is already reported, so its template is not checked.
+      const promptModel = commandPair || workflowPair ? undefined : model;
+      const promptWorkspace = confined && (promptPair || promptFilePair) ? workspace : undefined;
+
+      const forEach = forEachPair ? parseForEach(forEachPair.value ?? forEachPair.key, `${field}.for_each`, stepLabel, ctx) : undefined;
+
+      const templates = templatedTexts({ prompt, answer, env, with: withValues, hitl, model: promptModel, workspace: promptWorkspace, writes, forEach }).map(({ what, text }) => {
         const name = what.slice(what.indexOf('.') + 1);
-        const node = what === 'approve.message' ? valueNode(approvePair?.value, 'message') ?? approvePair?.value : what === 'choose.message' ? valueNode(choosePair?.value, 'message') : what === 'prompt' ? promptPair?.value : valueNode(what.startsWith('with.') ? withPair?.value : envPair?.value, name);
+
+        const node = what === 'approve.message' ? valueNode(approvePair?.value, 'message') ?? approvePair?.value : what === 'choose.message' ? valueNode(choosePair?.value, 'message') : what === 'prompt' ? promptPair?.value : what === 'answer' ? answerPair?.value : what === 'model' ? modelPair?.value
+          : what === 'workspace.confined' ? valueNode(workspacePair?.value, 'confined') : what.startsWith('writes[') ? writesNode(writesPair?.value, what)
+            : what === 'for_each.max_parallel' ? valueNode(forEachPair?.value, 'max_parallel') : valueNode(what.startsWith('with.') ? withPair?.value : envPair?.value, name);
 
         return { what, field: `${field}.${what}`, node, text };
       });
@@ -729,6 +879,30 @@ function parseBody(
               ...locate(file, lineCounter, template.node, template.field, `${stepLabel} ${template.what} template ${problem.source}: ${problem.message}`),
               code: 'bad_template',
             });
+          }
+        }
+
+        if (parsed.ok && template.what === 'model') {
+          for (const problem of modelTemplateErrors(template.text, parsed.template)) {
+            diagnostics.push({ ...locate(file, lineCounter, template.node, template.field, `${stepLabel} model template ${problem.source}: ${problem.message}`), code: 'bad_template' });
+          }
+        }
+
+        if (parsed.ok && template.what.startsWith('writes[')) {
+          for (const problem of writesTemplateErrors(parsed.template)) {
+            diagnostics.push({ ...locate(file, lineCounter, template.node, template.field, `${stepLabel} writes template ${problem.source}: ${problem.message}`), code: 'bad_template' });
+          }
+        }
+
+        if (parsed.ok && template.what === 'for_each.max_parallel') {
+          for (const problem of maxParallelTemplateErrors(template.text, parsed.template, inputs)) {
+            diagnostics.push({ ...locate(file, lineCounter, template.node, template.field, `${stepLabel} for_each.max_parallel template ${problem.source}: ${problem.message}`), code: 'bad_template' });
+          }
+        }
+
+        if (parsed.ok && template.what === 'workspace.confined') {
+          for (const problem of confinedTemplateErrors(parsed.template)) {
+            diagnostics.push({ ...locate(file, lineCounter, template.node, template.field, `${stepLabel} workspace.confined template ${problem.source}: ${problem.message}`), code: 'bad_template' });
           }
         }
 
@@ -775,8 +949,6 @@ function parseBody(
         else if (!parsed.ok) reject(`does not parse at column ${parsed.column}: ${parsed.message}`);
       }
 
-      const forEach = forEachPair ? parseForEach(forEachPair.value ?? forEachPair.key, `${field}.for_each`, stepLabel, ctx) : undefined;
-
       if (inGraph) {
         const nodes: Record<StepExpression['what'], Node | null | undefined> = {
           if: ifPair?.value,
@@ -811,16 +983,6 @@ function parseBody(
         diagnostics.push(locate(file, lineCounter, outputPair.key ?? item, `${field}.output`, 'output must be a shorthand type'));
       }
 
-      const workspacePair = item.items.find((pair) => scalarString(pair.key) === 'workspace');
-      const workspace = parseStepWorkspace(workspacePair?.value);
-
-      if (workspacePair && !workspace) {
-        diagnostics.push({
-          ...locate(file, lineCounter, workspacePair.value ?? workspacePair.key ?? item, `${field}.workspace`, `${stepLabel} workspace must be read-only, new, continue, { team: { branch? } }, or { clone: { commit, repo?, team } } with a full commit and team { treatment: none } or { revision, selection, treatment }`),
-          code: 'bad_workspace',
-        });
-      }
-
       const rolePair = item.items.find((pair) => scalarString(pair.key) === 'role');
       const role = scalarString(rolePair?.value)?.trim();
       // A role is the knowledge of the copy a step works in, which the step that opens the copy resolves, and a
@@ -835,7 +997,7 @@ function parseBody(
           ? `${stepLabel} role must be the id of a role in manifest/roles.yaml, such as review, or a template that reads only its item, such as {{ item.role }}`
           : `${stepLabel} role must be the id of a role in manifest/roles.yaml, such as review`
           : workspace instanceof Object ? 'team' in workspace ? `${stepLabel} has role ${role} but runs in the team workspace, which takes no role's knowledge; remove role`
-            : !('revision' in workspace.clone.team) ? `${stepLabel} has role ${role} but its clone installs no team (team: { treatment: none }); give the clone a team revision and selection, or remove role` : undefined
+            : 'clone' in workspace && !('revision' in workspace.clone.team) ? `${stepLabel} has role ${role} but its clone installs no team (team: { treatment: none }); give the clone a team revision and selection, or remove role` : undefined
             : commandPair !== undefined && !runsPrompt ? `${stepLabel} has role ${role}, but a command step launches no agent to take the role's knowledge; set role on the prompt step that opens or continues the copy`
               : undefined;
 
@@ -854,8 +1016,8 @@ function parseBody(
         const problem = workflowPair || forEachPair ? `${stepLabel} workspace team is only allowed on a command or prompt step that runs once: each step in the team workspace clones the team repo again`
           : scorersPair ? `${stepLabel} workspace team is not allowed with scorers: the team clone is gone once the step reports, so a scorer could not read what it changed`
             : branch && !branch.ok ? `${stepLabel} workspace team branch template ${branch.errors[0]?.source}: ${branch.errors[0]?.message}`
-              : branch?.ok && !templateExpressions(branch.template).every((read) => read.kind === 'path' && read.path.root === 'inputs')
-                ? `${stepLabel} workspace team branch may read only {{ inputs.<name> }}, so every run with the same inputs goes on with the same branch`
+              : branch?.ok && !templateExpressions(branch.template).every((read) => read.kind === 'path' && (read.path.root === 'inputs' || (read.path.root === 'steps' && read.path.field === 'outputs')))
+                ? `${stepLabel} workspace team branch may read only inputs and the outputs of steps the step needs, so every run that drafts the same thing goes on with the same branch`
                 : undefined;
 
         if (problem) diagnostics.push({ ...locate(file, lineCounter, node, `${field}.workspace`, problem), code: 'bad_workspace' });
@@ -868,7 +1030,8 @@ function parseBody(
 
       // Only what no enclosing step can change is checked per file. A prompt without workspace may continue the copy of
       // the step that runs its workflow, so workflow start checks it on the whole tree.
-      const undeliverable = deliver !== 'pr' ? `${stepLabel} deliver must be pr; TeamAI opens a pull request and never merges`
+      const undeliverable = deliver === 'publish' ? publishProblem(stepLabel, team)
+        : deliver !== 'pr' ? `${stepLabel} deliver must be pr or publish; TeamAI opens a pull request, or publishes to a teamai data branch, and never merges`
         : workspace === 'read-only' ? `${stepLabel} has deliver: pr but runs read-only; set workspace: new so it has a branch to deliver`
           : commandPair && workspace === undefined ? `${stepLabel} has deliver: pr but runs read-only, as a command without workspace does; set workspace: new so it has a branch to deliver`
             : undefined;
@@ -924,9 +1087,15 @@ function parseBody(
 
         if (env) step.env = env;
 
+        if (writes) step.writes = writes;
+
         if (prompt) step.prompt = prompt;
 
         if (promptFile) step.promptFile = promptFile;
+
+        if (answer) step.answer = answer;
+
+        if (answerFile) step.answerFile = answerFile;
 
         if (inline) step.workflow = inline.workflow;
 
@@ -966,11 +1135,13 @@ function parseBody(
 
         if (forEach) step.forEach = forEach;
 
+        if (continueOnFailure) step.continueOnFailure = true;
+
         if (workspace) step.workspace = workspace;
 
         if (role) step.role = role;
 
-        if (deliver === 'pr') step.deliver = deliver;
+        if (deliver === 'pr' || deliver === 'publish') step.deliver = deliver;
 
         if (session) step.session = session;
         steps.push(step);
@@ -1198,6 +1369,19 @@ interface Reference {
   with?: { node: Node; keys: Array<{ name: string; node: Node }> };
 }
 
+/** `schema` as an `inputs:` entry writes it, so a missing input's diagnostic shows the values to pass. */
+function declaredType(schema: OutputSchema): string {
+  if (schema.type === 'enum') return schema.values.join(' | ');
+
+  if (schema.type === 'array') return `[${declaredType(schema.items)}]`;
+
+  if (schema.type === 'object') return `{ ${Object.entries(schema.fields).map(([field, type]) => `${field}: ${declaredType(type)}`).join(', ')} }`;
+  // A new type that is not one of these fails to compile here until it is written out above.
+  const scalar: 'string' | 'number' | 'boolean' | 'json' | 'workflow' = schema.type;
+
+  return scalar;
+}
+
 /** Diagnostics for a step that runs a workflow file, checked against the version that step would run. */
 function referenceDiagnostics({ file, lineCounter }: ParseContext, files: WorkflowFiles, reference: Reference): WorkflowDiagnostic[] {
   const { label, field, workflow, node } = reference;
@@ -1208,7 +1392,7 @@ function referenceDiagnostics({ file, lineCounter }: ParseContext, files: Workfl
 
   if (!child) {
     return [locate(file, lineCounter, node, `${field}.workflow`,
-      `${label} runs workflow "${workflow}", which has no runnable version; fix or add workflows/${workflow}.yaml`)];
+      `${label} runs workflow "${workflow}", which has no runnable version; fix or add workflows/${workflow}.yaml or workflows/${workflow}/WORKFLOW.yaml`)];
   }
 
   if (child.finally) {
@@ -1219,10 +1403,11 @@ function referenceDiagnostics({ file, lineCounter }: ParseContext, files: Workfl
   if (!reference.with) return [];
   const inputs = child.inputs ?? {};
   const passed = new Set(reference.with.keys.map((key) => key.name));
+  const defaulted = child.defaults?.inputs ?? {};
 
   return [
-    ...Object.keys(inputs).filter((name) => !passed.has(name)).map((name) => locate(file, lineCounter, reference.with?.node, `${field}.with`,
-      `${label} with does not pass input "${name}", which workflow "${workflow}" declares`)),
+    ...Object.entries(inputs).filter(([name]) => !passed.has(name) && !Object.hasOwn(defaulted, name)).map(([name, type]) => locate(file, lineCounter, reference.with?.node, `${field}.with`,
+      `${label} with does not pass input "${name}", which workflow "${workflow}" declares as ${declaredType(type)}`)),
     ...reference.with.keys.filter((key) => !Object.hasOwn(inputs, key.name)).map((key) => locate(file, lineCounter, key.node, `${field}.with.${key.name}`,
       `${label} with.${key.name} is not an input workflow "${workflow}" declares`)),
   ];
@@ -1335,7 +1520,12 @@ function parseForEach(node: Node | null | undefined, field: string, label: strin
   const items = scalarText(itemsNode);
   const parsed = items === undefined ? undefined : parseExpression(items);
 
-  if (!parsed) {
+  if (!parsed && isSeq(itemsNode)) {
+    // An expression has no list literal, so a list written in place goes in an input.
+    reject(itemsNode, map ? `${field}.items` : field, map
+      ? `${label} for_each.items is a YAML list, and it takes an expression that gives the list. Declare the list as an input, give it its value in defaults.inputs, and write items: inputs.<name>`
+      : `${label} for_each is a YAML list, and it takes an expression that gives the list, or a map of items and max_parallel. Declare the list as an input, give it its value in defaults.inputs, and write for_each: inputs.<name>`);
+  } else if (!parsed) {
     reject(itemsNode ?? node, map ? `${field}.items` : field,
       map ? `${label} for_each.items must be an expression` : `${label} for_each must be an expression, or a map of items and max_parallel`);
   } else if (!parsed.ok) {
@@ -1344,8 +1534,10 @@ function parseForEach(node: Node | null | undefined, field: string, label: strin
 
   const maxNode = map ? valueNode(map, 'max_parallel') : undefined;
   const max = scalarOf(maxNode, z.number());
+  // A template is checked with the step's other templates.
+  const template = max === undefined ? scalarOf(maxNode, z.string()) : undefined;
 
-  if (maxNode && (max === undefined || !Number.isInteger(max) || max < 1)) {
+  if (maxNode && template === undefined && (max === undefined || !Number.isInteger(max) || max < 1)) {
     reject(maxNode, `${field}.max_parallel`, `${label} for_each.max_parallel must be a whole number from 1`);
   }
 
@@ -1353,6 +1545,7 @@ function parseForEach(node: Node | null | undefined, field: string, label: strin
   const forEach: ForEach = { items };
 
   if (maxNode && max !== undefined) forEach.maxParallel = max;
+  else if (maxNode && template !== undefined) forEach.maxParallel = { template };
 
   return forEach;
 }
@@ -1373,10 +1566,15 @@ function parseModel(node: Node | null | undefined, field: string, ctx: ParseCont
 }
 
 /**
- * A step's `model`: an alias or a model name, as `parseModel` reads it, or the exact model, `{ name, effort? }`, which
- * the lease carries as written and no driver resolves through models/aliases.yaml.
+ * A step's `model`: an alias or a model name, as `parseModel` reads it, a template the lease renders to one, which the
+ * step's other templates check, or the exact model, `{ name, effort? }`, which the lease carries as written and no
+ * driver resolves through models/aliases.yaml.
  */
 function parseStepModel(node: Node | null | undefined, field: string, ctx: ParseContext): string | StepModel | undefined {
+  const text = scalarString(node);
+
+  if (text?.includes('{{')) return text;
+
   if (!isMap(node)) return parseModel(node, field, ctx);
   const name = scalarString(valueNode(node, 'name'));
   const effortNode = valueNode(node, 'effort');
@@ -1419,7 +1617,35 @@ function parseDefaultRole(node: Node | undefined, ctx: ParseContext): string | u
   return undefined;
 }
 
-function parseDefaults(node: Node | null | undefined, ctx: ParseContext): WorkflowDefaults | undefined {
+/** `defaults.inputs`: a value of each input it names, which must be one `inputs` declares and fit its type. */
+function parseDefaultInputs(node: Node | undefined, ctx: ParseContext, declared: Record<string, OutputSchema> | undefined): Record<string, JsonValue> | undefined {
+  const { file, lineCounter, diagnostics } = ctx;
+
+  if (!isMap(node)) {
+    diagnostics.push(locate(file, lineCounter, node, 'defaults.inputs', 'defaults.inputs must map input names to their values'));
+
+    return undefined;
+  }
+
+  const values: Record<string, JsonValue> = {};
+
+  for (const pair of node.items) {
+    const keyNode = isYamlNode(pair.key) ? pair.key : undefined;
+    const name = scalarString(keyNode) ?? '';
+    const field = `defaults.inputs.${name}`;
+    const valueAt = isYamlNode(pair.value) ? pair.value : undefined;
+    const type = declared?.[name];
+    const value = JsonValueSchema.safeParse(valueAt?.toJSON());
+    const problem = !type ? `${field} is not an input this workflow declares in inputs` : value.success ? outputMismatch(type, value.data, field) : `${field} must be a value`;
+
+    if (problem !== null) diagnostics.push(locate(file, lineCounter, valueAt ?? keyNode ?? node, field, problem));
+    else if (value.success) values[name] = value.data;
+  }
+
+  return values;
+}
+
+function parseDefaults(node: Node | null | undefined, ctx: ParseContext, declared: Record<string, OutputSchema> | undefined): WorkflowDefaults | undefined {
   const { file, lineCounter, diagnostics } = ctx;
 
   if (!isMap(node)) {
@@ -1432,19 +1658,21 @@ function parseDefaults(node: Node | null | undefined, ctx: ParseContext): Workfl
   let scorers: { batch: boolean } | undefined;
   let requires: Requirements | undefined;
   let role: string | undefined;
+  let inputs: Record<string, JsonValue> | undefined;
 
   for (const pair of node.items) {
     const keyNode = isYamlNode(pair.key) ? pair.key : undefined;
     const key = scalarString(keyNode);
 
     if (key === 'model') model = parseModel(valueNode(node, 'model'), 'defaults.model', ctx);
+    else if (key === 'inputs') inputs = parseDefaultInputs(valueNode(node, 'inputs'), ctx, declared);
     else if (key === 'role') role = parseDefaultRole(valueNode(node, 'role'), ctx);
     else if (key === 'scorers') scorers = parseDefaultScorers(valueNode(node, 'scorers'), ctx);
     else if (key === 'requires') requires = parseRequires(valueNode(node, 'requires'), 'defaults.requires', ctx);
     else diagnostics.push(unknownKey(file, lineCounter, keyNode ?? node, `defaults.${key ?? 'key'}`, key ?? 'key'));
   }
 
-  if (model === undefined && scorers === undefined && requires === undefined && role === undefined) return undefined;
+  if (model === undefined && scorers === undefined && requires === undefined && role === undefined && inputs === undefined) return undefined;
   const defaults: WorkflowDefaults = {};
 
   if (model !== undefined) defaults.model = model;
@@ -1454,6 +1682,8 @@ function parseDefaults(node: Node | null | undefined, ctx: ParseContext): Workfl
   if (requires) defaults.requires = requires;
 
   if (role !== undefined) defaults.role = role;
+
+  if (inputs) defaults.inputs = inputs;
 
   return defaults;
 }
@@ -1490,12 +1720,13 @@ function parseDefaultScorers(node: Node | undefined, ctx: ParseContext): { batch
   return batch === undefined ? undefined : { batch };
 }
 
-/** A step's `scorers`: a list of names, or `{ names, batch, sampling }`. */
+/** A step's `scorers`: a list of names, or `{ names, batch, sampling, start }`. */
 function parseScorers(node: Node | null | undefined, field: string, ctx: ParseContext): StepScorers | undefined {
   const { file, lineCounter, diagnostics } = ctx;
   let list: Node | null | undefined = node;
   let batch: boolean | undefined;
   let sampling: 'all' | undefined;
+  let start: StepScorers['start'];
 
   if (isMap(node)) {
     list = undefined;
@@ -1507,6 +1738,7 @@ function parseScorers(node: Node | null | undefined, field: string, ctx: ParseCo
       if (key === 'names') list = valueNode(node, 'names');
       else if (key === 'batch') batch = parseBatch(valueNode(node, 'batch'), `${field}.batch`, ctx);
       else if (key === 'sampling') sampling = parseSampling(valueNode(node, 'sampling'), `${field}.sampling`, ctx);
+      else if (key === 'start') start = parseScoringStart(valueNode(node, 'start'), `${field}.start`, ctx);
       else diagnostics.push(unknownKey(file, lineCounter, keyNode ?? node, `${field}.${key ?? 'key'}`, key ?? 'key'));
     }
   }
@@ -1537,7 +1769,17 @@ function parseScorers(node: Node | null | undefined, field: string, ctx: ParseCo
 
   if (sampling) scorers.sampling = sampling;
 
+  if (start) scorers.start = start;
+
   return scorers;
+}
+
+function parseScoringStart(node: Node | undefined, field: string, ctx: ParseContext): StepScorers['start'] {
+  const start = isScalar(node) ? SCORING_STARTS.find((value) => value === node.value) : undefined;
+
+  if (start === undefined) ctx.diagnostics.push(locate(ctx.file, ctx.lineCounter, node, field, 'start must be auto, where teamai starts the scoring of each pass, or workflow, where the workflow\'s own steps score them'));
+
+  return start;
 }
 
 function parseSampling(node: Node | undefined, field: string, ctx: ParseContext): 'all' | undefined {
@@ -1636,16 +1878,32 @@ function withheldKeys(requires: InEffect, env: readonly string[] = []): string[]
   return requires.floor?.isolation === 'sandbox' ? env.filter((key) => sameEnvName(SANDBOX_WITHHELD_ENV, key) !== undefined) : [];
 }
 
+/**
+ * Why `deliver: publish` cannot publish from a step in `team`, its team workspace, or undefined when it can: it publishes
+ * only to a teamai data branch, named as written, so pull knows where every run of it publishes.
+ */
+function publishProblem(stepLabel: string, team: TeamPlace | undefined): string | undefined {
+  const notData = 'is not a teamai data branch; publish to teamai-reports or teamai-learnings';
+
+  if (team === undefined) return `${stepLabel} has deliver: publish but runs in no team workspace; give it workspace: { team: { branch: teamai-reports } }`;
+
+  if (team.branch === undefined) return `${stepLabel} has deliver: publish to the run's own team branch, which ${notData}`;
+
+  return isDataBranch(team.branch) ? undefined : `${stepLabel} has deliver: publish to team branch ${team.branch}, which ${notData}`;
+}
+
 const TeamWorkspaceSchema = z.object({ team: z.object({ branch: z.string().min(1).optional() }).strict() }).strict();
 
-/** A step's `workspace`: `read-only`, `new`, `continue`, `{ team: … }` or `{ clone: … }`; undefined when it is none of them. */
+const ConfinedWorkspaceSchema = z.object({ confined: z.string().trim().min(1) }).strict();
+
+/** A step's `workspace`: `read-only`, `new`, `continue`, `{ team: … }`, `{ confined: … }` or `{ clone: … }`; undefined when it is none of them. */
 function parseStepWorkspace(node: Node | null | undefined): StepWorkspace | undefined {
   const text = scalarString(node)?.trim();
 
   if (text === 'read-only' || text === 'new' || text === 'continue') return text;
 
   if (!isMap(node)) return undefined;
-  const parsed = z.union([z.object({ clone: ClonePlaceSchema }).strict(), TeamWorkspaceSchema]).safeParse(node.toJSON());
+  const parsed = z.union([z.object({ clone: ClonePlaceSchema }).strict(), TeamWorkspaceSchema, ConfinedWorkspaceSchema]).safeParse(node.toJSON());
 
   if (!parsed.success) return undefined;
 
@@ -1694,20 +1952,12 @@ function parseSetup(node: Node | null | undefined, ctx: ParseContext): Setup | u
   return parsed.success && diagnostics.length === before ? parsed.data : undefined;
 }
 
-/** A positive whole number of `ms`, `s`, `m`, or `h`, such as `30s` or `2h`, read as milliseconds; undefined otherwise. */
-export function durationMs(text: string): number | undefined {
-  const [, amount = '', unit = ''] = DURATION.exec(text.trim()) ?? [];
-  const ms = Number(amount) * (DURATION_UNITS.get(unit) ?? 0);
-
-  return ms > 0 && Number.isSafeInteger(ms) ? ms : undefined;
-}
-
 /** A `timeout`, read with durationMs. */
 function parseTimeout(node: Node | null | undefined, field: string, ctx: ParseContext): number | undefined {
   const ms = durationMs(scalarString(node) ?? '');
 
   if (ms !== undefined) return ms;
-  ctx.diagnostics.push(locate(ctx.file, ctx.lineCounter, node, field, `${field} must be a positive duration, such as 500ms, 30s, 10m, or 2h`));
+  ctx.diagnostics.push(locate(ctx.file, ctx.lineCounter, node, field, `${field} must be a positive duration, such as 500ms, 30s, 10m, 2h, or 14d`));
 
   return undefined;
 }
@@ -1779,6 +2029,36 @@ function parseBudget(node: Node | null | undefined, field: string, ctx: ParseCon
 }
 
 /** `env` maps variable names to text. A YAML number or boolean is read as its text. */
+/** The paths a command step's `writes` lists, each relative to the checkout and inside it, or undefined when it lists none. */
+function parseWrites(node: Node | null | undefined, field: string, label: string, ctx: ParseContext): string[] | undefined {
+  const { file, lineCounter, diagnostics } = ctx;
+
+  if (!isSeq(node) || node.items.length === 0) {
+    diagnostics.push(locate(file, lineCounter, node, field, `${label} writes must be a list of paths, such as [docs/]`));
+
+    return undefined;
+  }
+
+  const paths = node.items.map((entry, index) => {
+    const written = scalarString(isYamlNode(entry) ? entry : undefined);
+
+    if (written === undefined || (!findTemplate(written, false) && !Writes.isCheckoutPath(written))) {
+      diagnostics.push(locate(file, lineCounter, isYamlNode(entry) ? entry : node, `${field}[${index}]`, `${label} writes must list paths relative to the checkout, such as docs/, none absolute and none leaving it; name a directory elsewhere with an input, such as "{{ inputs.dir }}"`));
+    }
+
+    return written ?? '';
+  });
+
+  return paths;
+}
+
+/** The node of `writes[<n>]` in the list `node`, as `what` names it. */
+function writesNode(node: Node | null | undefined, what: string): Node | undefined {
+  const entry = isSeq(node) ? node.items[Number(what.slice('writes['.length, -1))] : undefined;
+
+  return isYamlNode(entry) ? entry : undefined;
+}
+
 function parseEnv(node: Node | null | undefined, field: string, label: string, ctx: ParseContext): Record<string, string> | undefined {
   const { file, lineCounter, diagnostics } = ctx;
 
@@ -1912,7 +2192,7 @@ function outputDiagnostics(
     }
 
     const step = steps.find((candidate) => candidate.id === path.step);
-    const unavailable = step && unavailableField(path, !!step.forEach, step.hitl?.options);
+    const unavailable = step && unavailableField(path, !!step.forEach, step.hitl?.options, step.deliver === 'pr');
 
     if (unavailable) {
       diagnostics.push(at(unavailable));
@@ -2002,7 +2282,7 @@ function withReadProblems(label: string, what: string, template: Template, decla
 }
 
 /**
- * Diagnostics for the templates in the text a step's `prompt_file` resolved to, placed at its `prompt_file` field.
+ * Diagnostics for the templates in the text a step's `prompt_file` or `answer_file` resolved to, placed at that field.
  * `trail` is the step's index in each workflow on the way to it: `[2, 0]` is the first step of the inline workflow of step 2.
  */
 export function promptFileDiagnostics(
@@ -2028,20 +2308,21 @@ export function promptFileDiagnostics(
   const step = levels[levels.length - 1]?.[trail[trail.length - 1] ?? -1];
 
   if (!step) return [];
-  const field = `${stepField(trail)}.prompt_file`;
+  const key = step.answerFile !== undefined ? 'answer_file' : 'prompt_file';
+  const field = `${stepField(trail)}.${key}`;
   const bindsItem = step.forEach !== undefined || runners.some((runner) => runner.forEach !== undefined);
   const parsed = parseTemplate(text, bindsItem);
 
   if (!parsed.ok) {
     return parsed.errors.map((problem): WorkflowDiagnostic => ({
-      file, ...at, field, message: `step "${step.id}" prompt_file template ${problem.source}: ${problem.message}`, code: 'bad_template',
+      file, ...at, field, message: `step "${step.id}" ${key} template ${problem.source}: ${problem.message}`, code: 'bad_template',
     }));
   }
 
-  const diagnostics: WorkflowDiagnostic[] = withReadProblems(`step "${step.id}"`, 'prompt_file', parsed.template, step.with)
+  const diagnostics: WorkflowDiagnostic[] = withReadProblems(`step "${step.id}"`, key, parsed.template, step.with)
     .map((message): WorkflowDiagnostic => ({ file, ...at, field, message, code: 'bad_template' }));
 
-  const promptSite: ReadSite = expressionSite(step.id, field, at, 'prompt_file', templateExpressions(parsed.template));
+  const promptSite: ReadSite = expressionSite(step.id, field, at, key, templateExpressions(parsed.template));
 
   if (step.forEach) promptSite.item = true;
   promptSite.code = 'bad_template';
@@ -2061,6 +2342,49 @@ export function promptFileDiagnostics(
   return diagnostics;
 }
 
+/**
+ * `definition` with each `prompt_file` and `answer_file`, inline workflows' included, read into the step's `prompt` or
+ * `answer` from the files of the workflow folder `folder.path` names; or the diagnostics naming a file the folder lacks
+ * or a template it holds that does not check.
+ */
+export function resolveFolderFiles(
+  file: string,
+  definition: WorkflowDefinition,
+  locations: Record<string, { line: number; column: number }>,
+  folder: { path: string; files: ReadonlyArray<Pick<WorkflowFolderFile, 'path' | 'content'>> },
+): { ok: true; definition: WorkflowDefinition } | { ok: false; diagnostics: WorkflowDiagnostic[] } {
+  const diagnostics: WorkflowDiagnostic[] = [];
+
+  const withTexts = (given: WorkflowStep[], trail: number[]): WorkflowStep[] => given.map((step, index) => {
+    const at = [...trail, index];
+    const child = stepWorkflow(step);
+
+    if (child?.kind === 'inline') return { ...step, workflow: { ...child.workflow, steps: withTexts(child.workflow.steps, at) } };
+    const written = step.promptFile ?? step.answerFile;
+
+    if (written === undefined) return step;
+    const key = step.promptFile !== undefined ? 'prompt_file' : 'answer_file';
+    const field = stepField(at);
+    const location = locations[field] ?? { line: 1, column: 1 };
+    const inside = written.split(/[\\/]/).filter((segment) => segment !== '' && segment !== '.').join('/');
+    const found = folder.files.find((candidate) => candidate.path === inside);
+
+    if (!found) {
+      diagnostics.push({ file, ...location, field: `${field}.${key}`, message: `${key} "${written}" is not a file of the workflow folder ${folder.path}` });
+
+      return step;
+    }
+
+    diagnostics.push(...promptFileDiagnostics(file, definition, at, found.content, location));
+
+    return key === 'prompt_file' ? { ...step, prompt: found.content } : { ...step, answer: found.content };
+  });
+
+  const steps = withTexts(definition.steps, []);
+
+  return diagnostics.length > 0 ? { ok: false, diagnostics } : { ok: true, definition: { ...definition, steps } };
+}
+
 /** The field of the step at `trail`, its index in each workflow on the way to it, such as `steps[2].workflow.steps[0]`. */
 export function stepField(trail: number[]): string {
   return trail.map((index) => `steps[${index}]`).join('.workflow.');
@@ -2068,6 +2392,14 @@ export function stepField(trail: number[]): string {
 
 function pathIsAbsolute(value: string): boolean {
   return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\');
+}
+
+/** A path of a file inside a workflow folder: relative, `/`-separated or not, without `..`. */
+function isFolderFilePath(value: string | undefined): value is string {
+  if (!value || value.trim() === '' || pathIsAbsolute(value)) return false;
+  const segments = value.split(/[\\/]/).filter((segment) => segment !== '' && segment !== '.');
+
+  return segments.length >= 1 && !segments.includes('..');
 }
 
 function isPromptFilePath(value: string | undefined): value is string {

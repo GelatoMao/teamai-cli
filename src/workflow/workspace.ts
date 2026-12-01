@@ -4,16 +4,17 @@
  */
 import { z } from 'zod';
 import { sameDriver } from '../driver-identity.js';
-import type { JsonValue } from '../types.js';
+import type { JsonValue } from '@teamai/shared/json';
 import { jsonType } from './expression.js';
 import { itemsAfter, itemsOf } from './fan-out.js';
-import { localId, statesIn, stepDefinitions, type Scope } from './scope.js';
+import { isUnder, passesWithin, runPasses, type RunPass } from './loop.js';
+import { contextOf, localId, statesIn, stepDefinitions, type Scope } from './scope.js';
 import { parseStepPath } from './step-path.js';
-import { renderValue, stepRoleSpec, type StepRoleSpec } from './template.js';
+import { renderLeaseText, renderValue, stepRoleSpec, type StepRoleSpec } from './template.js';
 import { passOf, type Delivery, type StepState } from './step-state.js';
 import { ClonePlaceSchema, type ClonePlace } from './clone.js';
-import { parseTemplate, renderText } from './template.js';
-import { isWorkflowFile, stepWorkflow, workflowRunBy, type DriverIdentity, type InlineWorkflow, type RunState, type TeamPlace, type WorkflowDefinition, type WorkflowFailure, type WorkflowStep, type WORKSPACE_MODES } from './types.js';
+import { isWorkflowFile, stepWorkflow, workflowRunBy, type DriverIdentity, type InlineWorkflow, type RunState, type TeamPlace, type WorkflowDefinition, type WorkflowFailure, type WorkflowStep } from './types.js';
+import type { WORKSPACE_MODES } from '@teamai/runtime-protocol';
 
 export type WorkspaceMode = typeof WORKSPACE_MODES[number];
 
@@ -61,9 +62,15 @@ const CopyContractOptions = [
 
 export const CopyContractSchema = z.discriminatedUnion('mode', CopyContractOptions) satisfies z.ZodType<CopyContract>;
 
-export const TeamContractSchema = z.object({ mode: z.literal('team'), branch: z.string().min(1) });
+/** `publish`: the step publishes what it stages to `branch`, a teamai data branch, as `deliver: publish` does. */
+export const TeamContractSchema = z.object({ mode: z.literal('team'), branch: z.string().min(1), publish: z.literal(true).optional() });
 
 export const WorkspaceContractSchema = z.discriminatedUnion('mode', [...CopyContractOptions, TeamContractSchema]) satisfies z.ZodType<WorkspaceContract>;
+
+/** Whether `contract` publishes what its step stages to a data branch, so it makes no copy a driver works in. */
+export function isPublishContract(contract: WorkspaceContract): boolean {
+  return contract.mode === 'team' && contract.publish === true;
+}
 
 export interface SessionRef {
   tool: string;
@@ -87,6 +94,11 @@ export interface WorkspacePlan {
   fail?: WorkflowFailure;
 }
 
+/** What every branch of run `runId` starts with: `teamai/<run>/`. */
+export function runBranchPrefix(runId: string): string {
+  return `teamai/${runId}/`;
+}
+
 /** A branch name that includes the run, the step path, and the pass, and is safe in a ref. */
 export function branchName(runId: string, stepPath: string, pass: number): string {
   const safe = parseStepPath(stepPath).map((segment) => {
@@ -97,15 +109,15 @@ export function branchName(runId: string, stepPath: string, pass: number): strin
     return segment.index === undefined ? id : `${id}-${segment.index}`;
   }).join('-') || 'step';
 
-  return `teamai/${runId}/${safe}/p${pass}`;
+  return `${runBranchPrefix(runId)}${safe}/p${pass}`;
 }
 
 /**
  * How a step runs. An explicit `workspace` wins. A command that omits it is read-only, even inside a copy, which it reads.
- * A prompt that omits it continues the nearest enclosing copy, or stays read-only. A `for_each` copy is `new`
- * per item, so siblings do not share a worktree.
+ * A prompt that omits it continues the nearest enclosing copy, or stays read-only. Inside a `for_each` item that copy
+ * is the item's own, so siblings do not share a worktree.
  */
-export function resolveMode(step: WorkflowStep, ancestors: WorkflowStep[]): WorkspaceMode {
+export function resolveMode(step: WorkflowStep, ancestors: readonly WorkflowStep[]): WorkspaceMode {
   switch (step.workspace) {
     case undefined:
       break;
@@ -114,17 +126,23 @@ export function resolveMode(step: WorkflowStep, ancestors: WorkflowStep[]): Work
     case 'continue':
       return step.workspace;
     default:
-      return 'clone' in step.workspace ? 'clone' : 'team';
+      if ('clone' in step.workspace) return 'clone';
+
+      // A step confined to a directory opens no copy and changes nothing.
+      return 'team' in step.workspace ? 'team' : 'read-only';
   }
 
   if (step.command !== undefined && step.prompt === undefined && step.promptFile === undefined) return 'read-only';
+
+  // An answer reads the checkout, without inheriting a surrounding copy.
+  if (step.answer !== undefined) return 'read-only';
 
   for (const ancestor of ancestors.toReversed()) {
     if (cloneOf(ancestor)) return 'continue';
 
     if (ancestor.workspace !== 'new' && ancestor.workspace !== 'continue') continue;
 
-    return ancestor.forEach ? 'new' : 'continue';
+    return 'continue';
   }
 
   return 'read-only';
@@ -155,6 +173,13 @@ export function contractClone(contract: WorkspaceContract | undefined): ClonePla
   return contract?.mode === 'new' || contract?.mode === 'continue' ? contract.clone : undefined;
 }
 
+/** The directory `step` is confined to, as written, or undefined when it is not confined to one. */
+export function confinedOf(step: WorkflowStep): string | undefined {
+  const place = placeOf(step);
+
+  return place && 'confined' in place ? place.confined : undefined;
+}
+
 /** The team repo branch `step` commits to, or undefined when it runs in no team workspace. */
 function teamOf(step: WorkflowStep): TeamPlace | undefined {
   const place = placeOf(step);
@@ -171,9 +196,12 @@ export function isIsolated(run: Pick<RunState, 'definition' | 'workflows'>): boo
   return someStep(run, (step) => cloneOf(step) !== undefined || stepWorkflow(step)?.kind === 'from');
 }
 
-/** Whether a step of `run`, or of a workflow it runs, works in the team workspace, whose clone only the machine that ran it has. */
+/**
+ * Whether a step of `run`, or of a workflow it runs, works in the team workspace, whose clone only the machine that ran it
+ * has. A step that publishes to a data branch leaves nothing behind that another machine would need.
+ */
 export function worksInTeam(run: Pick<RunState, 'definition' | 'workflows'>): boolean {
-  return someStep(run, (step) => teamOf(step) !== undefined);
+  return someStep(run, (step) => teamOf(step) !== undefined && step.deliver !== 'publish');
 }
 
 /** Whether `matches` holds for a step of `run`, of a workflow it runs inline, or of one it admitted. */
@@ -188,8 +216,21 @@ function someStep(run: Pick<RunState, 'definition' | 'workflows'>, matches: (ste
 }
 
 /** Whether a step runs in the member's checkout as it is: read-only, with no enclosing step that opens a copy. */
-export function runsInCheckout(step: WorkflowStep, ancestors: WorkflowStep[]): boolean {
+export function runsInCheckout(step: WorkflowStep, ancestors: readonly WorkflowStep[]): boolean {
   return resolveMode(step, ancestors) === 'read-only' && !ancestors.some(opensCopy);
+}
+
+/** The workflow a step runs, as a walk of the tree reads it. */
+type ChildOf = (step: WorkflowStep) => WorkflowDefinition | InlineWorkflow | undefined;
+
+/** Whether `step`, inside `outer`, leaves commits on a branch: it writes in a copy, or a step of the workflow it runs does. */
+export function writesBranch(step: WorkflowStep, outer: readonly Level[], childOf: ChildOf): boolean {
+  const child = childOf(step);
+
+  if (child) return child.steps.some((inner) => writesBranch(inner, levelsInside(outer, { step }, child), childOf));
+
+  return (step.prompt !== undefined || step.promptFile !== undefined || (step.workspace !== undefined && step.workspace !== 'read-only'))
+    && resolveMode(step, outer.map((level) => level.step)) !== 'read-only';
 }
 
 /**
@@ -203,38 +244,31 @@ export function deliveryProblem(
   let delivering: string | undefined;
   const childOf = (step: WorkflowStep) => workflowRunBy({ workflows }, step, '');
 
-  const writes = (steps: WorkflowStep[], ancestors: WorkflowStep[]): boolean => steps.some((step) => {
-    const child = childOf(step);
-
-    if (child) return writes(child.steps, [...ancestors, step]);
-
-    return (step.prompt !== undefined || step.promptFile !== undefined || (step.workspace !== undefined && step.workspace !== 'read-only'))
-      && resolveMode(step, ancestors) !== 'read-only';
-  });
-
-  const visit = (steps: WorkflowStep[], ancestors: WorkflowStep[], prefix: string): WorkflowFailure | undefined => {
+  const visit = (steps: WorkflowStep[], outer: readonly Level[], prefix: string): WorkflowFailure | undefined => {
     for (const step of steps) {
       const path = `${prefix}${step.id}`;
       const child = childOf(step);
+      const inside = levelsInside(outer, { step }, child);
+      const placed = inside.at(-1)?.step;
 
       if (step.deliver === 'pr') {
         // A team step's pull request goes into the team repo's default branch, whatever the checkout has checked out.
         if (!teamOf(step)) delivering ??= path;
 
-        if (step.workflow !== undefined && step.workspace !== 'new' && !step.forEach) {
+        if (step.workflow !== undefined && placed?.workspace !== 'new' && !step.forEach) {
           return { code: 'bad_delivery', message: `Step "${path}" delivers its workflow, so it needs workspace: new to own the branch it delivers.` };
         }
 
-        if (child && !writes(child.steps, [...ancestors, step])) {
+        if (child && !writesBranch(step, outer, childOf)) {
           return { code: 'bad_delivery', message: `Step "${path}" has deliver: pr, but no step of the workflow it runs writes a branch, so it would deliver nothing. Set workspace: new on "${path}" so its prompt steps write, or give a step in that workflow workspace: new or continue.` };
         }
 
-        if (step.workflow === undefined && resolveMode(step, ancestors) === 'read-only') {
+        if (step.workflow === undefined && resolveMode(step, outer.map((level) => level.step)) === 'read-only') {
           return { code: 'bad_delivery', message: `Step "${path}" has deliver: pr but runs read-only. Set workspace: new on it, or on the workflow step that runs it.` };
         }
       }
 
-      const problem = child && visit(child.steps, [...ancestors, step], `${path}.`);
+      const problem = child && visit(child.steps, inside, `${path}.`);
 
       if (problem) return problem;
     }
@@ -242,7 +276,7 @@ export function deliveryProblem(
     return undefined;
   };
 
-  const problem = visit(definition.steps, [], '');
+  const problem = visit(definition.steps, runLevels(definition).map((step) => ({ step })), '');
 
   if (problem || delivering === undefined || !base || base.ref !== undefined) return problem;
 
@@ -254,15 +288,155 @@ export function deliveryProblem(
 
 /** How step instance `path` runs, or undefined when the run's definitions have no such step. */
 export function stepMode(run: StepTree, path: string): WorkspaceMode | undefined {
-  const definition = stepDefinitions(run)(path);
+  const { own, ancestors } = splitLevels(levelsTo(run, path), path);
 
-  return definition && resolveMode(definition, ancestorsOf(run, path).map((ancestor) => ancestor.step));
+  return own && resolveMode(own.step, ancestors.map((ancestor) => ancestor.step));
 }
 
-interface Ancestor {
-  instance: string;
+/**
+ * The level of the run itself, before its first step, when its workflow's header says `workspace: new`: it opens the
+ * copy its steps work in, as a `workflow` step with `workspace: new` does for the steps inside it.
+ */
+const RUN_COPY: WorkflowStep = { id: '', workspace: 'new' };
+
+/**
+ * The levels a walk of the steps of `definition`, the workflow a run starts, begins inside: the run's own copy when
+ * the header says `workspace: new`, else none. Every chain of copies starts here.
+ */
+export function runLevels(definition: Pick<WorkflowDefinition, 'workspace'>): WorkflowStep[] {
+  return definition.workspace === 'new' ? [RUN_COPY] : [];
+}
+
+/** Whether a level on the way to a step is the run itself, rather than a step. */
+export function isRunLevel(step: WorkflowStep): boolean {
+  return step === RUN_COPY;
+}
+
+/** A level on the way to a step: a step, or the run itself (`isRunLevel`), as `resolveMode` and `opensCopy` read it. */
+export interface Level {
   step: WorkflowStep;
-  pass: number;
+}
+
+/**
+ * The levels the steps of `child`, the workflow `level`'s step runs, are inside: `outer`, then that step as placed
+ * there. A step with no `workspace` that runs a workflow whose header says `workspace: new` opens a copy, as
+ * `workspace: new` on it would, unless a copy is already around it, which the workflow's steps then continue. Every
+ * chain of levels starts at `runLevels` and grows through this.
+ */
+export function levelsInside<TLevel extends Level>(outer: readonly TLevel[], level: TLevel, child: WorkflowDefinition | InlineWorkflow | undefined): TLevel[] {
+  const { step } = level;
+
+  if (step.workspace !== undefined || !child || !isWorkflowFile(child) || child.workspace !== 'new' || outer.some((around) => opensCopy(around.step))) return [...outer, level];
+
+  return [...outer, { ...level, step: { ...step, workspace: 'new' } }];
+}
+
+/**
+ * A level on the way to a step instance, with the `defaults.role` in effect where it sits: the run itself, or a step
+ * instance on the path, with its pass and the `for_each` item it runs for, at any depth.
+ */
+type PathLevel = Level & { defaultRole?: string } & ({ kind: 'run' } | { kind: 'step'; instance: string; pass: number; item?: { value: unknown } });
+
+/**
+ * The levels to step instance `path` in the run's definitions, outermost first: the run's own copy, then one level per
+ * instance on the path, `path` itself last. It stops before a segment the definitions have no step for.
+ */
+function levelsTo(run: StepTree, path: string): PathLevel[] {
+  let defaultRole = run.definition.defaults?.role;
+  let levels: PathLevel[] = [];
+  let workflow: WorkflowDefinition | InlineWorkflow | undefined = run.definition;
+  let prefix = '';
+  let item: { value: unknown } | undefined;
+
+  for (const step of runLevels(run.definition)) {
+    const level: PathLevel = { kind: 'run', step };
+
+    if (defaultRole !== undefined) level.defaultRole = defaultRole;
+    levels.push(level);
+  }
+
+  for (const segment of path.split('.')) {
+    const parsed = parseStepPath(segment)[0];
+    const step = workflow?.steps.find((entry) => entry.id === (parsed?.id ?? segment));
+
+    if (!step) break;
+    const instance = `${prefix}${segment}`;
+
+    if (parsed?.index !== undefined) item = { value: instanceOf(run, instance)?.item };
+    workflow = workflowRunBy(run, step, prefix);
+    const level: PathLevel = { kind: 'step', instance, step, pass: instanceOf(run, instance)?.pass ?? 1 };
+
+    if (defaultRole !== undefined) level.defaultRole = defaultRole;
+
+    if (item) level.item = item;
+    levels = levelsInside(levels, level, workflow);
+
+    if (workflow && isWorkflowFile(workflow)) defaultRole = workflow.defaults?.role ?? defaultRole;
+    prefix = `${instance}.`;
+  }
+
+  return levels;
+}
+
+/** `levels` to `path` as the step itself, when the definitions have it, and the levels around it. */
+function splitLevels(levels: PathLevel[], path: string): { own?: PathLevel; ancestors: PathLevel[] } {
+  const last = levels.at(-1);
+
+  return last?.kind === 'step' && last.instance === path ? { own: last, ancestors: levels.slice(0, -1) } : { ancestors: levels };
+}
+
+/** The nearest level around `path` that opens the copy the steps inside it work in, the run's own included. */
+function copyOwner(run: StepTree, path: string): PathLevel | undefined {
+  return splitLevels(levelsTo(run, path), path).ancestors.toReversed().find((ancestor) => opensCopy(ancestor.step));
+}
+
+/**
+ * The workspace step `path` shares with the steps beside it, so one conversation may go on from one of them to the next:
+ * the branch of the copy a step around it opens, when the step works in that copy (no workspace of its own, or
+ * `workspace: continue`). Undefined for a step that gets a place of its own, such as a top-level step.
+ */
+export function sharedWorkspace(run: RunState, path: string): string | undefined {
+  const { own, ancestors } = splitLevels(levelsTo(run, path), path);
+
+  if (!own || confinedOf(own.step) !== undefined || resolveMode(own.step, ancestors.map((ancestor) => ancestor.step)) !== 'continue') return undefined;
+  const owner = ancestors.toReversed().find((ancestor) => opensCopy(ancestor.step));
+
+  return owner?.kind === 'step' ? ownerBranch(run.id, owner) : undefined;
+}
+
+/** The branch of the copy `owner` opens: the run's own copy, or the branch of the step instance and its pass. */
+function ownerBranch(runId: string, owner: PathLevel): string {
+  switch (owner.kind) {
+    case 'run': return runCopyBranch(runId);
+    case 'step': return branchName(runId, owner.instance, owner.pass);
+    default: {
+      const unhandled: never = owner;
+
+      return unhandled;
+    }
+  }
+}
+
+/** The branch that pins the commit run `runId` started from on origin, so a driver's fetch of the run's branches brings it in. */
+export function basePinBranch(runId: string): string {
+  return `${runBranchPrefix(runId)}base`;
+}
+
+/** The branch of the copy a run opens when its workflow's header says `workspace: new`. No step's branch takes this name. */
+export function runCopyBranch(runId: string): string {
+  return `${runBranchPrefix(runId)}_run`;
+}
+
+/**
+ * The branch a person brings a succeeded run's changes in from: the copy the run opened, as its workflow's header says
+ * `workspace: new`, when the run left commits on it. A driver names it as the run ends.
+ */
+export function runCopyToMerge(run: Pick<RunState, 'id' | 'status' | 'definition' | 'copies' | 'base'>): string | undefined {
+  if (run.status !== 'succeeded' || run.definition.workspace !== 'new') return undefined;
+  const branch = runCopyBranch(run.id);
+  const commit = run.copies?.[branch]?.commit;
+
+  return commit === undefined || commit === run.base?.commit ? undefined : branch;
 }
 
 /** What finding a step's workspace reads of a run: its definitions, and the pass of each step instance. */
@@ -282,25 +456,6 @@ function instanceOf(run: StepTree, id: string): StepTree['steps'][number] | unde
   }
 
   return index.get(id);
-}
-
-function ancestorsOf(run: StepTree, path: string): Ancestor[] {
-  const definitionOf = stepDefinitions(run);
-  const segments = parseStepPath(path);
-  const ancestors: Ancestor[] = [];
-
-  for (let length = 1; length < segments.length; length += 1) {
-    const instance = segments.slice(0, length).map((segment) => (
-      segment.index === undefined ? segment.id : `${segment.id}[${segment.index}]`
-    )).join('.');
-
-    const step = definitionOf(instance);
-
-    if (!step) continue;
-    ancestors.push({ instance, step, pass: instanceOf(run, instance)?.pass ?? 1 });
-  }
-
-  return ancestors;
 }
 
 function changesOf(state: StepState | undefined): StepChanges | undefined {
@@ -400,22 +555,81 @@ function workflowChildren(run: RunState, step: StepState): StepState[] {
   });
 }
 
-/** Branches a step merges, `after` items first, then its other needs. An omitted `needs` uses the parent step's needs. */
-function mergeChanges(run: RunState, scope: Scope, state: StepState, definition: WorkflowStep): StepChanges[] {
-  const ordered: Array<{ changes: StepChanges; settledAt: number }> = [];
+/** A branch and the commit a step starts from or merges there. */
+type BranchHead = Extract<WorkspaceContract, { mode: 'new' | 'continue' }>['merge'][number];
+
+/**
+ * The writes of the current pass of step `state`: its own passes and those of every step under it, current or archived
+ * by a loop, so a fix loop that ends on a skipped pass still counts its fix. A step instance holds only the branch of its
+ * latest pass that wrote; an earlier pass on another branch, such as a failed attempt a retry replaced, is not part of it.
+ */
+function writesOf(run: RunState, state: StepState): StepChanges[] {
+  const current = passOf(state);
+
+  const passes: RunPass[] = [
+    ...[...state.passes ?? [], ...(current ? [current] : [])].map((pass) => ({ ...pass, step: state.id })),
+    ...passesWithin(run, runPasses(run), state.id, state.pass ?? 1),
+  ];
+
+  const latest = new Map<string, RunPass>();
+
+  for (const pass of passes) {
+    const known = latest.get(pass.step);
+
+    if (pass.changes && (!known || pass.pass > known.pass)) latest.set(pass.step, pass);
+  }
+
+  return passes.flatMap((pass) => (pass.changes && pass.changes.branch === latest.get(pass.step)?.changes?.branch ? [pass.changes] : []));
+}
+
+/**
+ * Where `writes` left each branch, in the order the branches first appear. Passes record no settle time, and a write
+ * starts from the commit the last one left, so the newest write on a branch is one no other write there goes on from.
+ * An attempt released with commits keeps none of them on its step, which can leave two such ends; the one the run
+ * recorded as the branch's tip is then the newest.
+ */
+function branchHeads(run: RunState, writes: readonly StepChanges[]): BranchHead[] {
+  const ends = new Map<string, { commits: string[]; last: string }>();
+
+  for (const write of writes) {
+    const found = ends.get(write.branch) ?? { commits: [], last: write.to };
+    const hasLaterWrite = writes.some((other) => other.branch === write.branch && other.from === write.to && other.to !== write.to);
+
+    if (!hasLaterWrite && !found.commits.includes(write.to)) found.commits.push(write.to);
+    ends.set(write.branch, { ...found, last: write.to });
+  }
+
+  // A step that reset its branch to an earlier commit leaves no end; the recorded tip, else the last write, is then where it is.
+  return [...ends].map(([branch, { commits, last }]) => {
+    const tip = run.copies?.[branch]?.commit;
+    const commit = tip !== undefined && (commits.includes(tip) || commits.length === 0) ? tip : commits.at(-1) ?? last;
+
+    return { branch, commit };
+  });
+}
+
+/**
+ * Branches a step merges, `after` items first, then its other needs, each where those needs left it together: two
+ * needs that wrote one copy leave it at the newest of their writes, whichever settled last. An omitted `needs` uses the
+ * parent step's needs. Only steps under a need write a branch it or a step under it opened, and they have all settled,
+ * so the run's recorded tip of that branch is where they left it; when it is not, the run's records disagree and the
+ * step fails rather than start without commits the branch may hold.
+ */
+function mergeChanges(run: RunState, scope: Scope, state: StepState, definition: WorkflowStep): BranchHead[] | WorkflowFailure {
+  const writes: StepChanges[] = [];
+  const opened = new Map<string, string>();
   const visited = new Set<string>();
 
   const push = (step: StepState | undefined): void => {
     if (!step || visited.has(step.id)) return;
     visited.add(step.id);
-    const changes = changesOf(step);
+    const written = writesOf(run, step);
 
-    // A for_each step keeps each item's branch on that item, and a workflow step keeps each child's on that child.
-    if (!changes) {
+    // A skipped or read-only need wrote no branch, but its earlier dependencies still supply the copy's origin.
+    if (written.length === 0) {
       for (const item of itemsOf(run, step)) push(item);
 
       for (const child of workflowChildren(run, step)) push(child);
-      // A skipped or read-only need wrote no branch, but its earlier dependencies still supply the copy's origin.
       let id: string | undefined = step.id;
 
       while (id) {
@@ -433,16 +647,12 @@ function mergeChanges(run: RunState, scope: Scope, state: StepState, definition:
       return;
     }
 
-    const settledAt = 'settledAt' in step ? step.settledAt : 0;
-    const earlier = ordered.findIndex((item) => item.changes.branch === changes.branch);
+    writes.push(...written);
+    const under = isUnder(step.id);
 
-    if (earlier >= 0) {
-      if (settledAt > ordered[earlier]!.settledAt) ordered[earlier] = { changes, settledAt };
-
-      return;
+    for (const inside of run.steps) {
+      if (inside.id === step.id || under(inside.id)) opened.set(branchName(run.id, inside.id, inside.pass ?? 1), step.id);
     }
-
-    ordered.push({ changes, settledAt });
   };
 
   for (const itemId of itemIdsIn(state.id)) pushItemAfter(run, itemId, push);
@@ -456,7 +666,21 @@ function mergeChanges(run: RunState, scope: Scope, state: StepState, definition:
     for (const id of definition.needs ?? []) push(states.find((item) => localId(scope, item) === id));
   }
 
-  return ordered.map((item) => item.changes);
+  const heads = branchHeads(run, writes);
+
+  for (const head of heads) {
+    const need = opened.get(head.branch);
+    const tip = run.copies?.[head.branch]?.commit;
+
+    if (need !== undefined && tip !== undefined && tip !== head.commit) {
+      return {
+        code: 'workspace_base',
+        message: `step "${state.id}" would start from branch ${head.branch} at ${head.commit}, where the steps of "${need}" left it, but the run recorded ${tip} as the tip of ${head.branch}. The run's records of that branch disagree, for a reason teamai does not know, so the step stops instead of leaving out commits the branch may hold. Run git log ${head.branch} to see which of the two it holds, and report this run to the teamai maintainers with its run file ${run.id}.json.`,
+      };
+    }
+  }
+
+  return heads;
 }
 
 /**
@@ -574,6 +798,25 @@ function latestContinuation(run: RunState, session: SessionRef | undefined): Lea
 }
 
 /**
+ * The step `session.from: name` of a step in `scope` resumes: the step of that name in the scope, else, inside a nested
+ * scope, the one beside its enclosing step. Undefined when there is none.
+ */
+export function sessionSource(run: RunState, scope: Scope, name: string): { state: StepState; definition: WorkflowStep } | undefined {
+  const local = statesIn(run, scope).find((item) => localId(scope, item) === name);
+  const localDefinition = scope.definition.steps.find((item) => item.id === name);
+
+  if (local && localDefinition) return { state: local, definition: localDefinition };
+
+  if (local || !scope.prefix) return undefined;
+  const parent = scope.prefix.slice(0, -1);
+  const grand = parent.includes('.') ? parent.slice(0, parent.lastIndexOf('.') + 1) : '';
+  const outer = run.steps.find((item) => item.id === `${grand}${name}`);
+  const outerDefinition = outer ? stepDefinitions(run)(outer.id) : undefined;
+
+  return outer && outerDefinition ? { state: outer, definition: outerDefinition } : undefined;
+}
+
+/**
  * The session a step resumes: its own latest with `session: continue`, or the latest of the step `session.from` names,
  * as later steps that continued it left it.
  */
@@ -605,16 +848,9 @@ export function sessionOf(run: RunState, scope: Scope, state: StepState, definit
   }
 
   const name = definition.session.from;
-  const states = statesIn(run, scope);
-  let target = states.find((item) => localId(scope, item) === name);
-  let targetDefinition = scope.definition.steps.find((item) => item.id === name);
-
-  if (!target && scope.prefix) {
-    const parent = scope.prefix.slice(0, -1);
-    const grand = parent.includes('.') ? parent.slice(0, parent.lastIndexOf('.') + 1) : '';
-    target = run.steps.find((item) => item.id === `${grand}${name}`);
-    targetDefinition = target ? stepDefinitions(run)(target.id) : undefined;
-  }
+  const source = sessionSource(run, scope, name);
+  const target = source?.state;
+  const targetDefinition = source?.definition;
 
   if (!target || !targetDefinition) {
     return { code: 'bad_session', message: `step "${state.id}" resumes "${name}", which is not a step it can read` };
@@ -664,8 +900,13 @@ export function planWorkspace(
   request: WorkspaceRequest,
   handback = false,
 ): WorkspacePlan {
-  const ancestors = ancestorsOf(run, state.id);
+  const { ancestors } = splitLevels(levelsTo(run, state.id), state.id);
   const mode = resolveMode(definition, ancestors.map((ancestor) => ancestor.step));
+
+  // A confined step reads its directory; an answer reads the checkout, or its own copy. Neither inherits a copy or resumes a session.
+  if (confinedOf(definition) !== undefined) return { mode };
+
+  if (definition.answer !== undefined) return mode === 'new' ? planAnswerCopy(run, state, request, handback) : { mode };
   // A role template that gives no role id fails the step before any role it would run with is compared.
   const levels = roleLevelsOf(run, state.id);
 
@@ -677,19 +918,19 @@ export function planWorkspace(
   const owner = ancestors.toReversed().find((ancestor) => opensCopy(ancestor.step));
   const modes = request.modes ?? ['read-only'];
 
-  const cloned = mode === 'clone' ? { clone: cloneOf(definition), instance: state.id, pass: state.pass ?? 1 }
-    : owner && cloneOf(owner.step) ? { clone: cloneOf(owner.step), instance: owner.instance, pass: owner.pass } : undefined;
+  const cloned = mode === 'clone' ? { clone: cloneOf(definition), branch: branchName(run.id, state.id, state.pass ?? 1) }
+    : owner && cloneOf(owner.step) ? { clone: cloneOf(owner.step), branch: ownerBranch(run.id, owner) } : undefined;
 
   // A copy runs with the role it was opened with; a step another file runs there may resolve another only by mistake.
   const conflict = copyRoleConflict(levels);
 
-  if (conflict) return { mode, fail: copyRoleFailure(state.id, conflict) };
+  if (conflict) return { mode, fail: copyRoleFailure(state.id, levels, conflict) };
 
   if (cloned?.clone) return planClone(run, state, request, { ...cloned, clone: cloned.clone, mode, session, handback });
 
   const team = teamOf(definition);
 
-  if (team) return planTeam(run, state, request, { team, session, handback });
+  if (team) return planTeam(run, state, request, { scope, team, session, handback, publish: definition.deliver === 'publish' });
 
   if (mode === 'clone') return { mode, fail: { code: 'workspace_base', message: `step "${state.id}" opens a clone this teamai cannot read` } };
 
@@ -709,7 +950,7 @@ export function planWorkspace(
     }
 
     const needed = heads.length === 1 ? heads[0] : undefined;
-    const branch = needed?.branch ?? branchName(run.id, owner.instance, owner.pass);
+    const branch = needed?.branch ?? ownerBranch(run.id, owner);
 
     if (!handback && !modes.includes('continue')) {
       return { mode, defer: { reason: `step "${state.id}" reads workspace ${branch}, which needs continue`, needs: 'continue' } };
@@ -744,7 +985,7 @@ export function planWorkspace(
 
   const branch = mode === 'new' || !owner
     ? branchName(run.id, state.id, state.pass ?? 1)
-    : branchName(run.id, owner.instance, owner.pass);
+    : ownerBranch(run.id, owner);
 
   if (mode === 'continue' && !owner) {
     return { mode, fail: { code: 'workspace_base', message: `step "${state.id}" continues a workspace, but no enclosing step opens one` } };
@@ -757,6 +998,8 @@ export function planWorkspace(
   }
 
   const changes = mergeChanges(run, scope, state, definition);
+
+  if (!Array.isArray(changes)) return { mode, fail: changes };
   const [first, ...rest] = mode === 'new' ? changes : [];
 
   return {
@@ -767,64 +1010,105 @@ export function planWorkspace(
       base,
       configCommit: base.commit,
       branch,
-      start: first ? { commit: first.to, branch: first.branch } : { commit: copy?.commit ?? base.commit },
-      merge: (mode === 'continue' ? changes : rest).map((item) => ({ branch: item.branch, commit: item.to })),
+      start: first ? { commit: first.commit, branch: first.branch } : { commit: copy?.commit ?? base.commit },
+      merge: mode === 'continue' ? changes : rest,
     },
   };
 }
 
 /**
- * The failure of step instance `path`, which resolves a role other than the one of the copy an enclosing step opened:
- * what each runs with, and where to set the role instead.
+ * The copy an answer with `workspace: new` reads: a worktree of its own at the run's base, which it must leave as it
+ * found it, as a reader does. No other attempt uses it, so it runs beside the steps in the checkout and in other copies.
+ * A run with no base commit has no repository to copy, so the answer reads the checkout, as one without `workspace` does.
  */
-function copyRoleFailure(path: string, { copy, resolved }: NonNullable<ReturnType<typeof copyRoleConflict<RoleIdSpec>>>): WorkflowFailure {
-  const opener = path.split('.').slice(0, copy.opener + 1).join('.');
+function planAnswerCopy(run: RunState, state: StepState, request: WorkspaceRequest, handback: boolean): WorkspacePlan {
+  const base = run.base ?? request.base;
+
+  if (!base) return { mode: 'read-only' };
+  const mode = 'new';
+
+  if (!handback && !(request.modes ?? ['read-only']).includes(mode)) {
+    return { mode, defer: { reason: `step "${state.id}" needs workspace ${mode}, which this driver does not provide`, needs: mode } };
+  }
+
+  return { mode, contract: { mode: 'read-only', base, configCommit: base.commit, branch: branchName(run.id, state.id, state.pass ?? 1), start: { commit: base.commit }, merge: [] } };
+}
+
+/**
+ * The failure of step instance `path`, which resolves a role other than the one of the copy an enclosing step, or the
+ * run, opened: what each runs with, and where to set the role instead.
+ */
+function copyRoleFailure(path: string, levels: readonly PathRoleLevel[], { copy, resolved }: NonNullable<ReturnType<typeof copyRoleConflict<RoleIdSpec>>>): WorkflowFailure {
+  const opener = copyOpenerWords(levels[copy.opener]);
   const copyRole = copy.runsWith.kind === 'role' ? copy.runsWith.role.id : undefined;
   const failed = (message: string): WorkflowFailure => ({ code: 'role_unavailable', message });
 
   if (resolved === undefined) {
     return failed(copyRole === undefined
-      ? `step "${path}" runs with your roles but continues the copy step "${opener}" opened without a role, which every step there runs with; give step "${path}" that role, or remove it from step "${opener}"`
-      : `step "${path}" runs with your roles but continues the copy step "${opener}" opened with role ${copyRole}, which every step there runs with; give step "${path}" that role, or remove it from step "${opener}"`);
+      ? `step "${path}" runs with your roles but continues the copy ${opener.label} opened without a role, which every step there runs with; give step "${path}" that role, or remove it ${opener.from}`
+      : `step "${path}" runs with your roles but continues the copy ${opener.label} opened with role ${copyRole}, which every step there runs with; give step "${path}" that role, or remove it ${opener.from}`);
   }
 
   const role = resolved.role.id;
+  const named = resolved.from === 'defaults' ? undefined : levels[resolved.from];
 
-  if (resolved.from === 'defaults') {
-    return failed(copyRole === undefined
-      ? `step "${path}" gets role ${role} from defaults.role but continues the copy step "${opener}" opened without a role, which every step there runs with; give the steps continuing that copy its role, or set role ${role} on step "${opener}"`
-      : `step "${path}" gets role ${role} from defaults.role but continues the copy step "${opener}" opened with role ${copyRole}, which every step there runs with; give the steps continuing that copy its role, or set role ${role} on step "${opener}"`);
+  switch (named?.kind) {
+    // The run names no role of its own: a role it gives is its defaults.role.
+    case undefined:
+    case 'run':
+      return failed(copyRole === undefined
+        ? `step "${path}" gets role ${role} from defaults.role but continues the copy ${opener.label} opened without a role, which every step there runs with; give the steps continuing that copy its role, or set role ${role} ${opener.on}`
+        : `step "${path}" gets role ${role} from defaults.role but continues the copy ${opener.label} opened with role ${copyRole}, which every step there runs with; give the steps continuing that copy its role, or set role ${role} ${opener.on}`);
+    case 'step': {
+      const { instance } = named;
+
+      if (instance === path) {
+        return failed(copyRole === undefined
+          ? `step "${path}" has role ${role} but continues the copy ${opener.label} opened without a role, which every step there runs with; remove role from step "${path}", or set it ${opener.on}`
+          : `step "${path}" has role ${role} but continues the copy ${opener.label} opened with role ${copyRole}, which every step there runs with; remove role from step "${path}", or set it ${opener.on}`);
+      }
+
+      return failed(copyRole === undefined
+        ? `step "${path}" gets role ${role} from step "${instance}" but continues the copy ${opener.label} opened without a role, which every step there runs with; remove role from step "${instance}", or set it ${opener.on}`
+        : `step "${path}" gets role ${role} from step "${instance}" but continues the copy ${opener.label} opened with role ${copyRole}, which every step there runs with; remove role from step "${instance}", or set it ${opener.on}`);
+    }
+
+    default: {
+      const unhandled: never = named;
+
+      return unhandled;
+    }
   }
+}
 
-  const named = path.split('.').slice(0, resolved.from + 1).join('.');
+/** How a role failure names the level that opened a copy, where to set its role, and where to remove it from. */
+function copyOpenerWords(opening: PathRoleLevel) {
+  switch (opening.kind) {
+    // The run's own copy gets its role from defaults.role, as a step's gets it from the step.
+    case 'run': return { label: 'the run', on: 'as defaults.role', from: 'from defaults.role' };
+    case 'step': return { label: `step "${opening.instance}"`, on: `on step "${opening.instance}"`, from: `from step "${opening.instance}"` };
+    default: {
+      const unhandled: never = opening;
 
-  if (named === path) {
-    return failed(copyRole === undefined
-      ? `step "${path}" has role ${role} but continues the copy step "${opener}" opened without a role, which every step there runs with; remove role from step "${path}", or set it on step "${opener}"`
-      : `step "${path}" has role ${role} but continues the copy step "${opener}" opened with role ${copyRole}, which every step there runs with; remove role from step "${path}", or set it on step "${opener}"`);
+      return unhandled;
+    }
   }
-
-  return failed(copyRole === undefined
-    ? `step "${path}" gets role ${role} from step "${named}" but continues the copy step "${opener}" opened without a role, which every step there runs with; remove role from step "${named}", or set it on step "${opener}"`
-    : `step "${path}" gets role ${role} from step "${named}" but continues the copy step "${opener}" opened with role ${copyRole}, which every step there runs with; remove role from step "${named}", or set it on step "${opener}"`);
 }
 
 /**
- * The contract of a step in the clone `instance` opened, `instance` itself or its nearest enclosing copy: the clone's
+ * The contract of a step in the clone on `branch`, opened by the step itself or its nearest enclosing copy: the clone's
  * commit is its base, whatever the run's, and its agent configuration; it merges nothing, as `needs` only order steps
  * there. It continues the clone's branch, held by the driver that opened it. A read-only step is refused: a clone has
  * no reader place.
  */
 function planClone(run: RunState, state: StepState, request: WorkspaceRequest, input: {
-  clone: ClonePlace; instance: string; pass: number; mode: WorkspaceMode; session: { session?: LeaseSession }; handback: boolean;
+  clone: ClonePlace; branch: string; mode: WorkspaceMode; session: { session?: LeaseSession }; handback: boolean;
 }): WorkspacePlan {
-  const { clone, mode, session, handback } = input;
+  const { clone, branch, mode, session, handback } = input;
 
   if (mode === 'read-only') {
     return { mode, fail: { code: 'workspace_base', message: `step "${state.id}" runs read-only inside a clone, which has no reader place; give it workspace: continue` } };
   }
-
-  const branch = branchName(run.id, input.instance, input.pass);
 
   if (!handback && !(request.modes ?? []).includes('clone')) {
     return { mode, defer: { reason: `step "${state.id}" runs in a clone, which this driver does not provide`, needs: 'clone' } };
@@ -846,19 +1130,21 @@ function planClone(run: RunState, state: StepState, request: WorkspaceRequest, i
 const GIT_BRANCH = /^(?!.*(?:\.\.|\/\/|\/\.|\.lock(?:\/|$)))(?![-./])[\w./-]*[\w-]$/;
 
 /**
- * The contract of a step in the team workspace: `team.branch` rendered with the run's inputs, else the run's own branch
- * of the step. Only a driver that provides `team` takes it, and a step the copy's owner did not lease waits for it.
+ * The contract of a step in the team workspace: `team.branch` rendered from what the step reads when it is leased, its
+ * workflow's inputs and the outputs of the steps it needs, else the run's own branch of the step. Only a driver that
+ * provides `team` takes it, and a step the copy's owner did not lease waits for it.
  */
-function planTeam(run: RunState, state: StepState, request: WorkspaceRequest, input: { team: TeamPlace; session: { session?: LeaseSession }; handback: boolean }): WorkspacePlan {
-  const { team, session, handback } = input;
+function planTeam(run: RunState, state: StepState, request: WorkspaceRequest, input: { scope: Scope; team: TeamPlace; session: { session?: LeaseSession }; handback: boolean; publish: boolean }): WorkspacePlan {
+  const { scope, team, session, handback, publish } = input;
   const mode = 'team';
-  const parsed = team.branch === undefined ? undefined : parseTemplate(team.branch, false);
 
-  if (parsed && !parsed.ok) return { mode, fail: { code: 'workspace_base', message: `step "${state.id}" workspace team branch ${team.branch} is not a template teamai reads` } };
-  const branch = parsed ? renderText(parsed.template, { inputs: run.inputs ?? {}, steps: {} }) : branchName(run.id, state.id, state.pass ?? 1);
+  const branch = team.branch === undefined ? branchName(run.id, state.id, state.pass ?? 1)
+    : renderLeaseText(contextOf(scope, statesIn(run, scope), state), state, { what: 'workspace team branch', text: team.branch });
+
+  if (branch instanceof Object) return { mode, fail: branch };
 
   if (!GIT_BRANCH.test(branch)) {
-    return { mode, fail: { code: 'workspace_base', message: `step "${state.id}" commits to team branch "${branch}", which git cannot name a branch. Give inputs that make workspace team branch a branch name.` } };
+    return { mode, fail: { code: 'workspace_base', message: `step "${state.id}" commits to team branch "${branch}", which git cannot name a branch. Give inputs and step outputs that make workspace team branch a branch name.` } };
   }
 
   if (!handback && !(request.modes ?? []).includes('team')) {
@@ -871,7 +1157,7 @@ function planTeam(run: RunState, state: StepState, request: WorkspaceRequest, in
     return { mode, defer: { reason: `step "${state.id}" commits to team branch ${branch}, which another driver of this run holds` } };
   }
 
-  return { mode, ...session, contract: { mode, branch } };
+  return { mode, ...session, contract: publish ? { mode, branch, publish } : { mode, branch } };
 }
 
 /**
@@ -882,9 +1168,9 @@ export function cloneBranchOf(run: StepTree & Pick<RunState, 'id'>, path: string
   const own = stepDefinitions(run)(path);
 
   if (own && cloneOf(own)) return branchName(run.id, path, instanceOf(run, path)?.pass ?? 1);
-  const owner = ancestorsOf(run, path).toReversed().find((ancestor) => opensCopy(ancestor.step));
+  const owner = copyOwner(run, path);
 
-  return owner && cloneOf(owner.step) ? branchName(run.id, owner.instance, owner.pass) : undefined;
+  return owner && cloneOf(owner.step) ? ownerBranch(run.id, owner) : undefined;
 }
 
 /** A role id, as a step names one or a lease renders one for its item. */
@@ -895,8 +1181,7 @@ export type RoleIdSpec = Extract<StepRoleSpec, { kind: 'id' }>;
  * effect where it sits: its own workflow file's, else that of the nearest file around it that sets one. Before a lease
  * the role may be a template of the item (`StepRoleSpec`); a lease's levels hold the id it renders (`RoleIdSpec`).
  */
-export interface RoleLevel<TRole extends StepRoleSpec = StepRoleSpec> {
-  step: WorkflowStep;
+export interface RoleLevel<TRole extends StepRoleSpec = StepRoleSpec> extends Level {
   role?: TRole;
   defaultRole?: string;
 }
@@ -996,43 +1281,52 @@ export function copyRoleConflict<TRole extends StepRoleSpec>(levels: readonly Ro
   return (resolved && writtenRole(resolved.role)) === copyRole ? undefined : { copy, resolved };
 }
 
+/** A level to a step instance as its role resolves: the run, or the step instance it is, as `PathLevel` has it. */
+type PathRoleLevel = RoleLevel<RoleIdSpec> & ({ kind: 'run' } | { kind: 'step'; instance: string });
+
 /**
- * The levels to step instance `path` in the run's definitions, or none when they have no such step. A role written as
- * a template of the item (`{{ item.role }}`) is rendered for the item the level runs for; the failure is why one gives
- * no role.
+ * The role levels to step instance `path` in the run's definitions, or none when they have no such step. A role
+ * written as a template of the item (`{{ item.role }}`) is rendered for the item the level runs for; the failure is why
+ * one gives no role.
  */
-function roleLevelsOf(run: StepTree, path: string): RoleLevel<RoleIdSpec>[] | WorkflowFailure {
-  const levels: RoleLevel<RoleIdSpec>[] = [];
-  let workflow: WorkflowDefinition | InlineWorkflow | undefined = run.definition;
-  let defaultRole = run.definition.defaults?.role;
-  let prefix = '';
-  let item: { value: unknown } | undefined;
+function roleLevelsOf(run: StepTree, path: string): PathRoleLevel[] | WorkflowFailure {
+  const levels = levelsTo(run, path);
 
-  for (const segment of path.split('.')) {
-    const parsed = parseStepPath(segment)[0];
-    const id = parsed?.id ?? segment;
-    const step = workflow?.steps.find((entry) => entry.id === id);
+  if (!splitLevels(levels, path).own) return [];
+  const rendered: PathRoleLevel[] = [];
 
-    if (!step) return [];
+  for (const level of levels) {
+    const { step, defaultRole } = level;
+    let roleLevel: PathRoleLevel;
 
-    if (parsed?.index !== undefined) item = { value: instanceOf(run, `${prefix}${segment}`)?.item };
-    const written = roleLevelOf(step, defaultRole);
-    const role = written.role === undefined ? undefined : itemRoleOf({ path: `${prefix}${segment}`, role: written.role, item });
+    switch (level.kind) {
+      // The run names no role of its own: its copy gets the one in defaults.role.
+      case 'run':
+        roleLevel = { kind: 'run', step };
+        break;
+      case 'step': {
+        const written = roleLevelOf(step, defaultRole);
+        const role = written.role === undefined ? undefined : itemRoleOf({ path: level.instance, role: written.role, item: level.item });
 
-    if (role !== undefined && 'code' in role) return role;
-    const level: RoleLevel<RoleIdSpec> = { step };
+        if (role !== undefined && 'code' in role) return role;
+        roleLevel = { kind: 'step', instance: level.instance, step };
 
-    if (role !== undefined) level.role = role;
+        if (role !== undefined) roleLevel.role = role;
+        break;
+      }
 
-    if (defaultRole !== undefined) level.defaultRole = defaultRole;
-    levels.push(level);
-    workflow = workflowRunBy(run, step, prefix);
+      default: {
+        const unhandled: never = level;
 
-    if (workflow && isWorkflowFile(workflow)) defaultRole = workflow.defaults?.role ?? defaultRole;
-    prefix = `${prefix}${segment}.`;
+        return unhandled;
+      }
+    }
+
+    if (defaultRole !== undefined) roleLevel.defaultRole = defaultRole;
+    rendered.push(roleLevel);
   }
 
-  return levels;
+  return rendered;
 }
 
 /**
@@ -1107,10 +1401,12 @@ export function opensCopy(step: WorkflowStep): boolean {
  */
 export function plannedBranch(run: RunState, scope: Scope, state: StepState, definition: WorkflowStep): string | undefined {
   if (definition.workflow !== undefined) {
-    if (opensCopy(definition)) return undefined;
-    const owner = ancestorsOf(run, state.id).toReversed().find((ancestor) => opensCopy(ancestor.step));
+    const { own, ancestors } = splitLevels(levelsTo(run, state.id), state.id);
 
-    return owner && branchName(run.id, owner.instance, owner.pass);
+    if (opensCopy(own?.step ?? definition)) return undefined;
+    const owner = ancestors.toReversed().find((ancestor) => opensCopy(ancestor.step));
+
+    return owner && ownerBranch(run.id, owner);
   }
 
   return planWorkspace(run, scope, state, definition, {

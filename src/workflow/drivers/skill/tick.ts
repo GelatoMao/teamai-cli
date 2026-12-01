@@ -3,27 +3,29 @@
  * effect, and feeds each answer back as the next input. It holds the lock only while it ticks, never across a sleep.
  */
 import { driverIdentity } from '../../../driver-identity.js';
-import type { ToolId } from '../../../tools.js';
+import { scoredLabels } from '../../../scorers/engine-hooks.js';
 import { canonicalJson } from '../../../utils/canonical-json.js';
-import type { ResumeClaim, RunReadied } from '../../protocol.js';
-import type { AttemptId, RunId, RunLock } from '../../store.js';
+import type { PersonHandoff, ResumeClaim, RunReadied } from '../../protocol.js';
+import { AttemptResult } from '../../attempt-result.js';
+import { attemptResultPath, type AttemptId, type RunId, type RunLock } from '../../store.js';
+import { UsageLimits } from '../../usage-limits.js';
 import type { WorkflowFailure } from '../../types.js';
 import { readChildResult } from './child-brief.js';
-import { engineReply, reportReply, respondReply, scoreReply } from './engine-replies.js';
-import { canFor, HOST_PROFILES, judgeCan, type HostChoice } from './host-profiles.js';
+import { engineReply, reportReply, respondReply, startedOf } from './engine-replies.js';
+import { canFor, confinedCan, SESSION_HOST_PROFILES, sessionJudgeTool, sessionOffers, sessionToolJudge, type ConfinedJudge, type SessionHostChoice } from './session-host-profiles.js';
 import { writeJob } from './job.js';
 import {
-  ackLiteral, adoptLiteral, chooseHostLiteral, nextLiteral, pollLiteral, reportLiteral, respondLiteral, resumeLiteral, skillResumeLiteral, skillResumeNextLiteral, takeoverLiteral, unavailableLiteral, type Invocation,
+  ackLiteral, adoptLiteral, chooseSessionHostLiteral, nextLiteral, pollLiteral, reportLiteral, respondLiteral, resumeLiteral, skillResumeLiteral, skillResumeNextLiteral, takeoverLiteral, unavailableLiteral, type Invocation,
   type Literal,
 } from './literals.js';
 import { attendedReason, ceilingOf, localPromptTool, localReason, needsTool } from './preflight.js';
-import { drivesRun, newSkillState, readSkillState, removeSkillState, writeSkillState, type AttemptState, type ReportBody, type SkillState, type TurnEvent } from './skill-state.js';
+import { drivesRun, newSkillState, readSkillState, removeSkillState, scoringSkillState, writeSkillState, type AttemptState, type SkillState, type TurnEvent } from './skill-state.js';
 import {
-  ackRow, adoptRow, callRow, cancelledRow, chooseRow, doneRow, gateCheckRow, graceRow, hasSlot, heldProbeRow, invokeRow, judgeFreeRow, judgeTickRow, lockBusyRow, pollRow, readiedRow, reopenedRow, replyRow,
-  reportCallRow, reportedRow, reportRow, resendRow, respondedRow, runnerFreeRow, scoreReplyRow, tickRow, turnRow, unattendedRow, unqueueRow, unseenEvents, type Answer,
+  ackRow, adoptRow, callRow, cancelledRow, chooseRow, doneRow, gateCheckRow, giveUpRow, graceRow, hasSlot, heldProbeRow, invokeRow, lockBusyRow, offeredRow, pollRow, queuedAttempts, readiedRow, reopenedRow, replyRow,
+  deadlineRow, reportCallRow, reportedRow, reportRow, resendRow, respondedRow, runnerFreeRow, scoredRow, scoringTickRow, startedRow, tickRow, turnRow, unattendedRow, unqueueRow, unreadBeforeClaimRow, unseenEvents, type Answer,
   type Effect, type MovedWithEffects, type ResumeAnswers, type RowId, type StartRun, type TickTurn, type TurnAnswer,
 } from './transitions.js';
-import { errorOf, turnOf, type SkillAnswer, type SkillError, type Turn, type Waiting } from './turn.js';
+import { errorOf, scoringWaits, turnOf, type SkillAnswer, type SkillError, type Turn, type Waiting } from './turn.js';
 import type { SkillContext } from './skill-driver.js';
 
 /** How long one poll waits for something to show the agent. */
@@ -56,8 +58,8 @@ interface Applied {
   refused?: WorkflowFailure;
 }
 
-/** Applies the effects of a row that moved the run to `start`, in order, under `lock`. */
-export async function applyEffects(context: SkillContext, lock: RunLock, start: SkillState, effects: readonly Effect[]): Promise<Applied> {
+/** Applies the effects of a row that moved the run to `start`, in order, under `lock`. `unqueued`: the attempts D9 unqueued this tick. */
+export async function applyEffects(context: SkillContext, lock: RunLock, start: SkillState, effects: readonly Effect[], unqueued: readonly AttemptId[] = []): Promise<Applied> {
   let applied: Applied = { state: start, spawned: false };
 
   for (const effect of effects) {
@@ -70,10 +72,31 @@ export async function applyEffects(context: SkillContext, lock: RunLock, start: 
         await context.runners.stopLeft(applied.state.run, effect.attempt);
         break;
       case 'send': {
-        const sent = await sendReport(context, lock, applied.state, effect.attempt, effect.body);
+        const sent = await sendReport(context, lock, applied.state, effect, unqueued);
         applied.state = sent.state;
 
         if (sent.refused) applied.refused = sent.refused;
+        break;
+      }
+
+      case 'give-up': {
+        const answer = await context.client.giveUp(applied.state.run, effect.held);
+
+        if ('error' in answer) applied.refused = answer.error;
+        break;
+      }
+
+      case 'usage-hit': {
+        const book = UsageLimits.open({ kept: applied.state.usage });
+        book.hit({ tool: effect.tool, message: effect.said, now: context.now().getTime() });
+        applied.state = { ...applied.state, usage: book.kept() };
+        break;
+      }
+
+      case 'usage-ran': {
+        const book = UsageLimits.open({ kept: applied.state.usage });
+        book.ran(effect.tool, effect.spawnedAt);
+        applied.state = { ...applied.state, usage: book.kept() };
         break;
       }
 
@@ -97,40 +120,19 @@ async function spawnRunner(context: SkillContext, state: SkillState, attempt: At
  * Saves `state`, which holds the report `body` of `attempt`, then sends that body under `lock` and applies the engine's
  * answer. A crash after the engine took the report leaves the body stored, and the next tick sends it again (P11).
  */
-async function sendReport(context: SkillContext, lock: RunLock, state: SkillState, attempt: AttemptId, body: ReportBody): Promise<{ state: SkillState; refused?: WorkflowFailure }> {
+async function sendReport(context: SkillContext, lock: RunLock, state: SkillState, { attempt, body, changed }: Extract<Effect, { kind: 'send' }>, unqueued: readonly AttemptId[]): Promise<{ state: SkillState; refused?: WorkflowFailure }> {
   await writeSkillState(context.config, lock, state, context.env.secrets);
-  const reply = reportReply(await context.client.report(state.run, body, { lock }));
-  const taken = traced(context, reportedRow(state, { attempt, reply, at: context.now().toISOString() }));
+  // The attempts still waiting for their place keep their whole timeout through this report too.
+  const { launched, ...payload } = body;
+  const sent = { ...payload, queued: queuedAttempts(state, unqueued) };
+  const answer = await context.client.report(state.run, sent, { lock, ...(changed !== undefined && { changed }), ...(launched && { launched }) });
+  const taken = traced(context, reportedRow(state, { attempt, reply: reportReply(answer), at: context.now().toISOString() }));
 
   if (!taken) return { state };
 
-  return 'answer' in taken ? { state, refused: taken.answer.error } : { state: taken.state };
-}
+  if ('answer' in taken) return { state, refused: taken.answer.error };
 
-/**
- * The judge work of a tick: gives judging up when the open judge's runner is gone (J5), then renews its lease, or,
- * with no judge open, takes the next pass of this run to judge and spawns its runner (J1, J2).
- */
-async function judgeTick(context: SkillContext, lock: RunLock, start: SkillState, role: 'call' | 'runner'): Promise<SkillState> {
-  let state = start;
-  const open = state.judging?.open;
-
-  if (open && !(await context.runners.alive(state.run, open.attempt))) {
-    const freed = traced(context, judgeFreeRow(state, { at: context.now().toISOString(), graceMs: WAIT_GRACE_MS }));
-
-    if (freed) state = (await applyEffects(context, lock, freed.state, freed.effects)).state;
-  }
-
-  const ticked = traced(context, judgeTickRow(state, role));
-
-  if (!ticked) return state;
-  const { tool, running, canTakeLease } = ticked.request;
-  const answer = await context.client.scoreNext({ driver: { ...state.driver, can: { judge: judgeCan(tool) } }, run: state.run, running, canTakeLease });
-  const replied = traced(context, scoreReplyRow(state, { reply: scoreReply(answer), at: context.now().toISOString() }));
-
-  if (!replied) return state;
-
-  return (await applyEffects(context, lock, replied.state, replied.effects)).state;
+  return { state: traced(context, startedRow(taken.state, startedOf(answer)))?.state ?? taken.state };
 }
 
 /**
@@ -143,21 +145,54 @@ interface Ticked extends TickTurn {
   error?: SkillError;
 }
 
-/**
- * One tick under `lock`: the steps' tick, then the judge work's. Judge runners count as no spawn: a turn waits for
- * nothing of theirs.
- */
+/** One tick under `lock`: the steps' tick, then, for a call, each run `scoring` lists. */
 export async function runTick(context: SkillContext, lock: RunLock, start: SkillState, role: 'call' | 'runner'): Promise<Ticked> {
   const stepped = await stepTick(context, lock, start, role);
 
-  return { ...stepped, state: await judgeTick(context, lock, stepped.state, role) };
+  return { ...stepped, state: role === 'call' ? await scoringTick(context, stepped.state) : stepped.state };
+}
+
+/**
+ * J8: ticks each run `scoring` lists as a call ticks its own run, under that run's lock, writing its skill.json from
+ * `start`'s the first time; a run whose lock is busy waits for the next tick. J9 and J10 drop a run once it is done or
+ * its tick fails.
+ */
+async function scoringTick(context: SkillContext, start: SkillState): Promise<SkillState> {
+  let state = start;
+
+  for (const run of traced(context, scoringTickRow(start))?.runs ?? []) {
+    const taken = await context.locks.take(run, async (lock) => {
+      const read = await readSkillState(context.config, run);
+      const child = read.kind === 'found' ? read.state : scoringSkillState(state, run, context.now().toISOString());
+      const ticked = await runTick(context, lock, child, 'call');
+      await writeSkillState(context.config, lock, ticked.state, context.env.secrets);
+
+      return ticked;
+    }, 0);
+
+    if (taken.kind === 'busy') continue;
+    const { state: ticked, error } = taken.value;
+    const labels = scoredLabels(ticked.done?.outputs);
+    const row = traced(context, scoredRow(state, error ? { run, ticked, labels, error } : { run, ticked, labels }));
+
+    if (row) state = row.state;
+  }
+
+  return state;
+}
+
+/** The skill states of the runs `state`'s `scoring` lists, as last saved; one not saved yet has nothing to show. */
+async function scoringStates(context: SkillContext, state: SkillState): Promise<SkillState[]> {
+  const read = await Promise.all(state.scoring.map(({ run }) => readSkillState(context.config, run)));
+
+  return read.flatMap((found) => (found.kind === 'found' ? [found.state] : []));
 }
 
 /**
  * The row an open attempt takes as a tick starts: its stored report is sent again (P11), it leaves a queue whose holder
- * closed (D9), or its runner is gone (C10, C11).
+ * closed (D9), or its runner is gone (C10, C11, C14).
  */
-async function attemptCheckRow(context: SkillContext, state: SkillState, open: AttemptState): Promise<MovedWithEffects<'P11' | 'D9' | 'C10' | 'C11'> | undefined> {
+async function attemptCheckRow(context: SkillContext, state: SkillState, open: AttemptState): Promise<MovedWithEffects<'P11' | 'D9' | 'C10' | 'C11' | 'C14'> | undefined> {
   switch (open.phase) {
     case 'reporting':
       return resendRow(state, open.attempt);
@@ -187,7 +222,7 @@ async function attemptCheckRow(context: SkillContext, state: SkillState, open: A
 export function plannedState(context: SkillContext, run: RunId, planned: StartRun): SkillState {
   return newSkillState({
     run, driver: driverIdentity('skill', context.cwd), invocation: context.invocation, options: { parallel: planned.parallel, hitl: planned.hitl, mode: context.mode },
-    host: planned.host, session: context.session, tool: context.tool, at: context.now().toISOString(), judge: planned.judge,
+    sessionHost: planned.sessionHost, session: context.session, tool: context.tool, at: context.now().toISOString(), judge: planned.judge,
   });
 }
 
@@ -214,25 +249,33 @@ async function stepTick(context: SkillContext, lock: RunLock, start: SkillState,
   let state = start;
   let spawned = false;
 
-  const apply = async (effects: readonly Effect[]): Promise<void> => {
-    const applied = await applyEffects(context, lock, state, effects);
+  const unqueued: AttemptId[] = [];
+
+  const apply = async (effects: readonly Effect[]): Promise<Applied> => {
+    const applied = await applyEffects(context, lock, state, effects, unqueued);
     state = applied.state;
     spawned = spawned || applied.spawned;
+
+    return applied;
   };
 
   for (const open of start.attempts) {
     const moved = traced(context, await attemptCheckRow(context, state, open));
 
     if (!moved) continue;
+
+    if (moved.row === 'D9') unqueued.push(open.attempt);
     state = moved.state;
     await apply(moved.effects);
   }
 
   let probed = false;
+  // Set once the run could not be offered to a person: the engine then fails the steps only one can take.
+  let unoffered: PersonHandoff | undefined;
 
   for (;;) {
     const version = state.done ? await context.client.runVersion(state.run) : undefined;
-    const ticked = traced(context, tickRow(state, { role, version }));
+    const ticked = traced(context, tickRow(state, { role, version, unqueued }));
 
     if (!('request' in ticked)) return { state, spawned };
 
@@ -242,20 +285,36 @@ async function stepTick(context: SkillContext, lock: RunLock, start: SkillState,
 
     // The engine reads an absent autoApprove and an undefined one alike, and the CLI's JSON drops it.
     const body = {
-      driver: { ...state.driver, can: canFor(state.host.kind === 'chosen' ? state.host.id : undefined) }, running: request.running, canTakeLease: request.canTakeLease,
+      driver: { ...state.driver, can: { ...canFor(state.host.kind === 'chosen' ? state.host.id : undefined), confined: confinedCan(state) } }, running: request.running, queued: request.queued, canTakeLease: request.canTakeLease,
       runMode: state.options.mode, autoApprove: request.autoApprove ? true : undefined,
     };
 
-    const answer = await context.client.next(state.run, body);
+    const handoff = unoffered ?? request.handoff;
+    // The tools a usage limit holds now, so the engine holds the steps on them rather than lease one to fail again.
+    const limits = UsageLimits.open({ kept: state.usage });
+    const now = context.now();
+    const limitedTools = limits.held(now.getTime());
+    const childTool = state.orchestrator.tool ?? context.tool;
+    const options = { ...(handoff !== undefined && { handoff }), ...(Object.keys(limitedTools).length > 0 && { limitedTools, toolFor: () => childTool }) };
+    const answer = await context.client.next(state.run, body, options);
     const at = context.now().toISOString();
-    const { reply, cancelled } = engineReply(state.run, answer);
+    const { reply, cancelled, deadlines } = engineReply(state.run, answer);
+    state = traced(context, startedRow(state, startedOf(answer)))?.state ?? state;
     const sameEnd = reply.kind === 'done' && reply.out && state.done !== undefined && canonicalJson(endOf(reply)) === canonicalJson(endOf(state.done));
     state = traced(context, reopenedRow(state, { reply, sameEnd }))?.state ?? state;
 
     for (const attempt of cancelled) state = traced(context, cancelledRow(state, { attempt, at }))?.state ?? state;
+
+    for (const restarted of deadlines) state = traced(context, deadlineRow(state, restarted))?.state ?? state;
     state = traced(context, gateCheckRow(state, reply))?.state ?? state;
+    const givingUp = traced(context, giveUpRow(state, reply));
+
+    // A step given up lets the run go on, so the engine is asked again; one it refused waits as D14 says.
+    if (givingUp && (await apply(givingUp.effects)).refused === undefined) continue;
     const ended = reply.kind === 'done' && !state.done ? await context.client.runVersion(state.run) : undefined;
-    const replied = traced(context, replyRow(state, { reply, at, version: ended }));
+    const limitedBy = reply.kind === 'wait' ? [...new Set(reply.held.flatMap(({ limitedTool }) => (limitedTool === undefined ? [] : [limitedTool])))] : [];
+    const idle = limitedBy.length > 0 ? limits.whenIdle(now.getTime(), limitedBy, { attended: state.options.mode === 'attended' }) : undefined;
+    const replied = traced(context, replyRow(state, { reply, at, version: ended, idle }));
 
     if (!replied) return { state, spawned };
 
@@ -266,9 +325,22 @@ async function stepTick(context: SkillContext, lock: RunLock, start: SkillState,
     state = replied.state;
     await apply(replied.effects);
 
+    if (replied.row === 'D30' || replied.row === 'D37') {
+      const offered = traced(context, offeredRow({ steps: replied.offer, offered: await context.client.offer(state.run, state.driver.workspace), limit: replied.row === 'D37' ? replied.idle.reason : undefined }));
+
+      if (offered.row === 'D38') return { state, spawned, waiting: offered.waiting, turn: offered.turn };
+
+      if (offered.row === 'D32') {
+        unoffered = offered.handoff;
+        continue;
+      }
+
+      return { state, spawned, waiting: replied.waiting, turn: offered.turn };
+    }
+
     if (!probed && traced(context, heldProbeRow(reply))) {
       probed = true;
-      const probe = engineReply(state.run, await context.client.next(state.run, { ...body, canTakeLease: false })).reply;
+      const probe = engineReply(state.run, await context.client.next(state.run, { ...body, canTakeLease: false }, options)).reply;
       state = traced(context, gateCheckRow(state, probe))?.state ?? state;
       const asked = probe.kind === 'hitl' ? traced(context, replyRow(state, { reply: probe, at })) : undefined;
 
@@ -327,11 +399,16 @@ async function called(context: SkillContext, lock: RunLock, same: Literal, input
       published: input.resume !== undefined, claim: input.resume !== undefined && input.resume.claim !== 'lacking', ceiling: ceilingOf(context.config), can: canFor(undefined),
     });
 
-    const local = carried ? localReason(carried.description) : undefined;
-    const attended = carried ? attendedNow(carried) : undefined;
+    // A run it cannot read may need either, so it is refused too, rather than claimed for nobody to drive.
+    if (carried.kind === 'failed') {
+      return { answer: { error: errorOf(traced(context, unreadBeforeClaimRow(run, carried.failure)).answer, { invocation: context.invocation, same, localTool }) } };
+    }
 
-    if (carried && (local !== undefined || attended !== undefined)) {
-      const readied: RunReadied = { kind: 'ready', installed: false, ...carried, judging: { kind: 'none' } };
+    const local = carried.kind === 'carried' ? localReason(carried.description) : undefined;
+    const attended = carried.kind === 'carried' ? attendedNow(carried) : undefined;
+
+    if (carried.kind === 'carried' && (local !== undefined || attended !== undefined)) {
+      const readied: RunReadied = { kind: 'ready', installed: false, description: carried.description, status: carried.status, judging: { kind: 'none' } };
       const refused = traced(context, readiedRow({ run, readied, kept: false, mode: context.mode, local, attended, needsTool: false, answers, confirmed }));
 
       if (refused && 'answer' in refused) return { answer: { error: errorOf(refused.answer, { invocation: context.invocation, same, localTool }) } };
@@ -340,7 +417,7 @@ async function called(context: SkillContext, lock: RunLock, same: Literal, input
 
   if (input.resume !== undefined || (input.takeover && !state)) {
     const readied = await context.client.resume(run, {
-      lock, claim: input.resume === undefined ? 'none' : input.resume.claim, checkout: context.cwd, ceiling: ceilingOf(context.config), can: canFor(undefined), tool: context.tool,
+      lock, claim: input.resume === undefined ? 'none' : input.resume.claim, takeover: { mode: context.mode, confirmed }, checkout: context.cwd, ceiling: ceilingOf(context.config), can: { ...canFor(undefined), confined: await sessionOffers(context.tool) }, tool: context.tool,
     });
 
     const local = readied.kind === 'ready' ? localReason(readied.description) : undefined;
@@ -350,6 +427,19 @@ async function called(context: SkillContext, lock: RunLock, same: Literal, input
       run, readied, kept: state !== undefined, mode: context.mode, local, attended, answers, confirmed,
       needsTool: readied.kind === 'ready' && needsTool(readied.description, { tool: context.tool, judged: answers.judge !== false }),
     }));
+
+    // A --confirmed that answered the takeover answered no invoke: ask of the run (R22), asked now that the run is this
+    // install's, so the same call with --confirmed answers it.
+    const asked = readied.kind === 'ready' && readied.tookOverActive && confirmed
+      ? traced(context, invokeRow(await context.client.resumeRefusal(run, { caller: { evidence: context.evidence, confirmed: false, mode: context.mode }, published: false }), context.mode))
+      : undefined;
+
+    if (asked) {
+      // The takeover installed the published run over a skill.json kept here, which made it stale, as for R28.
+      if (state !== undefined) await removeSkillState(context.config, lock);
+
+      return { answer: { error: errorOf(asked.answer, { invocation: context.invocation, same, localTool, tool: input.resume?.tool }) } };
+    }
 
     if (taken && 'answer' in taken) {
       // R28 with a skill.json kept here comes after the resume installed the published run over it, which made it stale: the
@@ -376,17 +466,22 @@ async function called(context: SkillContext, lock: RunLock, same: Literal, input
 }
 
 /** What still needs a person to continue a run: nothing once it ended, since a resume then only readies it as it ended. */
-function attendedNow(run: Pick<Extract<RunReadied, { kind: 'ready' }>, 'description' | 'settled' | 'status'>): string | undefined {
-  return run.status === 'running' ? attendedReason(run.description, 'continue', new Set(run.settled)) : undefined;
+function attendedNow(run: Pick<Extract<RunReadied, { kind: 'ready' }>, 'description' | 'status'>): string | undefined {
+  return run.status === 'running' ? attendedReason(run.description, 'continue') : undefined;
 }
 
-/** The turn of `state` as `answer` renders it, from the events the session has not seen and why the run waits. */
-function rendered(state: SkillState, answer: TurnAnswer, input: { events: TurnEvent[]; waiting?: Waiting; localTool?: string }): Turn {
+/**
+ * The turn of `state` as `answer` renders it, from the events the session has not seen, why the run waits, and the runs
+ * that score its passes (J8). A run that scores another's pass leads back to that run, which drives it.
+ */
+function rendered(state: SkillState, answer: TurnAnswer, input: { events: TurnEvent[]; waiting?: Waiting; localTool?: string; scoring?: readonly SkillState[] }): Turn {
+  const back = state.scores ?? state.run;
+
   const after = answer.after === 'none' ? undefined
-    : { kind: answer.after, run: answer.after === 'wake' ? nextLiteral(state.invocation, state.run) : pollLiteral(state.invocation, state.run) };
+    : { kind: answer.after, run: answer.after === 'wake' ? nextLiteral(state.invocation, back) : pollLiteral(state.invocation, back) };
 
   return turnOf(state, {
-    events: answer.events === 'unseen' ? input.events : [], after, waiting: input.waiting, quiet: answer.quiet ? true : undefined, localTool: input.localTool,
+    events: answer.events === 'unseen' ? input.events : [], after, waiting: input.waiting, quiet: answer.quiet ? true : undefined, localTool: input.localTool, scoring: input.scoring, offered: answer.offered,
   });
 }
 
@@ -400,25 +495,26 @@ async function finish(context: SkillContext, lock: RunLock, state: SkillState, t
   const events = unseenEvents(state, context.session);
   const shown = traced(context, turnRow(state, { session: context.session, ticked }));
   await writeSkillState(context.config, lock, shown.state, context.env.secrets);
+  const scoring = await scoringStates(context, shown.state);
 
-  return { data: { turn: rendered(shown.state, shown.turn, { events, waiting: shown.waiting, localTool: runPromptTool(context, shown.state) }) } };
+  return { data: { turn: rendered(shown.state, shown.turn, { events, waiting: shown.waiting, localTool: runPromptTool(context, shown.state), scoring }) } };
 }
 
 /**
  * A `resume --driver skill`: `claim`, which runs it takes from teamai-reports; `confirmed`, the person's yes to
  * continue a run of an `invoke: ask` workflow; `answers`, its options.
  */
-interface Resume { claim: ResumeClaim; confirmed: boolean; answers: ResumeAnswers; tool?: ToolId }
+interface Resume { claim: ResumeClaim; confirmed: boolean; answers: ResumeAnswers; tool?: string }
 
 /**
- * A call that answers with a turn at once: `next`, a takeover, a resume, an answer to the host question, an ack, a place
- * the host made, or an answer to a gate.
+ * A call that answers with a turn at once: `next`, a takeover, a resume, an answer to the session host question, an ack, a place
+ * the session host made, or an answer to a gate.
  */
 export type ForegroundCall =
   | { kind: 'next' }
   | { kind: 'takeover'; confirmed: boolean }
   | ({ kind: 'resume' } & Resume)
-  | { kind: 'choose'; choice: HostChoice }
+  | { kind: 'choose'; choice: SessionHostChoice }
   | { kind: 'ack'; attempt: AttemptId }
   | { kind: 'adopt'; attempt: AttemptId; dir: string }
   | { kind: 'respond'; step: string; pass: number; choice: string };
@@ -448,7 +544,7 @@ function literalOf(invocation: Invocation, run: RunId, call: ForegroundCall): Li
     }
 
     case 'choose':
-      return chooseHostLiteral(invocation, run, call.choice);
+      return chooseSessionHostLiteral(invocation, run, call.choice);
     case 'ack':
       return ackLiteral(invocation, run, call.attempt);
     case 'adopt':
@@ -471,13 +567,13 @@ async function callRowOf(context: SkillContext, state: SkillState, call: Foregro
     case 'resume':
       return undefined;
     case 'choose':
-      return chooseRow(state, { choice: call.choice, profile: HOST_PROFILES[call.choice] });
+      return chooseRow(state, { choice: call.choice, profile: SESSION_HOST_PROFILES[call.choice], judgeTool: sessionJudgeTool(state), judge: await sessionJudgeOn(state, call.choice) });
     case 'ack':
       return ackRow(state, call.attempt);
     case 'adopt':
       return adoptRow(state, { attempt: call.attempt, dir: call.dir, at: context.now().toISOString() });
     case 'respond': {
-      const answer = await context.client.respond(state.run, call.step, call.choice, { pass: call.pass, via: { kind: 'skill', driver: state.driver } });
+      const answer = await context.client.respond(state.run, call.step, call.choice, { pass: call.pass, via: { kind: 'skill', driver: state.driver, queued: queuedAttempts(state) } });
 
       return respondedRow(state, respondReply(answer));
     }
@@ -488,6 +584,13 @@ async function callRowOf(context: SkillContext, state: SkillState, call: Foregro
       return unhandled;
     }
   }
+}
+
+/** The confined judge of the session's tool, probed only when `choice` is a session host that starts no child agent for a session judge. */
+async function sessionJudgeOn(state: SkillState, choice: SessionHostChoice): Promise<ConfinedJudge | undefined> {
+  const tool = sessionJudgeTool(state);
+
+  return SESSION_HOST_PROFILES[choice].startsChildAgent || tool === undefined ? undefined : sessionToolJudge(tool);
 }
 
 /**
@@ -518,7 +621,7 @@ async function invokeRefused(context: SkillContext, run: RunId, call: Extract<Fo
 
   if (drivesRun(read.kind === 'found' ? read.state : undefined, context.session)) return undefined;
   const caller = { evidence: context.evidence, confirmed: call.confirmed, mode: context.mode };
-  const refused = traced(context, invokeRow(await context.client.resumeRefusal(run, { caller, published: call.kind === 'resume' })));
+  const refused = traced(context, invokeRow(await context.client.resumeRefusal(run, { caller, published: call.kind === 'resume', claim: call.kind === 'resume' && call.claim === 'any' }), context.mode));
 
   if (!refused) return undefined;
   const confirmed = literalOf(context.invocation, run, { ...call, confirmed: true });
@@ -620,7 +723,8 @@ export async function agentReport(context: SkillContext, run: RunId, call: { att
     if ('answer' in read) return read.answer;
     const { state } = read;
     const result = await readChildResult({ config: context.config, run, attempt });
-    const taken = traced(context, reportRow(state, { attempt, modelUnavailable: call.modelUnavailable, result }));
+    await AttemptResult.mask(attemptResultPath(context.config, run, attempt), context.env.secrets);
+    const taken = traced(context, reportRow(state, { attempt, modelUnavailable: call.modelUnavailable, result, session: context.session, tool: context.tool }));
 
     if (!taken) return { data: { runner: { attempt, status: 'gone' } } };
 
@@ -677,13 +781,14 @@ export async function poll(context: SkillContext, run: RunId): Promise<SkillAnsw
       }
 
       const events = unseenEvents(result.state, context.session);
-      const polled = traced(context, pollRow(result.state, { session: context.session, busy: false, boundReached, ticked: result }));
+      const scoring = await scoringStates(context, result.state);
+      const polled = traced(context, pollRow(result.state, { session: context.session, busy: false, boundReached, ticked: result, scoringWaits: scoringWaits(scoring) }));
       last = 'state' in polled ? polled.state : result.state;
       await writeSkillState(context.config, lock, last, context.env.secrets);
 
       if (!('turn' in polled)) return 'sleep';
 
-      return { data: { turn: rendered(last, polled.turn, { events, waiting: polled.waiting, localTool: runPromptTool(context, last) }) } };
+      return { data: { turn: rendered(last, polled.turn, { events, waiting: polled.waiting, localTool: runPromptTool(context, last), scoring }) } };
     }, 0);
 
     switch (ticked.kind) {
@@ -696,7 +801,7 @@ export async function poll(context: SkillContext, run: RunId): Promise<SkillAnsw
           break;
         }
 
-        const polled = traced(context, pollRow(last, { session: context.session, busy: true, boundReached, ticked: {} }));
+        const polled = traced(context, pollRow(last, { session: context.session, busy: true, boundReached, ticked: {}, scoringWaits: false }));
 
         if ('turn' in polled) return { data: { turn: rendered(polled.state, polled.turn, { events: [] }) } };
         break;

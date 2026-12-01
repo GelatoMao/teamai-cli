@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { syncScorersThenWorkflows } from '../scorers/team-sync.js';
 import { getDataHome, TeamaiConfigSchema, type LocalConfig, type TeamaiConfig } from '../types.js';
-import type { LocalToolRun } from '../workflow/drivers/local/local-tool-adapter.js';
+import { type StepRun } from '@teamai/runtime-tools';
 
 const state = vi.hoisted(() => ({
   config: undefined as LocalConfig | undefined,
@@ -23,19 +24,18 @@ vi.mock('../config.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../workflow/drivers/local/local-tool-adapter.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../workflow/drivers/local/local-tool-adapter.js')>();
-  const run = async (_tool: string, input: LocalToolRun) => {
+vi.mock('@teamai/runtime-tools', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@teamai/runtime-tools')>();
+  const run = async (_tool: string, input: StepRun) => {
     state.runs.push({ agent: input.agent });
     return { started: true as const, exitCode: 0 };
   };
-  return { ...actual, createLocalToolAdapter: () => ({ run, runInteractive: run }) };
+  return { ...actual, toolsStepRuntime: (deps: Parameters<typeof actual.toolsStepRuntime>[0]) => actual.toolsStepRuntime({ ...deps, launcher: { run, runInteractive: run } }) };
 });
 
 import { knownSecrets } from '../env-resolution.js';
 import { resolveProjectDataHome } from '../config.js';
-import { setStderrOnly } from '../utils/logger.js';
-import { syncWorkflowDefinitions } from '../workflow/cache.js';
+import { setStderrOnly } from '@teamai/shared/log';
 import { startRun } from '../workflow/engine.js';
 import { readRun } from '../workflow/store.js';
 import { workflowResume, workflowStart } from '../workflow-commands.js';
@@ -103,7 +103,7 @@ ${project ? '    workspace: new\n' : ''}`);
     repo: { localPath: knowledge, remote: 'local', kind: 'self' }, username: 'tester', scope: 'user', additionalRoles: [], dataHome: path.join(root, 'data'),
     workflows: { tools: { default: 'opencode' } },
   };
-  await syncWorkflowDefinitions(state.config);
+  await syncScorersThenWorkflows(state.config);
   vi.spyOn(process, 'cwd').mockReturnValue(checkout);
   vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   return { checkout };

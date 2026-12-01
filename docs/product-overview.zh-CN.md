@@ -2,7 +2,7 @@
 
 安装和日常使用在[使用指南](usage-guide.zh-CN.md)。
 
-TeamAI 把团队的 skills、rules、agents、learnings、models、MCP 等 AI 资产放在一个 git 仓库里，同步到每个人的 AI 工具。
+TeamAI 把团队的 skills、rules、agents、learnings、models、MCP 等 Agent 资源放在一个 git 仓库里，同步到每个人的 AI 工具。
 
 ---
 
@@ -14,7 +14,7 @@ TeamAI 把团队的 skills、rules、agents、learnings、models、MCP 等 AI �
 | **Team Context** (beta) | Agent 能搜到团队记下的经验和代码结构 | [团队上下文](guide/zh-CN/knowledge.md) |
 | **Team Improvement** (beta) | 会话里的经验写回团队，看团队怎么用 AI | [Dashboard](guide/zh-CN/dashboard.md)、[使用统计上报](guide/zh-CN/reporting.md)、[评分器](guide/zh-CN/scorers.md) |
 
-各 Agent 支持哪些能力，见 README 的[产品概览](../README.zh-CN.md#产品概览)。Git 平台支持 GitHub、GitLab、GitCode、CNB、TGit 和私有 Git 服务。
+各 Agent 支持哪些能力，见 README 的[产品概览](../README.zh-CN.md#产品概览)。Git 平台支持 GitHub、GitLab、GitCode、Codeup、CNB、TGit 和私有 Git 服务。
 
 ## 怎么流转
 
@@ -30,7 +30,7 @@ SessionStart hook → teamai pull → 各个 AI 工具
 |------|------|
 | Skills | `skills/<name>/SKILL.md` |
 | Rules | `rules/*.md` |
-| 共享指令 | `claudemd/*.md` |
+| 共享指令 | `claudemd/*.md`（或 `agentsmd/*.md`） |
 | Agents | `agents/<name>.yaml` |
 | 团队文化 | `culture.md` |
 | Env | `env/env.yaml` |

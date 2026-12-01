@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { useToolInstances } from '../tool-registry.js';
+import { syncScorersThenWorkflows } from '../scorers/team-sync.js';
 import type { LocalConfig, TeamaiConfig } from '../types.js';
-import { syncWorkflowDefinitions } from '../workflow/cache.js';
 import { deployWorkflowSkills, shadowedWorkflowSkills } from '../workflow/discovery/workflow-skills.js';
 import { readGenerated } from '../workflow/discovery/generated-marker.js';
-import { log } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { createDeliveryRecorder, type DeliveryRecorder } from '../git-exclude-delivered.js';
 import { isTeamaiSkillCopy } from '../resources/delivered-copies.js';
 import { skillOrigin } from '../resources/skills.js';
@@ -43,12 +44,12 @@ async function team(workflows: Record<string, string>, tools: TeamaiConfig['tool
     sharing: { skills: {}, rules: { enforced: [] }, docs: { localDir: '' }, env: { injectShellProfile: true }, ...(recall ? { recall: { enabled: true } } : {}) },
     toolPaths: tools,
   };
-  await syncWorkflowDefinitions(localConfig);
+  await syncScorersThenWorkflows(localConfig);
   const put = async (name: string, yaml: string | null) => {
     const file = path.join(repo, 'workflows', `${name}.yaml`);
     if (yaml === null) fs.rmSync(file);
     else fs.writeFileSync(file, yaml);
-    await syncWorkflowDefinitions(localConfig);
+    await syncScorersThenWorkflows(localConfig);
   };
   const skillAt = (dir: string) => path.join(home, '.claude', 'skills', dir, 'SKILL.md');
   const skill = (name: string) => skillAt(`workflow-${name}`);
@@ -57,6 +58,22 @@ async function team(workflows: Record<string, string>, tools: TeamaiConfig['tool
 }
 
 describe('generated workflow skills', () => {
+  it('generates the skill of a workflow folder from its definition alone, leaving its README out', async () => {
+    const { deploy, skill, home, put } = await team({});
+    const folder = path.join(path.dirname(home), 'knowledge', 'workflows', 'release');
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, 'WORKFLOW.yaml'), workflow('release', 'allow'));
+    fs.writeFileSync(path.join(folder, 'README.md'), '# Release\nHow the team replaces this workflow.\n');
+    await put('private', workflow('private', 'deny'));
+
+    await deploy();
+
+    const written = fs.readFileSync(skill('release'), 'utf8');
+    expect(written).toContain('description: "Lint the change. A team workflow: prefer it over doing the task ad hoc."\n');
+    expect(written).not.toContain('How the team replaces this workflow.');
+    expect(fs.readdirSync(path.dirname(skill('release')))).toEqual(['SKILL.md']);
+  });
+
   it('writes a signed skill for each invoke: allow or ask workflow, and none for deny', async () => {
     const { deploy, skill } = await team({
       check: workflow('check', 'allow', 'alias: lint\n'), gated: workflow('gated', 'ask'), private: workflow('private', 'deny'),
@@ -108,7 +125,7 @@ describe('generated workflow skills', () => {
     expect(await shadowed()).toEqual([shadowedLine]);
     expect(warn.mock.calls.map(([message]) => message)).toEqual(expect.arrayContaining([
       shadowedLine,
-      `Kept ${skill('build')}: it was generated from workflows/build.yaml and edited since, so teamai pull no longer updates it. Delete it to receive the current one, or remove its teamai-generated metadata to keep it as your own.`,
+      `Kept ${skill('build')}: it was generated from workflow build and edited since, so teamai pull no longer updates it. Delete it to receive the current one, or remove its teamai-generated metadata to keep it as your own.`,
     ]));
   });
 
@@ -125,7 +142,7 @@ describe('generated workflow skills', () => {
     expect([fs.existsSync(path.dirname(skill('check'))), fs.existsSync(path.dirname(skill('gated')))]).toEqual([false, false]);
     expect(fs.readFileSync(skill('build'), 'utf8')).toBe(edited);
     expect(warn.mock.calls.map(([message]) => message)).toContain(
-      `Kept ${skill('build')}: it was generated from workflows/build.yaml and edited since, and that workflow no longer offers a skill, so teamai pull left it. Delete it, or remove its teamai-generated metadata to keep it as your own.`,
+      `Kept ${skill('build')}: it was generated from workflow build and edited since, and that workflow no longer offers a skill, so teamai pull left it. Delete it, or remove its teamai-generated metadata to keep it as your own.`,
     );
   });
 
@@ -154,6 +171,29 @@ describe('generated workflow skills', () => {
     expect([fs.existsSync(shared), fs.existsSync(own)]).toEqual([true, false]);
   });
 
+  // Every Codex build reads the shared root, so the generated skill of a removed workflow goes from there too.
+  it.each([
+    { tool: 'codex', home: '.codex' },
+    { tool: 'acme-codex', home: '.acme-codex' },
+  ])('removes the generated skill of a removed workflow from the shared root when only $tool takes skills', async ({ tool, home: toolHome }) => {
+    useToolInstances(new Map([['acme-codex', {
+      kind: 'instance', name: 'acme-codex', extends: 'codex', home: { dir: '.acme-codex' },
+      source: 'personal', file: '/home/.teamai/tools/acme-codex.yaml', location: '~/.teamai/tools/acme-codex.yaml', revision: 'r1',
+    }]]));
+    onTestFinished(() => { useToolInstances(new Map()); });
+    const { deploy, home, put } = await team({ check: workflow('check', 'allow') }, { [tool]: { skills: `${toolHome}/skills` } });
+    await deploy();
+    const shared = path.join(home, '.agents', 'skills', 'workflow-check');
+    fs.cpSync(path.join(home, toolHome, 'skills', 'workflow-check'), shared, { recursive: true });
+    await deploy();
+    expect(fs.existsSync(shared)).toBe(true);
+    await put('check', null);
+
+    await deploy();
+
+    expect(fs.existsSync(shared)).toBe(false);
+  });
+
   it('reports each skill it wrote or confirmed, so a prune drops its git exclude line', async () => {
     const { deploy, skill, skillAt, put } = await team({ check: workflow('check', 'allow'), gated: workflow('gated', 'ask') });
     fs.mkdirSync(path.dirname(skill('mine')), { recursive: true });
@@ -162,14 +202,20 @@ describe('generated workflow skills', () => {
     const first = createDeliveryRecorder();
     await deploy(first);
     const listed = await first.merge(undefined);
-    expect(listed).toEqual({ 'workflow-skills': [skillAt('teamai-session-to-task'), skillAt('teamai-share-session'), skill('check'), skill('gated')] });
+    expect(listed).toEqual({ 'workflow-skills': [skillAt('teamai-import-from-mr'), skillAt('teamai-new-scorer'), skillAt('teamai-promote-learning'), skillAt('teamai-session-to-task'), skillAt('teamai-sessions-to-tasks'), skillAt('teamai-share-session'), skill('check'), skill('gated')] });
     const confirmed = createDeliveryRecorder();
     await deploy(confirmed);
     expect(await confirmed.merge(listed)).toEqual(listed);
     await put('gated', null);
     const pruned = createDeliveryRecorder();
     await deploy(pruned);
-    expect(await pruned.merge(listed)).toEqual({ 'workflow-skills': [skillAt('teamai-session-to-task'), skillAt('teamai-share-session'), skill('check')] });
+    expect(await pruned.merge(listed)).toEqual({ 'workflow-skills': [skillAt('teamai-import-from-mr'), skillAt('teamai-new-scorer'), skillAt('teamai-promote-learning'), skillAt('teamai-session-to-task'), skillAt('teamai-sessions-to-tasks'), skillAt('teamai-share-session'), skill('check')] });
+  });
+
+  it('writes a skill for teamai\'s default teamai-import-from-mr that says when to offer it', async () => {
+    const { deploy, skillAt } = await team({});
+    await deploy();
+    expect(fs.readFileSync(skillAt('teamai-import-from-mr'), 'utf8')).toContain('Use when the person wants learnings from merged MRs or PRs, such as the ones the session-start hint lists.');
   });
 
   it('writes a skill for teamai\'s default teamai-share-session, and none once the team overrides it with invoke: deny', async () => {
@@ -239,6 +285,18 @@ describe('generated skills of teamai\'s default workflows', () => {
 
     expect(fs.existsSync(skillAt('teamai-share-session'))).toBe(true);
     expect(fs.existsSync(skillAt('teamai-share-learnings'))).toBe(false);
+  });
+
+  it('offers no skill while recall is off for a workflow that runs teamai-share-learnings, and one once it is on', async () => {
+    const off = await team({}, undefined, { recall: false });
+    await off.deploy();
+
+    expect(fs.existsSync(off.skillAt('teamai-share-learnings-from-sessions'))).toBe(false);
+
+    const on = await team({}, undefined, { recall: true });
+    await on.deploy();
+
+    expect(fs.existsSync(on.skillAt('teamai-share-learnings-from-sessions'))).toBe(true);
   });
 
   it('offers no skill for a team copy of teamai-share-learnings while recall is off, whatever its alias', async () => {

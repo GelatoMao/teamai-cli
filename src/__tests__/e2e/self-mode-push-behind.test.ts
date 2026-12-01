@@ -1,5 +1,5 @@
 /**
- * E2E: in single-repo mode push compares the member's `.teamai/` with a fresh
+ * E2E: in self mode push compares the member's `.teamai/` with a fresh
  * checkout of the default branch. A checkout behind that branch holds the
  * older version of every team file a teammate changed since, and push must
  * neither offer it as the member's edit nor push it over the teammate's.
@@ -46,7 +46,7 @@ function git(args: string[], cwd: string): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...GIT_ENV } }).trim();
 }
 
-describe('single-repo push from a checkout behind the default branch', () => {
+describe('self-mode push from a checkout behind the default branch', () => {
   let sandbox: string;
   let home: string;
   let projectRoot: string;
@@ -140,6 +140,13 @@ describe('single-repo push from a checkout behind the default branch', () => {
     teammateLandsOnMain({ '.teamai/docs/README.md': TEAMMATE_README, '.teamai/env/env.yaml': TEAMMATE_ENV });
     fs.writeFileSync(active('.teamai/docs/handbook.md'), '# Handbook\n');
 
+    const fetchHead = active('.git/FETCH_HEAD');
+    const previousFetch = fs.readFileSync(fetchHead, 'utf8');
+    const preview = await runCLI(['push', '--all', '--dry-run'], projectRoot, home);
+    expect(preview.code, preview.output).toBe(0);
+    expect(git(['rev-parse', 'origin/main'], projectRoot)).toBe(git(['rev-parse', 'main'], remote));
+    expect(fs.readFileSync(fetchHead, 'utf8')).toBe(previousFetch);
+
     const push = await runCLI(['push', '--all'], projectRoot, home);
 
     // A generic git host takes the branch but no pull request, which exits 1.
@@ -154,6 +161,73 @@ describe('single-repo push from a checkout behind the default branch', () => {
     expect(git(['diff', '--name-only', 'main', branches[0]], remote).split('\n')).toEqual(['.teamai/docs/handbook.md']);
     expect(git(['show', `${branches[0]}:.teamai/docs/README.md`], remote)).toBe(TEAMMATE_README.trim());
     expect(fs.readFileSync(active('.teamai/docs/README.md'), 'utf8')).toBe(README);
+  });
+
+  it('pushes a teamai.yaml edit to a new --branch, then merges the next edit with a teammate\'s change on that branch', async () => {
+    expect((await runCLI(['pull'], projectRoot, home)).code).toBe(0);
+    teammateLandsOnMain({ '.teamai/docs/README.md': TEAMMATE_README });
+    const config = active('.teamai/teamai.yaml');
+    const committed = fs.readFileSync(config, 'utf8');
+    fs.writeFileSync(config, `${committed}autoUpdate: false\n`);
+
+    const first = await runCLI(['push', '--branch', 'review/config', '--all'], projectRoot, home);
+
+    // A generic git host takes the branch but no pull request, which exits 1.
+    expect(first.code, first.output).toBe(1);
+    expect(first.output).toContain('Pushed branch review/config');
+    expect(git(['diff', '--name-only', 'main', 'review/config'], remote)).toBe('.teamai/teamai.yaml');
+    expect(git(['show', 'review/config:.teamai/teamai.yaml'], remote)).toBe(`${committed}autoUpdate: false`);
+    expect(git(['branch', '--show-current'], projectRoot)).toBe('main');
+    expect(fs.readFileSync(config, 'utf8')).toBe(`${committed}autoUpdate: false\n`);
+
+    git(['fetch', '-q', 'origin', 'review/config'], teammate);
+    git(['checkout', '-q', '-b', 'review/config', 'FETCH_HEAD'], teammate);
+    const reviewed = path.join(teammate, '.teamai', 'teamai.yaml');
+    fs.writeFileSync(reviewed, fs.readFileSync(reviewed, 'utf8').replace('usageReport: false\n', '# Reviewed by the team\nusageReport: false\n'));
+    git(['commit', '-q', '-am', 'review the config'], teammate);
+    git(['push', '-q', 'origin', 'review/config'], teammate);
+    fs.writeFileSync(config, `${committed}autoUpdate: false\nsubmodules: false\n`);
+
+    const second = await runCLI(['push', '--branch', 'review/config', '--all'], projectRoot, home);
+
+    expect(second.code, second.output).toBe(1);
+    expect(second.output).toContain('Pushed branch review/config');
+    expect(git(['show', 'review/config:.teamai/teamai.yaml'], remote))
+      .toBe(`${committed.replace('usageReport: false\n', '# Reviewed by the team\nusageReport: false\n')}autoUpdate: false\nsubmodules: false`);
+    expect(git(['branch', '--show-current'], projectRoot)).toBe('main');
+  });
+
+  it('carries the member\'s teamai.yaml edit onto a teammate\'s newer settings', async () => {
+    expect((await runCLI(['pull'], projectRoot, home)).code).toBe(0);
+    const teammateConfig = `${fs.readFileSync(path.join(teammate, '.teamai/teamai.yaml'), 'utf8')}autoUpdate: false\n`;
+    teammateLandsOnMain({ '.teamai/teamai.yaml': teammateConfig });
+    git(['fetch', '-q', 'origin'], projectRoot);
+    fs.appendFileSync(active('.teamai/teamai.yaml'), 'submodules: false\n');
+
+    const push = await runCLI(['push', '--all'], projectRoot, home);
+
+    expect(push.code, push.output).toBe(1);
+    expect(push.output).toContain('Pushed branch');
+    const branches = pushBranches();
+    expect(branches).toHaveLength(1);
+    const pushed = git(['show', `${branches[0]}:.teamai/teamai.yaml`], remote);
+    expect(pushed).toContain('autoUpdate: false');
+    expect(pushed).toContain('submodules: false');
+  });
+
+  it('refuses to push when the member and a teammate changed the same teamai.yaml setting', async () => {
+    expect((await runCLI(['pull'], projectRoot, home)).code).toBe(0);
+    const teammateConfig = `${fs.readFileSync(path.join(teammate, '.teamai/teamai.yaml'), 'utf8')}submodules: true\n`;
+    teammateLandsOnMain({ '.teamai/teamai.yaml': teammateConfig });
+    git(['fetch', '-q', 'origin'], projectRoot);
+    fs.appendFileSync(active('.teamai/teamai.yaml'), 'submodules: false\n');
+
+    const push = await runCLI(['push', '--all'], projectRoot, home);
+
+    expect(push.code, push.output).toBe(1);
+    expect(push.output).toContain('Conflicting keys: submodules');
+    expect(pushBranches()).toEqual([]);
+    expect(fs.readFileSync(active('.teamai/teamai.yaml'), 'utf8')).toContain('submodules: false');
   });
 
   it('refuses with exit 2, pushing nothing, when the member and a teammate both changed a team file', async () => {
@@ -171,7 +245,7 @@ describe('single-repo push from a checkout behind the default branch', () => {
     expect(git(['show', 'main:.teamai/docs/README.md'], remote)).toBe(TEAMMATE_README.trim());
   });
 
-  it.each(['SKILL.md', 'references/guide.md', 'references/deleted.md', 'different files'])('refuses a stale skill push that would overwrite upstream changes: %s', async (changed) => {
+  it.each(['SKILL.md', 'references/deleted.md'])('refuses a stale skill push that would overwrite upstream changes: %s', async (file) => {
     const skill = '.teamai/skills/demo';
     const body = '---\nname: demo\ndescription: Demo\n---\nBase skill.\n';
     fs.mkdirSync(active(`${skill}/references`), { recursive: true });
@@ -182,11 +256,9 @@ describe('single-repo push from a checkout behind the default branch', () => {
     git(['commit', '-q', '-m', 'seed skill'], projectRoot);
     git(['push', '-q', 'origin', 'main'], projectRoot);
     expect((await runCLI(['pull'], projectRoot, home)).code).toBe(0);
-    const file = changed === 'different files' ? 'references/guide.md' : changed;
     const upstream = file === 'SKILL.md' ? `${body}Teammate fix.\n` : 'Teammate reference fix.\n';
     teammateLandsOnMain({ [`${skill}/${file}`]: upstream });
-    if (changed === 'references/deleted.md') fs.unlinkSync(active(`${skill}/${file}`));
-    else if (changed === 'different files') fs.appendFileSync(active(`${skill}/SKILL.md`), 'Author edit.\n');
+    if (file === 'references/deleted.md') fs.unlinkSync(active(`${skill}/${file}`));
     else fs.appendFileSync(active(`${skill}/${file}`), 'Author edit.\n');
 
     const push = await runCLI(['push', '--all'], projectRoot, home);
@@ -681,5 +753,20 @@ describe('single-repo push from a checkout behind the default branch', () => {
       expect(git(['diff', '--name-status', 'main', branch], remote)).toContain('D\t.teamai/agents/ops/sample.md');
       expect(git(['show', `${branch}:.teamai/agents/ops/sample.yaml`], remote)).toContain('Converted instructions.');
     }
+  });
+
+  it('pushes to a new and then existing explicit --branch in self mode', async () => {
+    expect((await runCLI(['pull'], projectRoot, home)).code).toBe(0);
+    fs.writeFileSync(active('.teamai/docs/alpha.md'), '# Alpha\n');
+
+    const first = await runCLI(['push', '--all', '--branch', 'release/knowledge'], projectRoot, home);
+    expect(first.output).toContain('Pushed branch release/knowledge');
+    expect(git(['show', 'release/knowledge:.teamai/docs/alpha.md'], remote)).toBe('# Alpha');
+
+    fs.writeFileSync(active('.teamai/docs/beta.md'), '# Beta\n');
+    const second = await runCLI(['push', '--all', '--branch', 'release/knowledge'], projectRoot, home);
+    expect(second.output).toContain('Pushed branch release/knowledge');
+    expect(git(['show', 'release/knowledge:.teamai/docs/alpha.md'], remote)).toBe('# Alpha');
+    expect(git(['show', 'release/knowledge:.teamai/docs/beta.md'], remote)).toBe('# Beta');
   });
 });

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { gitTracks, realFilePath } from './git-exclude.js';
+import { gitTracking, gitTracks, realFilePath } from './git-exclude.js';
 import { judgeTeamaiOnlyCodexHooks } from './hooks.js';
 import { holdsOnlyInstructionBlocks, resolveInstructionTargets } from './instruction-targets.js';
 import { installOf, locate, ownOf } from './locate.js';
@@ -10,7 +10,8 @@ import { judgeTeamaiOnlyMcpConfigs, opencodeV1Servers } from './mcp-reconcile.js
 import { opencodeDeliversThroughPlugin } from './opencode-hooks.js';
 import { opencodeContextReference, readOpencodeInstructionList, reconcileOpencodeInstructionSet } from './resources/opencode-config.js';
 import { RulesHandler } from './resources/rules.js';
-import { isJsonObject, resolveBaseDir, type JsonValue, type LocalConfig, type TeamaiConfig } from './types.js';
+import { resolveBaseDir, type LocalConfig, type TeamaiConfig } from './types.js';
+import { isJsonObject, type JsonValue } from '@teamai/shared/json';
 import { readFileSafe } from './utils/fs.js';
 
 // ─── teamai-only files (#915) ─────────────────────────────────
@@ -20,8 +21,8 @@ import { readFileSafe } from './utils/fs.js';
 //  teamai owns. While git does not track it, pull lists it in teamai's
 //  `delivered` git exclude block; once it holds anything else, it is the
 //  member's too, and git sees it again. Files: the project MCP configs with no
-//  per-member alternative (judgeTeamaiOnlyMcpConfigs), `.codex/hooks.json`
-//  (judgeTeamaiOnlyCodexHooks), internal Claude instruction files, and OpenCode's
+//  per-member alternative (judgeTeamaiOnlyMcpConfigs), `.codex/hooks.json` and
+//  a Codex instance's (judgeTeamaiOnlyCodexHooks), internal Claude instruction files, and OpenCode's
 //  `.opencode/opencode.json`.
 
 /**
@@ -54,8 +55,8 @@ export async function judgeTeamaiOnlyFiles(teamConfig: TeamaiConfig, localConfig
   const verdicts = [
     ...await judgeTeamaiOnlyMcpConfigs(teamConfig, localConfig),
     ...await judgeInternalClaudeInstructions(teamConfig, localConfig),
-    ...[await judgeTeamaiOnlyCodexHooks(teamConfig, localConfig), await judgeOpencodeInstructions(teamConfig, localConfig)]
-      .filter((verdict) => verdict !== null),
+    ...await judgeTeamaiOnlyCodexHooks(teamConfig, localConfig),
+    ...[await judgeOpencodeInstructions(teamConfig, localConfig)].filter((verdict) => verdict !== null),
   ];
 
   // One file judged twice (a team mapping two writers to it) is teamai-only only if both say so.
@@ -67,8 +68,9 @@ export async function judgeTeamaiOnlyFiles(teamConfig: TeamaiConfig, localConfig
   for (const [file, teamaiOnly] of byFile) {
     const tracking = await gitTracks(file);
 
-    if (tracking.kind === 'unknown') judged.push({ file, state: 'unknown', error: tracking.error });
-    else judged.push({ file, state: tracking.kind === 'tracked' ? 'tracked' : teamaiOnly ? 'teamai-only' : 'mixed' });
+    if (tracking.kind === 'unknown') {
+      if ((await gitTracking(file)).kind !== 'outside-repo') judged.push({ file, state: 'unknown', error: tracking.error });
+    } else judged.push({ file, state: tracking.kind === 'tracked' ? 'tracked' : teamaiOnly ? 'teamai-only' : 'mixed' });
   }
 
   return judged;

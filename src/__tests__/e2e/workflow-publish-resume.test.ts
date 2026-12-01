@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { REPORTS_LOCK_FILENAME } from '../../types.js';
 import { acquireLock, releaseLock } from '../../update.js';
+import { signalGroup } from '@teamai/shared/process-group';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const CLI = path.join(ROOT, 'dist', 'index.js');
@@ -53,6 +54,15 @@ steps:
         - id: edit
           workspace: continue
           command: node -e "const g = (...a) => require('child_process').execFileSync('git', a).toString().trim(); if (g('rev-parse', 'HEAD') !== '${commit}' || g('remote') !== '') process.exit(1); require('fs').writeFileSync('clean.txt', 'C')"
+`;
+
+// `wait` writes the run's scratch dir to the file HOLD_AT names, then runs until stopped.
+const HOLD = `schemaVersion: v1alpha1
+name: hold
+description: One step that runs until stopped.
+steps:
+  - id: wait
+    command: node -e "require('fs').writeFileSync(process.env.HOLD_AT + '.held', process.env.TEAMAI_RUN_DIR || ''); setInterval(() => {}, 1000)"
 `;
 
 const QUICK = `schemaVersion: v1alpha1
@@ -278,6 +288,7 @@ describe('workflow publish and resume across members', () => {
       'workflows/ship.yaml': SHIP,
       'workflows/edit.yaml': EDIT,
       'workflows/review.yaml': REVIEW,
+      'workflows/hold.yaml': HOLD,
       'workflows/clean.yaml': CLEAN(originGit(businessOrigin, 'rev-parse', 'main')),
     }, 'team repo', teamOrigin);
     // Both members join before anything is published, so nothing published reaches bob through a pull.
@@ -298,12 +309,12 @@ describe('workflow publish and resume across members', () => {
     });
     expect(await waitFor(`${hold}.held`, 30_000), 'alice reached change.more').toBe(true);
     // Ctrl-C in a terminal: the foreground group, the driver and the command it runs, gets SIGINT.
-    process.kill(-pid, 'SIGINT');
+    expect(signalGroup(pid, 'SIGINT')).toBe('sent');
     const stopped = await started;
     expect(stopped.signal, said(stopped)).toBe('SIGINT');
     fs.rmSync(hold);
     expect(stopped.stdout, said(stopped)).toBe('');
-    const printed = /Run (r[0-9a-f]{16}) started\. .*teamai workflow resume \1$/m.exec(stopped.stderr);
+    const printed = /Run (r[0-9a-f]{16}) started\. .*teamai workflow resume \1, or hand it to another machine with: teamai workflow publish \1$/m.exec(stopped.stderr);
     expect(printed, said(stopped)).not.toBeNull();
     shipRun = printed?.[1] ?? '';
     expect(originGit(teamOrigin, 'ls-tree', '--name-only', 'teamai-reports', 'workflows/runs/').split('\n')).toEqual([`workflows/runs/${shipRun}.json`]);
@@ -371,6 +382,27 @@ describe('workflow publish and resume across members', () => {
     const bobRefused = await teamai('bob', ['workflow', 'resume', shipRun]);
     expect(bobRefused.code, said(bobRefused)).toBe(1);
     expect(bobRefused.envelope()).toMatchObject({ error: { code: 'not_owner', owner: publishedState(shipRun).owner } });
+  }, 120_000);
+
+  it('refuses to publish a run while a driver of it runs on this machine, so nobody takes over a step that is running', async () => {
+    const hold = path.join(sandbox, 'hold-publish');
+    let pid = 0;
+    const started = teamai('alice', ['workflow', 'start', 'hold', '--driver', 'local'], {
+      env: { HOLD_AT: hold }, detached: true, started: (value) => { pid = value; },
+    });
+    try {
+      expect(await waitFor(`${hold}.held`, 30_000), 'alice reached wait').toBe(true);
+      const run = path.basename(path.dirname(fs.readFileSync(`${hold}.held`, 'utf8')));
+      expect(run).toMatch(/^r[0-9a-f]{16}$/);
+
+      const refused = await teamai('alice', ['workflow', 'publish', run]);
+      expect(refused.code, said(refused)).toBe(1);
+      expect(refused.envelope()).toMatchObject({ error: { code: 'driver_running' } });
+      expect(() => publishedState(run), 'nothing reached teamai-reports').toThrow();
+    } finally {
+      signalGroup(pid, 'SIGINT');
+      await started;
+    }
   }, 120_000);
 
   it('adds no reports commit when a run is published again unchanged', async () => {
@@ -569,18 +601,25 @@ describe('workflow resume lists the runs a checkout can resume, and --next takes
 
   const OWNER = (user: string) => `${user} \\(install [0-9a-f]{8}…\\)`;
 
-  it('takes the oldest offered run a runner can finish, skips the one that needs a person, and lists both', async () => {
+  it('takes the oldest offered run, hands it back at the approval it reaches, then leaves it for a person and takes the next', async () => {
     const release = await offer('release');
     const quick = await offer('quick');
 
     const listed = await teamai('runner', ['workflow', 'resume']);
     expect(listed.code, said(listed)).toBe(0);
     expect(rowsOf(listed)).toEqual([
-      expect.stringMatching(new RegExp(`^${release} +release +needs a person +${OWNER('alice')} +offered on teamai-reports, only a person can answer the approval at ship: a person runs teamai workflow resume ${release} --claim$`)),
+      expect.stringMatching(new RegExp(`^${release} +release +running +${OWNER('alice')} +offered on teamai-reports, may need a person at ship: teamai workflow resume --next$`)),
       expect.stringMatching(new RegExp(`^${quick} +quick +running +${OWNER('alice')} +offered on teamai-reports: teamai workflow resume --next$`)),
     ]);
 
     const unattended = { TEAMAI_MODE: 'unattended' };
+    const handed = await teamai('runner', ['workflow', 'resume', '--next'], { env: unattended });
+    expect(handed.code, said(handed)).toBe(0);
+    expect(handed.stderr).toContain(`Claimed ${release} (release) from alice`);
+    expect(handed.stderr).toContain(`Step "ship" needs a person, so run ${release} is offered on teamai-reports. A person continues it with: teamai workflow resume ${release} --claim`);
+    expect(handed.envelope()).toEqual({ data: { handoff: { run: release, steps: ['ship'], resume: `teamai workflow resume ${release} --claim` } } });
+    expect(publishedState(release)).toMatchObject({ status: 'running', owner: { user: 'runner' }, offered: { at: expect.any(String) } });
+
     const taken = await teamai('runner', ['workflow', 'resume', '--next'], { env: unattended });
     expect(taken.code, said(taken)).toBe(0);
     expect(taken.stderr).toContain(`Claimed ${quick} (quick) from alice`);
@@ -588,27 +627,27 @@ describe('workflow resume lists the runs a checkout can resume, and --next takes
     expect(publishedState(quick)).toMatchObject({ status: 'succeeded' });
     expect(publishedState(quick)).not.toHaveProperty('offered');
 
+    // The run it handed back is its own offer now, which --next never takes again.
     const idle = await teamai('runner', ['workflow', 'resume', '--next'], { env: unattended });
     expect(idle.code, said(idle)).toBe(0);
-    expect(idle.envelope()).toEqual({ data: { idle: { offered: 1 } } });
-    expect(publishedState(release)).toMatchObject({ status: 'running', offered: { at: expect.any(String) } });
+    expect(idle.stderr).not.toContain(`Claimed ${release}`);
+    expect(idle.envelope()).toEqual({ data: { idle: { offered: 0 } } });
 
     const alices = await teamai('alice', ['workflow', 'resume']);
     expect(alices.code, said(alices)).toBe(0);
     expect(rowsOf(alices)).toEqual(expect.arrayContaining([
       expect.stringMatching(new RegExp(`^${quick} +quick +succeeded +${OWNER('runner')} +ended on teamai-reports: teamai workflow resume ${quick} --claim brings how it ended here$`)),
-      expect.stringMatching(new RegExp(`^${release} +release +running +this install +local, offered on teamai-reports: teamai workflow resume ${release}$`)),
+      expect.stringMatching(new RegExp(`^${release} +release +needs a person +${OWNER('runner')} +offered on teamai-reports, only a person can answer the approval at ship: a person runs teamai workflow resume ${release} --claim$`)),
     ]));
   }, 180_000);
 
-  it('leaves a run that needs a person to an attended --next with no terminal, where nobody could answer it', async () => {
+  it('hands a run back at its approval from an attended --next with no terminal, where nobody could answer it', async () => {
     const release = await offer('release');
 
-    const idle = await teamai('runner', ['workflow', 'resume', '--next'], { env: { TEAMAI_MODE: 'attended' } });
-    expect(idle.code, said(idle)).toBe(0);
-    expect(idle.envelope()).toMatchObject({ data: { idle: { offered: expect.any(Number) } } });
-    expect(idle.stderr).not.toContain(`Claimed ${release}`);
-    expect(publishedState(release)).toMatchObject({ status: 'running', offered: { at: expect.any(String) } });
+    const handed = await teamai('runner', ['workflow', 'resume', '--next'], { env: { TEAMAI_MODE: 'attended' } });
+    expect(handed.code, said(handed)).toBe(0);
+    expect(handed.envelope()).toMatchObject({ data: { handoff: { run: release, steps: ['ship'] } } });
+    expect(publishedState(release)).toMatchObject({ status: 'running', owner: { user: 'runner' }, offered: { at: expect.any(String) } });
   }, 180_000);
 
   it('leaves a run whose steps left require env the runner has no value for, lists why, and takes it once the value is there', async () => {
@@ -707,13 +746,13 @@ describe('workflow resume lists the runs a checkout can resume, and --next takes
     expect(publishedState(foreign)).toMatchObject({ status: 'running', offered: { at: expect.any(String) } });
   }, 180_000);
 
-  it('lists a run that needs a person and env with no value here as cannot run here, so no person claims it here', async () => {
+  it('lists a run that may need a person and requires env with no value here as cannot run here, so no runner takes it here', async () => {
     const signed = await offer('signed-release');
 
     const listed = await teamai('runner', ['workflow', 'resume']);
     expect(listed.code, said(listed)).toBe(0);
     expect(rowsOf(listed)).toEqual(expect.arrayContaining([
-      expect.stringMatching(new RegExp(`^${signed} +signed-release +cannot run here +${OWNER('alice')} +offered on teamai-reports, sign requires env SIGNING_KEY, which has no value here: set SIGNING_KEY in the environment, or declare it in the team repo with teamai env add SIGNING_KEY --secret and give it a value with teamai env set SIGNING_KEY; only a person can answer the approval at ship; then a person runs teamai workflow resume ${signed} --claim$`)),
+      expect.stringMatching(new RegExp(`^${signed} +signed-release +cannot run here +${OWNER('alice')} +offered on teamai-reports, sign requires env SIGNING_KEY, which has no value here: set SIGNING_KEY in the environment, or declare it in the team repo with teamai env add SIGNING_KEY --secret and give it a value with teamai env set SIGNING_KEY; then teamai workflow resume --next$`)),
     ]));
   }, 180_000);
 

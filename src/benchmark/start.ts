@@ -3,16 +3,19 @@
  * run's trials exist, so `teamai benchmark run` leaves no run. Each refusal says what happened and what to do.
  */
 import fs from 'node:fs/promises';
+import { readRegularFile } from '@teamai/shared/regular-file';
 import os from 'node:os';
+
 import path from 'node:path';
 import { isRecordableLabel, isRecordableName, observeCheckout } from '../agent-observation.js';
 import { loadLocalConfigForScope } from '../config.js';
 import { isModelAlias, loadModelAliases, loadTeamModelAliases, noModelCause, noModelReason, resolveModelValue, type ModelAliases, type ModelResolution, type NoModel } from '../models/aliases.js';
-import { pinScorers } from '../scorers/cache.js';
-import type { PinnedScorer } from '../scorers/pin.js';
+import { readFolderMarker, RESOURCE_LAYOUTS } from '../resources/resolver.js';
+import { defaultScorerRubric, pinScorers } from '../scorers/cache.js';
+import { RunScorers } from '../scorers/run-scorers.js';
+import { pinnedDefinition, type PinnedScorer } from '../scorers/pin.js';
 import { resolveTeamRef, TeamRefError } from '../team-ref.js';
 import { roleDeclaration, type RoleDeclaration } from '../roles.js';
-import { isAgentToolId } from '../tools.js';
 import type { LocalConfig } from '../types.js';
 import { definedFields } from '../utils/defined-fields.js';
 import { withTeamRevision } from '../workflow/cache.js';
@@ -20,18 +23,23 @@ import { loadCachedSuite, readSuiteFiles } from './suite-cache.js';
 import { error } from '../workflow/engine.js';
 import { runDeadline } from '../workflow/limits.js';
 import { findAttemptRun } from '../workflow/run-location.js';
-import { judgeUnavailable } from '../workflow/scoring.js';
+import { judgeUnavailable } from '../scorers/judges-here.js';
+import { chooseJudgeModel } from '../scorers/judge-model.js';
 import type { WorkflowEnvelope, WorkflowFailure } from '../workflow/types.js';
 import { formatDiagnostic } from '../workflow/parse.js';
 import { git } from '../workflow/worktree.js';
-import { addedOf, compileBundle, freezePlan, type BenchmarkPlan, type CompiledBundle, type PlannedArm } from './plan.js';
-import { defaultsArmOf, parseSuite, type Arm, type Suite, type TaskJudge } from './suite.js';
+import { addedOf, compileBundle, freezePlan, trialScorersOf, type BenchmarkEstimate, type BenchmarkPlan, type CompiledBundle, type PinnedRubric, type PlannedArm } from './plan.js';
+import { isMixedTask } from './calibration.js';
+import { estimateOf, judgeCallsOf } from './estimate.js';
+import { log } from '@teamai/shared/log';
+import { defaultsArmOf, parseSuite, type Arm, type Suite, type Task, type TaskCheck, TaskJudge } from './suite.js';
+import { coveredDelivery, coveredSkillName, teamFilesAt } from './team-without.js';
 import { pinArmWorkflow, type PinnedArmWorkflow } from './arm-workflow.js';
 import type { TeamSelection } from '../workflow/clone.js';
 import type { ArmTeam, SkillChanges } from './terms.js';
-import type { Added } from '../workflow/check.js';
-import { runCheckAt, type CheckRun } from '../workflow/check-run.js';
-import { commitCacheOf } from '../workflow/place/place.js';
+import type { Added } from '../scorers/check.js';
+import { runCheckAt, type CheckRun } from '../scorers/check-run.js';
+import { commitCacheOf, firstUnreachable } from '../workflow/place/place.js';
 import { leavesOut, withoutRefusal } from './team-without.js';
 import { commitCheckFiles, trialBlocker, type CommittedSuite } from './trial.js';
 import { trialsUnattended } from './run-plan.js';
@@ -44,15 +52,23 @@ interface BenchmarkStart {
   memberAliases: boolean;
   /** Every step that runs the plan is a strict sandbox, so each trial prompt runs `permissions: unattended`. */
   unattended: boolean;
+  /** The task ids and arm names to run, in any order; `[]` runs all of them. */
+  chosen: Chosen;
+}
+
+/** What `--task` and `--arm`, or the inputs `tasks` and `arms`, chose of a suite; `[]` chooses all. */
+export interface Chosen {
+  tasks: readonly string[];
+  arms: readonly string[];
 }
 
 /**
- * What `teamai benchmark plan` prints: the workflow bundle a benchmark run's `from` step runs, its team scorers pinned at
- * `teamRevision`, the frozen baseline, and `plan`, the measurement its `check` and `report` steps read. Each is frozen
- * as `planBenchmark` freezes it, and the suite's timeout comes with them.
+ * What `teamai benchmark plan` prints: the workflow bundle a benchmark run's `from` step runs, and `plan`, the
+ * measurement its `check` and `report` steps read. Each is frozen as `planBenchmark` freezes it, and the suite's timeout
+ * comes with them. The correctness scorers it generates are files of the run, which `plan` writes.
  */
 export interface BenchmarkPlanned {
-  definition: CompiledBundle & { teamRevision: string };
+  definition: Omit<CompiledBundle, 'scorers'>;
   plan: BenchmarkPlan;
 }
 
@@ -61,7 +77,7 @@ export interface BenchmarkPlanned {
  * timeout, which bounds the run. Fills the commit cache with every commit a trial reads. Refused, as `team_ref_blocked`,
  * when this machine cannot pin the team a trial runs, so no trial runs with a team it did not ask for.
  */
-export async function planBenchmark(config: LocalConfig, name: string, options: BenchmarkStart): Promise<{ planned: BenchmarkPlanned; timeoutMs: number } | { refused: Refusal }> {
+export async function planBenchmark(config: LocalConfig, name: string, options: BenchmarkStart): Promise<{ planned: BenchmarkPlanned; generated: CompiledBundle['scorers']; timeoutMs: number } | { refused: Refusal }> {
   // First: no suite, arm or commit read later changes that this machine cannot pin the team a trial gets.
   const blocked = await trialBlocker(config);
 
@@ -69,27 +85,54 @@ export async function planBenchmark(config: LocalConfig, name: string, options: 
   const frozen = await freezeSuite(config, name, options);
 
   if (!frozen.ok) return { refused: frozen.refused };
-  const { suite, plan, committed, armWorkflows } = frozen;
-  const { definition, workflows, scorers } = compileBundle(plan, committed, { armWorkflows, unattended: options.unattended });
+  const { suite, committed, pinned, armWorkflows, correctnessRubric } = frozen;
+  const plan = { ...frozen.plan, estimate: await estimateFor(config, { plan: frozen.plan, committed, pinned }) };
+  const { definition, workflows, scorers } = compileBundle(plan, committed, { armWorkflows, unattended: options.unattended, correctnessRubric });
 
-  return {
-    planned: { definition: { definition, workflows, scorers, teamRevision: plan.baselineTeamRevision }, plan },
-    timeoutMs: suite.timeoutMs,
-  };
+  return { planned: { definition: { definition, workflows }, plan }, generated: scorers, timeoutMs: suite.timeoutMs };
+}
+
+/**
+ * What `plan` will cost, from the earlier runs of its suite on this machine and on teamai-reports as this checkout last
+ * read it. Its judge calls are counted batched, as teamai's benchmark workflow judges a trial. The earlier runs never
+ * refuse a plan: when they cannot be read, a warning says why, and the estimate has no basis.
+ */
+async function estimateFor(config: LocalConfig, { plan, committed, pinned }: { plan: BenchmarkPlan; committed: CommittedSuite; pinned: Record<string, PinnedScorer> }): Promise<BenchmarkEstimate> {
+  const definitions = Object.fromEntries(Object.entries(pinned).flatMap(([name, pin]) => {
+    const definition = pinnedDefinition(name, pin);
+
+    return definition ? [[name, { model: definition.model, tool: definition.tool }]] : [];
+  }));
+
+  const calls = judgeCallsOf({
+    trials: plan.trials,
+    tasks: committed.suite.tasks.map((task) => ({ id: task.id, scorers: trialScorersOf(committed.suite, task), isMixed: plan.tasks.some((one) => one.id === task.id && isMixedTask(one)) })),
+    judges: plan.judges, definitions, calibrationRate: plan.calibration?.rate ?? 0, batch: true,
+  });
+
+  const { benchmarkRuns } = await import('../dashboard/benchmarks.js');
+
+  const earlier = await benchmarkRuns(config, { refresh: false }).catch((cause: unknown) => {
+    log.warn(`Could not read the earlier runs of ${plan.suite.name} to estimate its cost, so the run starts without an estimate: ${cause instanceof Error ? cause.message : String(cause)}`);
+
+    return [];
+  });
+
+  return estimateOf({ plan, calls, earlier });
 }
 
 /**
  * `teamai benchmark plan <suite>`, as a step of the run whose attempt `env` marks: the suite planned from the run's
- * checkout. Refused when the run has no deadline, or one later than the suite's timeout allows, since then the suite's
+ * checkout, its generated correctness scorers written as files of the run, which `teamai score plan` reads. Refused when the run has no deadline, or one later than the suite's timeout allows, since then the suite's
  * timeout would bound nothing: start it with `workflow start --timeout`, as `teamai benchmark run` does. Its trial
  * prompts run unattended only when every step that runs the plan is a strict sandbox (`trialsUnattended`).
  */
-export async function planStep(name: string, env: NodeJS.ProcessEnv, { memberAliases }: Pick<BenchmarkStart, 'memberAliases'>): Promise<{ planned: BenchmarkPlanned } | { failure: WorkflowFailure }> {
+export async function planStep(name: string, env: NodeJS.ProcessEnv, { memberAliases, chosen }: Pick<BenchmarkStart, 'memberAliases' | 'chosen'>): Promise<{ planned: BenchmarkPlanned } | { failure: WorkflowFailure }> {
   const found = await findAttemptRun(env);
 
   if ('error' in found) return { failure: found.error };
   const { config, run, step } = found;
-  const planned = await planBenchmark(config, name, { checkout: run.checkout ?? process.cwd(), memberAliases, unattended: trialsUnattended(run, step.id) });
+  const planned = await planBenchmark(config, name, { checkout: run.checkout ?? process.cwd(), memberAliases, unattended: trialsUnattended(run, step.id), chosen });
 
   if ('refused' in planned) return { failure: planned.refused.error };
   const limit = runDeadline(run) === undefined ? undefined : Math.min(...[run.definition.timeout, run.timeout].filter((ms) => ms !== undefined));
@@ -99,6 +142,8 @@ export async function planStep(name: string, env: NodeJS.ProcessEnv, { memberAli
 
     return { failure: { code: 'invalid_arguments', message: `Run ${run.id} ${bound}, and suite "${name}" allows ${durationText(planned.timeoutMs)}. Start it with teamai workflow start ${run.name} --timeout ${durationText(planned.timeoutMs)}, or with teamai benchmark run ${name}, which sets it.` } };
   }
+
+  await RunScorers.writeGenerated(config, run.id, planned.generated);
 
   return { planned: planned.planned };
 }
@@ -110,11 +155,12 @@ function durationText(ms: number): string {
   return unit ? `${ms / unit[1]}${unit[0]}` : `${ms}ms`;
 }
 
-type Frozen = { ok: true; suite: Suite; plan: BenchmarkPlan; committed: CommittedSuite; pinned: Record<string, PinnedScorer>; armWorkflows: Map<string, PinnedArmWorkflow> } | Refused;
+type Frozen = { ok: true; suite: Suite; plan: BenchmarkPlan; committed: CommittedSuite; pinned: Record<string, PinnedScorer>; armWorkflows: Map<string, PinnedArmWorkflow>; correctnessRubric: string } | Refused;
 
 /**
- * Suite `name` as the plan freezes it, at the team revision this checkout last pulled: its arms' team assets and models,
- * its team scorers pinned, its check files committed into the commit cache, and every task commit fetched into it.
+ * Suite `name` as the plan freezes it, at the team revision this checkout last pulled: its arms' team resources and models,
+ * its team scorers pinned, the correctness rubric of every arm (the team's scorers/teamai-correctness.md that pull kept,
+ * else teamai's), its check files committed into the commit cache, and every task commit fetched into it.
  * Refused when any of them cannot be, or when the suite needs a judge this machine cannot run.
  */
 async function freezeSuite(config: LocalConfig, name: string, options: BenchmarkStart): Promise<Frozen> {
@@ -123,11 +169,20 @@ async function freezeSuite(config: LocalConfig, name: string, options: Benchmark
 
   if ('refused' in pulled) return refuse(error('team_revision_unpullable', pulled.refused));
   const { revision } = pulled;
-  const found = await loadCachedSuite(config, name);
+  const cached = await loadCachedSuite(config, name);
 
-  if (found === null) {
-    return refuse(error('benchmark_not_found', `Suite "${name}" has no runnable version for this member. Check benchmarks/${name}/suite.yaml and that your roles or projects receive its namespace, push it, run teamai pull, and start again.`));
+  if (cached === null) {
+    return refuse(error('benchmark_not_found', `Suite "${name}" has no runnable version for this member. Check benchmarks/${name}/SUITE.yaml and that your roles or projects receive its namespace, push it, run teamai pull, and start again.`));
   }
+
+  const tasks = chosenOf(cached.tasks, options.chosen.tasks, ({ id }) => id);
+
+  if (!tasks.ok) return refuse(error('invalid_arguments', `Suite "${name}" has no task "${tasks.missing}". Its tasks: ${cached.tasks.map(({ id }) => id).join(', ')}.`));
+  const chosenArms = chosenOf(cached.arms, options.chosen.arms, ({ name: arm }) => arm);
+
+  if (!chosenArms.ok) return refuse(error('invalid_arguments', `Suite "${name}" has no arm "${chosenArms.missing}". Its arms: ${cached.arms.map(({ name: arm }) => arm).join(', ')}.`));
+  const found: Suite = { ...cached, tasks: tasks.chosen, arms: chosenArms.chosen };
+  const isSubset = found.tasks.length < cached.tasks.length || found.arms.length < cached.arms.length;
 
   const unreachable = await unreachableTask(config, found, options.checkout);
 
@@ -178,11 +233,30 @@ async function freezeSuite(config: LocalConfig, name: string, options: Benchmark
     arms[index] = { ...arm, workflow: { name: workflow, sourceHash: pinnedWorkflow.pinned.sourceHash } };
   }
 
-  const pinned = await pinScorers(config, found.scorers);
+  const listedByTasks = found.tasks.flatMap((task) => (task.scorers ?? []).map((scorer) => ({ task, scorer })));
+  const pinned = await pinScorers(config, [...new Set([...found.scorers, ...listedByTasks.map(({ scorer }) => scorer)])]);
   const unpinned = found.scorers.find((scorer) => !Object.hasOwn(pinned, scorer));
 
   if (unpinned !== undefined) {
     return refuse(error('scorer_not_found', `Suite "${found.name}" lists scorer "${unpinned}", which has no valid scorers/${unpinned}.md for this member. Add the scorer, or remove it from ${found.relativePath}, push it, run teamai pull, and start again.`));
+  }
+
+  const unpinnedOfTask = listedByTasks.find(({ scorer }) => !Object.hasOwn(pinned, scorer));
+
+  if (unpinnedOfTask !== undefined) {
+    const { task, scorer } = unpinnedOfTask;
+
+    return refuse(error('scorer_not_found', `Task "${task.id}" of suite "${found.name}" lists scorer "${scorer}", which has no valid scorers/${scorer}.md for this member. Add the scorer, or remove it from ${task.relativePath}, push it, run teamai pull, and start again.`));
+  }
+
+  const rubrics: Record<string, PinnedRubric> = {};
+
+  for (const [scorer, pin] of Object.entries(pinned)) {
+    const definition = pinnedDefinition(scorer, pin);
+    const [firstLabel, ...otherLabels] = definition?.labels ?? [];
+
+    if (!definition || !firstLabel) return refuse(error('scorer_invalid', `Scorer "${scorer}" of suite "${found.name}" is written in a form this teamai cannot read. Update teamai, and start again.`));
+    rubrics[scorer] = { pin, definition: definedFields<PinnedRubric['definition']>({ labels: [firstLabel, ...otherLabels], passingScore: definition.passingScore, tool: definition.tool, model: definition.model }) };
   }
 
   const committed = await commitCheckFiles(commitCacheOf(config, found.repo), found);
@@ -194,27 +268,99 @@ async function freezeSuite(config: LocalConfig, name: string, options: Benchmark
   const skillChanges = await skillChangesOf(config, arms, { baseline: revision, defaults: defaultsArmOf(found)?.name });
 
   if ('refused' in skillChanges) return refuse(skillChanges.refused);
-  const plan = freezePlan({ committed: committed.suite, baselineTeamRevision: revision, selection: selectionOf(config), arms, scorers: pinned, skillChanges: skillChanges.changes });
-  const { scorers: generated } = compileBundle(plan, committed.suite, { armWorkflows, unattended: options.unattended });
-  const criteria = found.tasks.find((task) => task.judge.kind === 'criteria');
-  const needs = found.scorers.length > 0 ? `its scorers ${found.scorers.join(', ')}` : criteria ? `task "${criteria.id}" has successCriteria` : undefined;
-  const unjudged = needs === undefined ? undefined : await judgeUnavailable(config, { ...pinned, ...generated });
+  const covered = await coveredTaskRefusal(config, { tasks: found.tasks, pulled: revision, arms, member: selectionOf(config) });
+
+  if ('refusal' in covered) return refuse(covered.refusal);
+  const { content: correctnessRubric } = await defaultScorerRubric(config, 'teamai-correctness');
+  const plan = freezePlan({ committed: committed.suite, baselineTeamRevision: revision, selection: selectionOf(config), arms, scorers: rubrics, correctnessRubric, coveredSkills: covered.skills, coveredWithheldFrom: covered.withheldFrom, skillChanges: skillChanges.changes, isSubset });
+  const unjudgeable = unjudgeableScorer(found.name, plan.judges, await loadAliases());
+
+  if (unjudgeable !== undefined) return refuse(unjudgeable);
+  const { scorers: generated } = compileBundle(plan, committed.suite, { armWorkflows, unattended: options.unattended, correctnessRubric });
+  const criteria = found.tasks.find((task) => task.judge.kind !== 'check');
+  const listing = listedByTasks[0];
+  const needs = found.scorers.length > 0 ? `its scorers ${found.scorers.join(', ')}` : listing ? `task "${listing.task.id}" lists scorers ${(listing.task.scorers ?? []).join(', ')}` : criteria ? `task "${criteria.id}" has successCriteria` : undefined;
+
+  // A correctness scorer a check decides has a pin and no judge.
+  const judged = Object.entries({ ...pinned, ...generated }).flatMap(([scorer, pin]) => {
+    const judge = plan.judges[scorer];
+
+    return judge ? [[scorer, { pin, tool: judge.tool }] as const] : [];
+  });
+
+  const unjudged = needs === undefined ? undefined : await judgeUnavailable(config, Object.fromEntries(judged));
 
   if (unjudged !== undefined) {
     return refuse(error('scoring_unavailable', `This suite needs a judge (${needs}), and this machine cannot judge: ${unjudged} Fix it, or start the benchmark where a judge tool is installed.`));
   }
 
-  return { ok: true, suite: found, plan, committed: committed.suite, pinned, armWorkflows };
+  return { ok: true, suite: found, plan, committed: committed.suite, pinned, armWorkflows, correctnessRubric };
+}
+
+/** The items of `all` that `names` names, in `all`'s order, or the first name none of them has; `[]` names all of them. */
+function chosenOf<TItem>(all: [TItem, ...TItem[]], names: readonly string[], nameOf: (item: TItem) => string): { ok: true; chosen: [TItem, ...TItem[]] } | { ok: false; missing: string } {
+  const missing = names.find((name) => !all.some((item) => nameOf(item) === name));
+
+  if (missing !== undefined) return { ok: false, missing };
+  const [first, ...rest] = all.filter((item) => names.length === 0 || names.includes(nameOf(item)));
+
+  // Every name matched an item, so the filter kept one at least.
+  return { ok: true, chosen: first === undefined ? all : [first, ...rest] };
 }
 
 type ArmResolution = { ok: true; arm: PlannedArm } | { ok: false; message: string };
+
+/**
+ * Why start refuses the paths the suite's tasks cover, or undefined when every one can be compared: a path the pulled
+ * team revision does not have or that no arm's clone receives (`coveredDelivery`, the same resolvers as an arm's
+ * `without`), and
+ * two covered skill paths of the same bare name, which a trial's load record could not tell apart.
+ */
+async function coveredTaskRefusal(config: LocalConfig, { tasks, pulled, arms, member }: { tasks: readonly Task[]; pulled: string; arms: readonly PlannedArm[]; member: TeamSelection }): Promise<{ refusal: Refusal } | { skills: Record<string, string | null>; withheldFrom: Record<string, string[]> }> {
+  const covers = tasks.flatMap((task) => task.covers ?? []);
+
+  if (covers.length === 0) return { skills: {}, withheldFrom: {} };
+
+  const listed = await teamFilesAt(config, { paths: covers, revision: pulled });
+
+  // SAFETY: teamFilesAt fails only with `arm_team_unresolved`, reworded for the plan step that reads the team once.
+  if ('failed' in listed) return { refusal: error('arm_team_unresolved', `A task covers ${listed.failed.message}`) };
+
+  // Two different paths may share one bare skill name, which a trial's load record cannot tell apart; the same path twice is one.
+  const byName = new Map<string, string>();
+
+  for (const covered of new Set(covers)) {
+    const bare = coveredSkillName(covered, listed.files);
+
+    if (bare === undefined) continue;
+
+    const other = byName.get(bare);
+
+    if (other !== undefined) {
+      return { refusal: error('task_covers_ambiguous', `Tasks cover ${other} and ${covered}, two skills of the same name ${bare}, which a trial's load record cannot tell apart. Cover one of them, fix the team's tasks, push them, run teamai pull, and start again.`) };
+    }
+
+    byName.set(bare, covered);
+  }
+
+  const delivered = await coveredDelivery(config, { paths: [...new Set(covers)], revision: pulled, arms, member, files: listed.files });
+
+  if ('refusal' in delivered) return { refusal: error('arm_team_unresolved', delivered.refusal.message) };
+
+  const skills = new Map<string, string | null>();
+
+  for (const covered of new Set(covers)) skills.set(covered, coveredSkillName(covered, listed.files) ?? null);
+
+  return { skills: Object.fromEntries(skills), withheldFrom: delivered.withheldFrom };
+}
+
 
 /** A refusal before any run exists. */
 type Refusal = ReturnType<typeof error>;
 
 type Refused = { ok: false; refused: Refusal };
 
-/** The arm as the plan freezes it, its team assets resolved before its model, or why start refuses it. */
+/** The arm as the plan freezes it, its team resources resolved before its model, or why start refuses it. */
 async function plannedArm(config: LocalConfig, arm: Arm, pulled: string, aliases: () => Promise<ModelAliases>): Promise<{ ok: true; arm: PlannedArm } | Refused> {
   const team = await resolveTeam(config, arm, pulled);
 
@@ -225,11 +371,11 @@ async function plannedArm(config: LocalConfig, arm: Arm, pulled: string, aliases
 }
 
 /**
- * The team assets of `arm` as the plan freezes them: a ref resolved, as `pull --team-ref` resolves it, to a commit on the
- * team remote; the paths it runs without checked at the pulled revision (`withoutRefusal`). An arm without team assets is refused on a
- * machine whose user-scope install delivers to its tool, since the tool would read those assets from the home.
+ * The team resources of `arm` as the plan freezes them: a ref resolved, as `pull --team-ref` resolves it, to a commit on the
+ * team remote; the paths it runs without checked at the pulled revision, with the arm's role (`withoutRefusal`). An arm without team resources is refused on a
+ * machine whose user-scope install delivers to its tool, since the tool would read those resources from the home.
  */
-async function resolveTeam(config: LocalConfig, { name, tool, team }: Arm, pulled: string): Promise<{ ok: true; team: ArmTeam } | Refused> {
+async function resolveTeam(config: LocalConfig, { name, tool, team, role }: Arm, pulled: string): Promise<{ ok: true; team: ArmTeam } | Refused> {
   switch (team.kind) {
     case 'pulled':
       return { ok: true, team: { kind: 'pulled', revision: pulled } };
@@ -237,7 +383,7 @@ async function resolveTeam(config: LocalConfig, { name, tool, team }: Arm, pulle
       const user = await loadLocalConfigForScope('user', undefined, { dryRun: true, suppressMigrationNotice: true });
 
       if (user && (user.enabledAgents === undefined || user.enabledAgents.includes(tool))) {
-        return { ok: false, refused: error('arm_team_unclean', `Arm "${name}" runs without team assets, and this machine's user-scope teamai install delivers team assets to ${tool} in your home, where its trials would read them. Start the benchmark on a machine where teamai is installed only in workspace scope.`) };
+        return { ok: false, refused: error('arm_team_unclean', `Arm "${name}" runs without team resources, and this machine's user-scope teamai install delivers team resources to ${tool} in your home, where its trials would read them. Start the benchmark on a machine where teamai is installed only in workspace scope.`) };
       }
 
       return { ok: true, team: { kind: 'none' } };
@@ -258,7 +404,7 @@ async function resolveTeam(config: LocalConfig, { name, tool, team }: Arm, pulle
     }
 
     case 'without': {
-      const refusal = await withoutRefusal(config, { arm: name, paths: team.paths, revision: pulled, selection: selectionOf(config) });
+      const refusal = await withoutRefusal(config, { arm: name, paths: team.paths, revision: pulled, selection: selectionOf(config), role });
 
       if (refusal?.code === 'arm_team_unreadable') return { ok: false, refused: error('arm_team_unreadable', refusal.message) };
 
@@ -283,9 +429,9 @@ interface ComparedFiles {
 }
 
 /**
- * The skills each arm's team assets add, remove or change against the `baseline` team revision, by directory under
+ * The skills each arm's team resources add, remove or change against the `baseline` team revision, by directory under
  * skills/: for an arm on another ref, as git compares the two revisions; for an arm without some paths, those of the
- * baseline it leaves out, whole or in part, namespaced ones too. An arm on the pulled revision, or with no team assets,
+ * baseline it leaves out, whole or in part, namespaced ones too. An arm on the pulled revision, or with no team resources,
  * changes none.
  */
 async function skillChangesOf(config: LocalConfig, arms: readonly PlannedArm[], { baseline, defaults }: { baseline: string; defaults: string | undefined }): Promise<{ changes: SkillChanges[] } | { refused: Refusal }> {
@@ -354,14 +500,14 @@ const NO_MODEL_FIX = {
  * written. An alias that gives the tool no model refuses the start. `source` is `member` when the member's own entry,
  * or their model switch, decided the model.
  */
-async function resolveArm({ name, tool, model, role }: Arm, team: ArmTeam, aliases: () => Promise<ModelAliases>): Promise<ArmResolution> {
+async function resolveArm({ name, tool, model, role, recall }: Arm, team: ArmTeam, aliases: () => Promise<ModelAliases>): Promise<ArmResolution> {
   const roleField = role !== undefined ? { role } : {};
+  const recallField = recall !== undefined ? { recall } : {};
 
-  if (model === undefined) return { ok: true, arm: { name, tool, source: 'team', team, ...roleField } };
+  if (model === undefined) return { ok: true, arm: { name, tool, source: 'team', team, ...roleField, ...recallField } };
   const loaded = await aliases();
   const alias = isModelAlias(loaded, model);
-  // An alias maps only the tools teamai knows, so it gives any other tool no model; a model name passes as written.
-  const resolution: ModelResolution = isAgentToolId(tool) ? resolveModelValue(loaded, model, tool) : alias ? { ok: true, step: 'default' } : { ok: true, step: 'literal', model };
+  const resolution: ModelResolution = resolveModelValue(loaded, model, tool);
 
   if (!resolution.ok || resolution.model === undefined) {
     return { ok: false, message: `Arm "${name}" uses ${alias ? `model alias "${model}"` : `model "${model}"`}, which ${noModelCause(resolution, tool)}. ${NO_MODEL_FIX[noModelReason(resolution)]}` };
@@ -369,7 +515,28 @@ async function resolveArm({ name, tool, model, role }: Arm, team: ArmTeam, alias
 
   const source = resolution.step === 'local' || resolution.step === 'switched' ? 'member' : 'team';
 
-  return { ok: true, arm: definedFields<PlannedArm>({ name, tool, model: resolution.model, alias: alias ? model : undefined, effort: resolution.effort, source, team, ...roleField }) };
+  return { ok: true, arm: definedFields<PlannedArm>({ name, tool, model: resolution.model, alias: alias ? model : undefined, effort: resolution.effort, source, team, ...roleField, ...recallField }) };
+}
+
+/**
+ * Why no judge can run a scorer as the plan pins it, or undefined: its tool or model is not a plain name, which the
+ * record publishes, or its model alias has no model for its tool at the run's team revision.
+ */
+function unjudgeableScorer(suite: string, judges: BenchmarkPlan['judges'], aliases: ModelAliases): Refusal | undefined {
+  for (const [scorer, { tool, model }] of Object.entries(judges)) {
+    const field = !isRecordableLabel(tool) ? 'tool' : model !== '' && !isRecordableName(model) ? 'model' : undefined;
+
+    if (field !== undefined) {
+      return error('judge_unpublishable', `Suite "${suite}" judges scorer "${scorer}" with a ${field} that is not a plain name, such as a URL or a local path, and a benchmark record publishes it. Fix the scorer or the suite's defaults.tool, push it, run teamai pull, and start again.`);
+    }
+
+    if (model === '') continue;
+    const chosen = chooseJudgeModel(aliases, { name: scorer, model }, [tool]);
+
+    if (!chosen.ok) return error('judge_model_unavailable', `Suite "${suite}" judges scorer "${scorer}" on ${tool} for every arm: the scorer's tool, else the suite's defaults.tool. ${chosen.message}`);
+  }
+
+  return undefined;
 }
 
 /**
@@ -439,7 +606,7 @@ async function armAliases(config: LocalConfig, revision: string, member: boolean
 
 /**
  * The team revision this checkout last pulled, as a launch of a tool that pull delivered to observes it. Refused when
- * pull delivered to no tool, when the delivered assets were edited since, or when the revision is on no branch of the
+ * pull delivered to no tool, when the delivered resources were edited since, or when the revision is on no branch of the
  * team remote, so another machine could not pull it.
  */
 async function pulledTeamRevision(config: LocalConfig, checkout: string): Promise<{ revision: string } | { refused: string }> {
@@ -466,28 +633,10 @@ async function unreachableTask(config: LocalConfig, suite: Suite, checkout: stri
 
   for (const task of suite.tasks) {
     // A check's added files come from the task's solution commit, so its trials need that commit too.
-    const commit = await firstUnreachable(checkout, cache, suite.repo, [task.startingCommit, ...(task.judge.kind === 'check' && task.judge.add ? [task.judge.add.commit] : [])]);
+    const added = TaskJudge.checkOf(task.judge)?.add;
+    const commit = await firstUnreachable({ checkout, cache, repo: suite.repo, commits: [task.startingCommit, ...(added ? [added.commit] : [])] });
 
     if (commit !== undefined) return { task, commit };
-  }
-
-  return undefined;
-}
-
-/**
- * The first of `commits` neither `checkout` nor the bare repo `cache` has, after a fetch by SHA from `repo` into the
- * cache, with the member's own credentials.
- */
-async function firstUnreachable(checkout: string, cache: string, repo: string, commits: readonly string[]): Promise<string | undefined> {
-  const has = async (dir: string, commit: string): Promise<boolean> => (await git(dir, ['cat-file', '-e', `${commit}^{commit}`])).code === 0;
-
-  for (const commit of commits) {
-    if (await has(checkout, commit) || await has(cache, commit)) continue;
-    await fs.mkdir(cache, { recursive: true });
-    const made = await git(cache, ['init', '-q', '--bare']);
-    const fetched = made.code === 0 && (await git(cache, ['fetch', '-q', '--no-tags', repo, `${commit}:refs/benchmark/${commit}`])).code === 0;
-
-    if (!fetched || !await has(cache, commit)) return commit;
   }
 
   return undefined;
@@ -505,7 +654,7 @@ function selectionOf(config: LocalConfig): TeamSelection {
 
 /**
  * `teamai benchmark try <task file>`: whether a task's check tells its solution from no change, before the task reaches a
- * suite. Reads the task file and the suite.yaml two directories up from it as written, with no
+ * suite. Reads the task file and the SUITE.yaml (or suite.yaml) two directories up from it as written, with no
  * install, and validates both as pull does. A check task's check must fail by its own exit at `startingCommit`, as its
  * baseline must, and with `solutionCommit`, pass at the solution with the protected paths as `startingCommit` has them, as a
  * trial's check would read a correct change. Each runs in a fresh clone from `checkout`, or from a cache that fetched the
@@ -513,14 +662,18 @@ function selectionOf(config: LocalConfig): TeamSelection {
  * record.
  */
 export async function tryBenchmarkTask(file: string, options: { checkout: string; signal?: AbortSignal; progress: (line: string) => void }): Promise<WorkflowEnvelope> {
-  const suiteFile = path.join(path.dirname(path.dirname(file)), 'suite.yaml');
-  const read = (at: string): Promise<string | undefined> => fs.readFile(at, 'utf8').catch(() => undefined);
+  const posix = (at: string): string => at.split(path.sep).join('/');
+  const suiteDir = path.dirname(path.dirname(file));
+  const held = await readFolderMarker(RESOURCE_LAYOUTS.benchmarks, { full: suiteDir, path: `${posix(suiteDir)}/` });
+
+  if (held.kind === 'invalid') return error('benchmark_invalid', held.message);
+  const suiteFile = path.join(suiteDir, held.kind === 'folder' ? held.marker : RESOURCE_LAYOUTS.benchmarks.marker);
+  const read = (at: string): Promise<string | undefined> => readRegularFile(at, 'utf8').catch(() => undefined);
   const [suiteText, taskText] = [await read(suiteFile), await read(file)];
 
   if (taskText === undefined) return error('benchmark_not_found', `The task file ${file} could not be read. Pass the path of a task file, such as benchmarks/<suite>/tasks/<task>.yaml in a checkout of the team repo.`);
 
   if (suiteText === undefined) return error('benchmark_not_found', `${suiteFile} could not be read: teamai benchmark try reads the suite two directories up from the task file, as in benchmarks/<suite>/tasks/<task>.yaml.`);
-  const posix = (at: string): string => at.split(path.sep).join('/');
   const taskSource = { relativePath: posix(file), content: taskText };
   const files = await readSuiteFiles(path.dirname(suiteFile), posix(path.dirname(suiteFile)), [taskSource]);
   const parsed = parseSuite({ suite: { relativePath: posix(suiteFile), content: suiteText }, tasks: [taskSource], files });
@@ -528,14 +681,15 @@ export async function tryBenchmarkTask(file: string, options: { checkout: string
   if (!parsed.ok) return error('benchmark_invalid', parsed.diagnostics.map(formatDiagnostic).join('\n'));
   const { suite } = parsed;
   const [task] = suite.tasks;
-  const { judge, startingCommit } = task;
+  const { startingCommit } = task;
+  const check = TaskJudge.checkOf(task.judge);
 
-  if (judge.kind === 'criteria') return tried(task.id, `Task "${task.id}" is judged by successCriteria, so there is no check to try. Its files are valid.`);
+  if (check === undefined) return tried(task.id, `Task "${task.id}" is judged by successCriteria, so there is no check to try. Its files are valid.`);
   const { solutionCommit } = task;
   const cache = await fs.mkdtemp(path.join(os.tmpdir(), 'teamai-try-commits-'));
 
   try {
-    const unreachable = await firstUnreachable(options.checkout, cache, suite.repo, [startingCommit, ...(solutionCommit ? [solutionCommit] : [])]);
+    const unreachable = await firstUnreachable({ checkout: options.checkout, cache, repo: suite.repo, commits: [startingCommit, ...(solutionCommit ? [solutionCommit] : [])] });
 
     if (unreachable !== undefined) {
       const named = unreachable === startingCommit ? `starts from ${short(unreachable)}` : `names the solutionCommit ${short(unreachable)}`;
@@ -549,7 +703,7 @@ export async function tryBenchmarkTask(file: string, options: { checkout: string
       return error('check_files_unwritable', `Task "${committed.task}" writes files from the suite directory before its check, and they could not be written as a commit into a temporary cache: ${committed.failed} Fix that, and try again.`);
     }
 
-    return await tryCheck(suite, task, judge, addedOf(judge, committed.suite.files.get(task.id)), [options.checkout, cache], options);
+    return await tryCheck(suite, task, check, addedOf(check, committed.suite.files.get(task.id)), [options.checkout, cache], options);
   } finally {
     await fs.rm(cache, { recursive: true, force: true, maxRetries: 3 });
   }
@@ -559,7 +713,7 @@ export async function tryBenchmarkTask(file: string, options: { checkout: string
  * --try once the task's commits are reachable from `sources`: its check at the starting commit, then at the solution, each
  * with the files `add` writes.
  */
-async function tryCheck(suite: Suite, task: Suite['tasks'][number], judge: Extract<TaskJudge, { kind: 'check' }>, add: readonly Added[], sources: readonly string[], options: { checkout: string; signal?: AbortSignal; progress: (line: string) => void }): Promise<WorkflowEnvelope> {
+async function tryCheck(suite: Suite, task: Suite['tasks'][number], judge: TaskCheck, add: readonly Added[], sources: readonly string[], options: { checkout: string; signal?: AbortSignal; progress: (line: string) => void }): Promise<WorkflowEnvelope> {
   const { startingCommit } = task;
   const expiresAt = new Date(Date.now() + suite.timeoutMs).toISOString();
 

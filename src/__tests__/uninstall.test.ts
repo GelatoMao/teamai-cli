@@ -1,9 +1,9 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import path from 'node:path';
 import os from 'node:os';
 import fse from 'fs-extra';
 import { fileURLToPath } from 'node:url';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { shipped, shippedSkillDigestsMock } from './helpers/shipped-skills.js';
 import { commitTeamRepo } from './helpers/team-repo-history.js';
 
@@ -32,7 +32,15 @@ vi.mock('../hooks.js', async (importOriginal) => {
   return { ...actual, reconcileHooks: (...args: unknown[]) => mockReconcileHooks(...args) };
 });
 
-vi.mock('../utils/logger.js', () => ({
+// The sandbox runtime this install ships, which a test stands in for; unset, there is none.
+const sandboxRuntime = vi.hoisted(() => ({ bin: undefined as string | undefined }));
+
+vi.mock('../default-drivers.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../default-drivers.js')>();
+  return { ...actual, teamaiBin: (name: string, packageDir?: string) => (name === 'teamai-runtime-sandbox' ? sandboxRuntime.bin : actual.teamaiBin(name, packageDir)) };
+});
+
+vi.mock('@teamai/shared/log', () => ({
   log: {
     info: vi.fn(),
     success: vi.fn(),
@@ -49,7 +57,7 @@ vi.mock('../utils/logger.js', () => ({
 }));
 
 import { uninstall } from '../uninstall.js';
-import { log } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { EnvHandler } from '../resources/env.js';
 import { deployBuiltinRules } from '../builtin-rules.js';
 import { loadStateForScope, saveStateForScope } from '../config.js';
@@ -65,7 +73,11 @@ import { getTeamSecretsPath } from '../secret-store.js';
 import YAML from 'yaml';
 import type { TeamaiConfig, LocalConfig } from '../types.js';
 import { hookAdapterDir } from '../locate.js';
+import { type HookAdapterId } from '@teamai/tool-core/definition';
+import { TOOLS } from '../tools.js';
 import { renderWorkflowSkill } from '../workflow/discovery/render.js';
+import { newOpId } from '@teamai/runtime-protocol/step-runtime';
+import { RunIdSchema, runsRemovalLockIn, takeRunLock } from '../workflow/store.js';
 
 // ─── Helpers ───────────────────────────────────────────
 
@@ -118,6 +130,17 @@ function makeLocalConfig(homeDir: string, repoPath: string, overrides?: Partial<
     additionalRoles: [],
     ...overrides,
   };
+}
+
+/** Another project with teamai on this machine: a reader of the machine-wide adapters a project uninstall leaves. */
+async function installAnotherProject(homeDir: string, tmpDir: string, { unreadable = false } = {}): Promise<void> {
+  const other = path.join(tmpDir, 'another-project');
+  const dataHome = path.join(homeDir, '.teamai', 'projects', 'another-project');
+  await fse.ensureDir(other);
+  await fse.outputFile(path.join(dataHome, 'config.yaml'), unreadable ? 'repo: [unclosed\n' : YAML.stringify(
+    makeLocalConfig(other, path.join(other, '.teamai', 'team-repo'), { scope: 'project', projectRoot: other }),
+  ));
+  await writeAnchorFile(dataHome, other);
 }
 
 async function setupFixture(tmpDir: string) {
@@ -304,6 +327,89 @@ describe('uninstall', () => {
     ]);
   });
 
+  // Every Codex build reads the shared .agents/skills, so uninstalling one takes its copies there off the record too.
+  it.each([
+    { tool: 'codex', home: '.codex' },
+    { tool: 'acme-codex', home: '.acme-codex' },
+  ])('takes the record of $tool\'s copy deleted from the shared .agents/skills off the delivery record when it uninstalls that tool', async ({ tool, home: toolHome }) => {
+    const { useToolInstances } = await import('../tool-registry.js');
+    useToolInstances(new Map([['acme-codex', {
+      kind: 'instance', name: 'acme-codex', extends: 'codex', home: { dir: '.acme-codex' },
+      source: 'personal', file: '/home/.teamai/tools/acme-codex.yaml', location: '~/.teamai/tools/acme-codex.yaml', revision: 'r1',
+    }]]));
+    onTestFinished(() => { useToolInstances(new Map()); });
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    const defaults = TeamaiConfigSchema.parse({ team: 'test', repo: 'https://example.invalid/test.git' }).toolPaths;
+    await fse.outputFile(path.join(repoPath, 'skills', 'team-skill', 'SKILL.md'), '---\nname: team-skill\ndescription: d\n---\nTeam.\n');
+    const shared = path.join(await fse.realpath(homeDir), '.agents', 'skills', 'team-skill', 'SKILL.md');
+    await fse.copy(path.join(repoPath, 'skills', 'team-skill', 'SKILL.md'), shared);
+    const own = path.join(await fse.realpath(homeDir), toolHome, 'skills', 'team-skill', 'SKILL.md');
+    await fse.copy(path.join(repoPath, 'skills', 'team-skill', 'SKILL.md'), own);
+    const { recordDelivered } = await import('../resources/delivered-copies.js');
+    const delivered: Record<string, string> = {};
+    await recordDelivered(delivered, shared);
+    await recordDelivered(delivered, own);
+    // The member deleted the copy since the last pull; only its record is left.
+    await fse.remove(path.dirname(shared));
+    // Claude Code stays in use, so this uninstall leaves what the tools share.
+    const localConfig = makeLocalConfig(homeDir, repoPath, { enabledAgents: [tool, 'claude'] });
+    const teamConfig = makeTeamConfig({ toolPaths: { claude: defaults.claude, [tool]: { ...defaults.codex, skills: `${toolHome}/skills` } } });
+    const state = await loadStateForScope(localConfig);
+    const key = await checkoutKey(homeDir);
+    state.lastPullByWorkspace = { [key]: { rev: 'r1', targets: [], delivered } };
+    await saveStateForScope(state, localConfig);
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig });
+    commitTeamRepo(repoPath);
+
+    await uninstall({ force: true, agent: tool });
+
+    expect(Object.keys((await loadStateForScope(localConfig)).lastPullByWorkspace?.[key]?.delivered ?? {})).toEqual([]);
+  });
+
+  it('keeps the records of another instance\'s copies beside a nested home when it uninstalls the instance there', async () => {
+    const { useToolInstances } = await import('../tool-registry.js');
+    const instance = (name: string, extended: 'codex' | 'claude') => [name, {
+      kind: 'instance', name, extends: extended, home: { dir: `work/.${name}` },
+      source: 'personal', file: `/home/.teamai/tools/${name}.yaml`, location: `~/.teamai/tools/${name}.yaml`, revision: 'r1',
+    }] as const;
+    useToolInstances(new Map([instance('acme-codex', 'codex'), instance('acme-claude', 'claude')]));
+    onTestFinished(() => { useToolInstances(new Map()); });
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    const defaults = TeamaiConfigSchema.parse({ team: 'test', repo: 'https://example.invalid/test.git' }).toolPaths;
+    const real = await fse.realpath(homeDir);
+    const { recordDelivered } = await import('../resources/delivered-copies.js');
+    const delivered: Record<string, string> = {};
+    // acme-claude is disabled here, and the copy it left was deleted since; only its record is left, for its own uninstall.
+    const other = path.join(real, 'work', '.acme-claude', 'skills', 'team-skill', 'SKILL.md');
+    await fse.outputFile(other, 'Team.\n');
+    await recordDelivered(delivered, other);
+    await fse.remove(path.dirname(other));
+    await fse.outputFile(path.join(repoPath, 'skills', 'team-skill', 'SKILL.md'), '---\nname: team-skill\ndescription: d\n---\nTeam.\n');
+    const own = path.join(real, 'work', '.acme-codex', 'skills', 'team-skill', 'SKILL.md');
+    await fse.copy(path.join(repoPath, 'skills', 'team-skill', 'SKILL.md'), own);
+    await recordDelivered(delivered, own);
+    const localConfig = makeLocalConfig(homeDir, repoPath, { enabledAgents: ['acme-codex', 'claude'], disabledAgents: ['acme-claude'] });
+    const teamConfig = makeTeamConfig({ toolPaths: {
+      claude: defaults.claude,
+      'acme-codex': { ...defaults.codex, skills: 'work/.acme-codex/skills', settings: 'work/.acme-codex/hooks.json' },
+      'acme-claude': { ...defaults.claude, skills: 'work/.acme-claude/skills' },
+    } });
+    const state = await loadStateForScope(localConfig);
+    const key = await checkoutKey(homeDir);
+    state.lastPullByWorkspace = { [key]: { rev: 'r1', targets: [], delivered } };
+    await saveStateForScope(state, localConfig);
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig });
+    commitTeamRepo(repoPath);
+
+    await uninstall({ force: true, agent: 'acme-codex' });
+
+    expect(Object.keys((await loadStateForScope(localConfig)).lastPullByWorkspace?.[key]?.delivered ?? {})).toEqual([other]);
+  });
+
   it('removes a JoyCode custom-agent index entry on uninstall', async () => {
     const { homeDir, repoPath } = await setupFixture(tmpDir);
     vi.stubEnv('HOME', homeDir);
@@ -374,8 +480,11 @@ describe('uninstall', () => {
     expect(await fse.pathExists(path.join(homeDir, '.claude', 'skills', 'team-skill'))).toBe(false);
     expect(await fse.pathExists(path.join(homeDir, '.claude', 'skills', 'my-own-skill'))).toBe(true);
 
-    // Synced rule removed
+    // Synced rule removed, with the rules and agents directories it emptied; the tool's own root stays
     expect(await fse.pathExists(path.join(homeDir, '.claude', 'rules', 'team-rule.md'))).toBe(false);
+    expect(await fse.pathExists(path.join(homeDir, '.claude', 'rules'))).toBe(false);
+    expect(await fse.pathExists(path.join(homeDir, '.claude', 'agents'))).toBe(false);
+    expect(await fse.pathExists(path.join(homeDir, '.claude'))).toBe(true);
 
     // Shell profile: env block removed, user content preserved
     const zshrc = await fse.readFile(path.join(homeDir, '.zshrc'), 'utf-8');
@@ -442,6 +551,668 @@ describe('uninstall', () => {
     const profile = await fse.readFile(path.join(homeDir, '.profile'), 'utf-8');
     expect(profile).toContain('# my profile');
     expect(profile).not.toContain(TEAMAI_ENV_START);
+  });
+
+  // A profile that held nothing but teamai's block is teamai's too: a member who
+  // never had a .bashrc should not be left with an empty one (#1808).
+  it('removes a shell profile whose only content was the teamai block', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '');
+
+    const envShPosix = path.join(homeDir, '.teamai', 'env.sh').split(path.sep).join('/');
+    const profilePath = path.join(homeDir, '.bashrc');
+    await fse.writeFile(profilePath, [
+      TEAMAI_ENV_START,
+      '# DO NOT EDIT',
+      `[ -f '${envShPosix}' ] && source '${envShPosix}'`,
+      TEAMAI_ENV_END,
+      '',
+    ].join('\n'));
+
+    const teamConfig = makeTeamConfig({
+      sharing: {
+        skills: {},
+        rules: { enforced: [] },
+        docs: { localDir: `${teamaiHome}/docs` },
+        env: { injectShellProfile: true },
+      },
+    });
+    const localConfig = makeLocalConfig(homeDir, repoPath);
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig });
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(profilePath)).toBe(false);
+  });
+
+  // Everything here is a file or directory teamai created and left empty (#1808).
+  it('removes the hook wrapper, the installation inventory, the empty dashboard file and the directories it created', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+
+    const binDir = path.join(teamaiHome, 'bin');
+    const wrapper = path.join(binDir, 'teamai');
+    const owners = path.join(teamaiHome, 'dashboard', 'session-owners.jsonl');
+    const locks = path.join(teamaiHome, 'locks');
+    const inventory = path.join(teamaiHome, 'installations.json');
+    const runtimeState = path.join(teamaiHome, 'runtime-state');
+
+    await fse.ensureDir(binDir);
+    await fse.writeFile(wrapper, '#!/bin/sh\n# Auto-generated by teamai — do not edit.\nexec node cli.js "$@"\n');
+    await fse.outputJson(path.join(runtimeState, 'sandbox', 'places', 'teamai-r0123456789abcdef-a01234567.json'), {});
+    await fse.outputJson(path.join(runtimeState, 't3', 'credentials.json'), {});
+    await fse.ensureDir(path.join(teamaiHome, 'dashboard'));
+    await fse.writeFile(owners, '');
+    await fse.ensureDir(locks);
+    await fse.writeFile(inventory, '{"version":1,"installations":[]}');
+
+    const teamConfig = makeTeamConfig({
+      sharing: {
+        skills: {},
+        rules: { enforced: [] },
+        docs: { localDir: `${teamaiHome}/docs` },
+        env: { injectShellProfile: false },
+      },
+    });
+    // A project partition keeps its data in ~/.teamai/projects/<name>, so the
+    // wrapper and the log sit outside it and only the sweep can take them.
+    const localConfig = makeLocalConfig(homeDir, repoPath, {
+      scope: 'project',
+      projectRoot: homeDir,
+      dataHome: path.join(teamaiHome, 'projects', 'current'),
+    });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig });
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(wrapper)).toBe(false);
+    expect(await fse.pathExists(owners)).toBe(false);
+    expect(await fse.pathExists(locks)).toBe(false);
+    expect(await fse.pathExists(inventory)).toBe(false);
+    expect(await fse.pathExists(runtimeState), 'runtime state').toBe(false);
+  });
+
+  it('removes the dashboard records, session state and state.json the last uninstall used to leave, and keeps debug.log', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const dashboard = path.join(teamaiHome, 'dashboard');
+    const sessions = path.join(teamaiHome, 'sessions');
+    const state = path.join(teamaiHome, 'state.json');
+    const debugLog = path.join(teamaiHome, 'debug.log');
+    await fse.outputFile(path.join(dashboard, 'events.jsonl'), '{"type":"stop"}\n');
+    await fse.outputFile(path.join(dashboard, 'requests.jsonl'), '{"id":"r1"}\n');
+    await fse.outputFile(path.join(dashboard, 'session-owners.jsonl'), '{"sessionId":"s1"}\n');
+    await fse.outputFile(path.join(dashboard, 'reported-interventions.json'), '{}\n');
+    await fse.outputFile(path.join(sessions, 'abc-skills.json'), '{}\n');
+    await fse.outputFile(path.join(sessions, 'abc.http-enrolment.json'), '{}\n');
+    await fse.outputFile(state, '{"kept":false}\n');
+    await fse.outputFile(debugLog, 'uninstall failed earlier\n');
+    const { bridgedTeamHookDir } = await import('../bridged-team-hooks.js');
+    await fse.ensureDir(bridgedTeamHookDir());
+    const localConfig = makeLocalConfig(homeDir, repoPath, {
+      scope: 'project',
+      projectRoot: homeDir,
+      dataHome: path.join(teamaiHome, 'projects', 'current'),
+    });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig() });
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(dashboard)).toBe(false);
+    expect(await fse.pathExists(sessions)).toBe(false);
+    expect(await fse.pathExists(state)).toBe(false);
+    expect(await fse.pathExists(bridgedTeamHookDir())).toBe(false);
+    expect(await fse.readFile(debugLog, 'utf8')).toBe('uninstall failed earlier\n');
+  });
+
+  it('keeps the dashboard records, session state, state.json and team-hooks while another install still uses them', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    await installAnotherProject(homeDir, tmpDir);
+    const events = path.join(teamaiHome, 'dashboard', 'events.jsonl');
+    const skills = path.join(teamaiHome, 'sessions', 'abc-skills.json');
+    const state = path.join(teamaiHome, 'state.json');
+    const { bridgedTeamHookDir } = await import('../bridged-team-hooks.js');
+    await fse.outputFile(events, '{"type":"stop"}\n');
+    await fse.outputFile(skills, '{}\n');
+    await fse.outputFile(state, '{"kept":true}\n');
+    await fse.ensureDir(bridgedTeamHookDir());
+    const localConfig = makeLocalConfig(homeDir, repoPath, {
+      scope: 'project',
+      projectRoot: homeDir,
+      dataHome: path.join(teamaiHome, 'projects', 'current'),
+    });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig() });
+
+    await uninstall({ force: true });
+
+    expect(await fse.readFile(events, 'utf8')).toBe('{"type":"stop"}\n');
+    expect(await fse.readFile(skills, 'utf8')).toBe('{}\n');
+    expect(await fse.readFile(state, 'utf8')).toBe('{"kept":true}\n');
+    expect(await fse.pathExists(bridgedTeamHookDir())).toBe(true);
+  });
+
+  it('leaves a team-hooks folder that still holds a file', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const { bridgedTeamHookDir } = await import('../bridged-team-hooks.js');
+    const file = path.join(bridgedTeamHookDir(), 'member.json');
+    await fse.outputFile(file, '{}\n');
+    const localConfig = makeLocalConfig(homeDir, repoPath, {
+      scope: 'project',
+      projectRoot: homeDir,
+      dataHome: path.join(teamaiHome, 'projects', 'current'),
+    });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig() });
+
+    await uninstall({ force: true });
+
+    expect(await fse.readFile(file, 'utf8')).toBe('{}\n');
+  });
+
+  /**
+   * Stands in for the sandbox runtime this install ships: it records what it was asked, in which HOME, and whether its
+   * journal under `runtimeState` was still there, then lists one warm image for a preview, or says it removed one and
+   * could not remove another.
+   */
+  async function standInSandboxRuntime(runtimeState: string): Promise<string> {
+    const asked = path.join(tmpDir, 'asked.json');
+    sandboxRuntime.bin = path.join(tmpDir, 'runtime-sandbox.mjs');
+    onTestFinished(() => { sandboxRuntime.bin = undefined; });
+    await fse.writeFile(sandboxRuntime.bin, `import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(asked)}, JSON.stringify({ args: process.argv.slice(2), home: process.env.HOME, journal: fs.existsSync(${JSON.stringify(path.join(runtimeState, 'sandbox'))}) }));
+if (process.argv.includes('--dry-run')) { console.log('docker image teamai-warm:0123456789abcdef'); process.exit(0); }
+console.log('Removed docker image teamai-warm:0123456789abcdef, a warm image teamai made.');
+console.error('Could not remove podman image teamai-warm:fedcba9876543210: podman is not running. Remove it with \`podman image rm teamai-warm:fedcba9876543210\`.');
+`);
+
+    return asked;
+  }
+
+  it("has the sandbox runtime remove, in the member's HOME and before its journal goes, the warm images it saved, and says what it removed and what stays", async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const runtimeState = path.join(teamaiHome, 'runtime-state');
+    await fse.outputJson(path.join(runtimeState, 'sandbox', 'docker', 'warm', 'teamai-warm%3A0123456789abcdef'), {});
+    const asked = await standInSandboxRuntime(runtimeState);
+    const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome: path.join(teamaiHome, 'projects', 'current') });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig() });
+
+    await uninstall({ force: true });
+
+    expect(await fse.readJson(asked)).toEqual({ args: ['remove-warm'], home: homeDir, journal: true });
+    expect(vi.mocked(log.success).mock.calls.map(([line]) => String(line))).toContain('Removed docker image teamai-warm:0123456789abcdef, a warm image teamai made.');
+    expect(vi.mocked(log.warn).mock.calls.map(([line]) => String(line))).toContain('Could not remove podman image teamai-warm:fedcba9876543210: podman is not running. Remove it with `podman image rm teamai-warm:fedcba9876543210`.');
+    expect(await fse.pathExists(runtimeState), 'runtime state').toBe(false);
+  });
+
+  it("lists in the preview the warm images the sandbox runtime saved, which the uninstall removes outside ~/.teamai, and removes nothing", async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const runtimeState = path.join(teamaiHome, 'runtime-state');
+    await fse.outputJson(path.join(runtimeState, 'sandbox', 'docker', 'warm', 'teamai-warm%3A0123456789abcdef'), {});
+    const asked = await standInSandboxRuntime(runtimeState);
+    const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome: path.join(teamaiHome, 'projects', 'current') });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig() });
+    const printed: string[] = [];
+    const logSpy = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { printed.push(String(line ?? '')); });
+    onTestFinished(() => { logSpy.mockRestore(); });
+
+    await uninstall({ dryRun: true });
+
+    expect(await fse.readJson(asked)).toEqual({ args: ['remove-warm', '--dry-run'], home: homeDir, journal: true });
+    expect(printed).toEqual(expect.arrayContaining(["   Warm images and sbx templates teamai's sandbox made, which the last install on this machine removes:", '     docker image teamai-warm:0123456789abcdef']));
+    expect(await fse.pathExists(runtimeState), 'runtime state').toBe(true);
+  });
+
+  it('has the sandbox runtime remove the warm images it saved when no configuration is found, before the home goes', async () => {
+    const homeDir = path.join(tmpDir, 'home-only');
+    vi.stubEnv('HOME', homeDir);
+    const runtimeState = path.join(homeDir, '.teamai', 'runtime-state');
+    await fse.outputJson(path.join(runtimeState, 'sandbox', 'docker', 'warm', 'teamai-warm%3A0123456789abcdef'), {});
+    const asked = await standInSandboxRuntime(runtimeState);
+    mockAutoDetectInit.mockRejectedValue(new Error('no configuration'));
+
+    await uninstall({ force: true });
+
+    expect(await fse.readJson(asked)).toEqual({ args: ['remove-warm'], home: homeDir, journal: true });
+    expect(vi.mocked(log.success).mock.calls.map(([line]) => String(line))).toContain('Removed docker image teamai-warm:0123456789abcdef, a warm image teamai made.');
+    expect(await fse.pathExists(path.join(homeDir, '.teamai'))).toBe(false);
+  });
+
+  it('says the warm images stay, and how to remove them, when the install has no sandbox runtime, and still removes the runtime state', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const runtimeState = path.join(teamaiHome, 'runtime-state');
+    await fse.outputJson(path.join(runtimeState, 'sandbox', 'docker', 'warm', 'teamai-warm%3A0123456789abcdef'), {});
+    const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome: path.join(teamaiHome, 'projects', 'current') });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig() });
+
+    await uninstall({ force: true });
+
+    expect(vi.mocked(log.warn).mock.calls.map(([line]) => String(line))).toContain("teamai's sandbox runtime (teamai-runtime-sandbox) is missing from this install, so the warm images and sbx templates it saved stay. List them with `docker image ls teamai-warm`, `podman image ls teamai-warm` and `sbx template ls`, and remove each teamai-warm one with `docker image rm`, `podman image rm` or `sbx template rm --force`.");
+    expect(await fse.pathExists(runtimeState), 'runtime state').toBe(false);
+  });
+
+  // The member's answers to "run this team tool or runtime?" (docs/guide/reference.md, workflow-advanced.md), which
+  // no other install is left to read.
+  it('removes the record of the team tools and runtimes the member accepted with the last install', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const trust = path.join(teamaiHome, 'trust');
+    await fse.outputJson(path.join(trust, 'tools.json'), { accepted: [] });
+    await fse.outputJson(path.join(trust, 'runtimes.json'), { accepted: [] });
+    mockAutoDetectInit.mockResolvedValue({
+      localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome: path.join(teamaiHome, 'projects', 'current') }),
+      teamConfig: makeTeamConfig(),
+    });
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(trust)).toBe(false);
+  });
+
+  it('keeps the record of accepted team tools and runtimes when a user-scope uninstall keeps a project that reads it', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const accepted = path.join(teamaiHome, 'trust', 'runtimes.json');
+    await fse.outputJson(accepted, { accepted: [] });
+    await installAnotherProject(homeDir, tmpDir);
+    mockAutoDetectInit.mockResolvedValue({ localConfig: makeLocalConfig(homeDir, repoPath), teamConfig: makeTeamConfig() });
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(accepted)).toBe(true);
+  });
+
+  it('keeps the record of accepted team tools and runtimes while another project on this machine still reads it', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const accepted = path.join(teamaiHome, 'trust', 'tools.json');
+    await fse.outputJson(accepted, { accepted: [] });
+    await installAnotherProject(homeDir, tmpDir);
+    mockAutoDetectInit.mockResolvedValue({
+      localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome: path.join(teamaiHome, 'projects', 'current') }),
+      teamConfig: makeTeamConfig(),
+    });
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(accepted)).toBe(true);
+  });
+
+  // The run's records are what `teamai workflow cancel` closes such a place with, and the runtime's state is what it
+  // keeps of it: removing either leaves the place running with nothing to close it.
+  it('refuses while a step runtime keeps a place of one of its runs open, and names the command that closes it', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const dataHome = path.join(teamaiHome, 'projects', 'current');
+    const journal = path.join(teamaiHome, 'runtime-state', 'sandbox', 'places', 'teamai-r0123456789abcdef-a01234567.json');
+    await fse.outputJson(journal, {});
+    const record = path.join(dataHome, 'workflows', 'runs', 'r0123456789abcdef', 'attempts', 'a01234567', 'runtime.json');
+    await fse.outputJson(record, { runtime: 'box', driver: 'box', phase: 'running', open: { op: newOpId(), handle: 'teamai-r0123456789abcdef-a01234567' } });
+    // A record teamai cannot read may name a place as well: the check fails closed on it.
+    await fse.outputFile(path.join(dataHome, 'workflows', 'runs', 'r1111111111111111', 'attempts', 'a11111111', 'runtime.json'), '{');
+    mockAutoDetectInit.mockResolvedValue({
+      localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome }),
+      teamConfig: makeTeamConfig(),
+    });
+    const previousExitCode = process.exitCode;
+
+    await uninstall({ force: true });
+
+    expect(process.exitCode).toBe(1);
+    process.exitCode = previousExitCode;
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('`teamai workflow cancel r0123456789abcdef`'));
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('attempt a11111111 of run r1111111111111111'));
+    expect(await fse.pathExists(record), 'run record').toBe(true);
+    expect(await fse.pathExists(journal), 'runtime state').toBe(true);
+    expect(await fse.pathExists(path.join(homeDir, '.claude', 'skills', 'team-skill')), 'delivered skill').toBe(true);
+  });
+
+  // A driver left running would write the run again into a data home the uninstall removed under it.
+  it.each([
+    { driver: 'a driver', lock: 'driver.lock' },
+    // A skill driver's runner takes the run's lock only for each check, and holds its own for its whole life.
+    { driver: "a skill driver's runner", lock: path.join('attempts', 'a0123abcd', 'runner.lock') },
+  ])('refuses while $driver of this machine drives one of its runs, naming the run, and removes nothing', async ({ lock }) => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const dataHome = path.join(teamaiHome, 'projects', 'current');
+    const runFile = path.join(dataHome, 'workflows', 'runs', 'r0123456789abcdef.json');
+    await fse.outputJson(runFile, {});
+    const { lockHolder } = await import('../update.js');
+    await fse.outputJson(path.join(dataHome, 'workflows', 'runs', 'r0123456789abcdef', lock), { ...await lockHolder(), owner: 'driver' });
+    mockAutoDetectInit.mockResolvedValue({
+      localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome }),
+      teamConfig: makeTeamConfig(),
+    });
+    const previousExitCode = process.exitCode;
+
+    await uninstall({ force: true });
+
+    expect(process.exitCode).toBe(1);
+    process.exitCode = previousExitCode;
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining(`teamai drives run r0123456789abcdef on this machine (process ${process.pid})`));
+    expect(await fse.pathExists(runFile), 'run record').toBe(true);
+    expect(await fse.pathExists(path.join(homeDir, '.claude', 'skills', 'team-skill')), 'delivered skill').toBe(true);
+  });
+
+  it('refuses when a step runtime opens a place while the person confirms, and removes nothing', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const dataHome = path.join(teamaiHome, 'projects', 'current');
+    const record = path.join(dataHome, 'workflows', 'runs', 'r0123456789abcdef', 'attempts', 'a01234567', 'runtime.json');
+    mockAutoDetectInit.mockResolvedValue({
+      localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome }),
+      teamConfig: makeTeamConfig(),
+    });
+    const prompts = await import('../utils/prompt.js');
+    vi.spyOn(prompts, 'askConfirmation').mockImplementation(async () => {
+      await fse.outputJson(record, { runtime: 'box', driver: 'box', phase: 'running', open: { op: newOpId(), handle: 'teamai-r0123456789abcdef-a01234567' } });
+
+      return true;
+    });
+    const previousExitCode = process.exitCode;
+
+    await uninstall({});
+
+    expect(process.exitCode).toBe(1);
+    process.exitCode = previousExitCode;
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('`teamai workflow cancel r0123456789abcdef`'));
+    expect(await fse.pathExists(record), 'run record').toBe(true);
+    expect(await fse.pathExists(path.join(homeDir, '.claude', 'skills', 'team-skill')), 'delivered skill').toBe(true);
+  });
+
+  it('keeps a step runtime from recording a place it opens between its last check that none is open and its removal', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const dataHome = path.join(teamaiHome, 'projects', 'current');
+    const record = path.join(dataHome, 'workflows', 'runs', 'r0123456789abcdef', 'attempts', 'a01234567', 'runtime.json');
+    // An attempt opens a place of a run its data home records.
+    await fse.outputJson(path.join(dataHome, 'workflows', 'runs', 'r0123456789abcdef.json'), {});
+    mockAutoDetectInit.mockResolvedValue({
+      localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome }),
+      teamConfig: makeTeamConfig(),
+    });
+    const { withFileLock } = await import('../update.js');
+    const cancelled = await import('../workflow/runtimes/cancelled.js');
+    const { placesMaybeHeld } = cancelled;
+    let checks = 0;
+    let opening: { held: boolean } | undefined;
+    // An attempt opens a place right after the check uninstall makes once it is confirmed, as a driver beside it would.
+    vi.spyOn(cancelled, 'placesMaybeHeld').mockImplementation(async (runs) => {
+      const held = await placesMaybeHeld(runs);
+
+      if (++checks === 2) opening = await withFileLock(runsRemovalLockIn(dataHome), { attempts: 2, delayMs: 20 }, () => fse.outputJson(record, { runtime: 'box', driver: 'box', phase: 'opening', open: { op: newOpId() } }));
+
+      return held;
+    });
+
+    await uninstall({ force: true });
+
+    expect(checks).toBe(2);
+    expect(opening).toEqual({ held: false });
+  });
+
+  it('keeps a driver that starts between its last check that none drives here and its removal from making the data home again', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const dataHome = path.join(teamaiHome, 'projects', 'current');
+    const config = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome });
+    const run = RunIdSchema.parse('r0123456789abcdef');
+    await fse.outputJson(path.join(dataHome, 'workflows', 'runs', `${run}.json`), {});
+    mockAutoDetectInit.mockResolvedValue({ localConfig: config, teamConfig: makeTeamConfig() });
+    const store = await import('../workflow/store.js');
+    const { runsDrivenIn } = store;
+    let checks = 0;
+    let driving: ReturnType<typeof takeRunLock<boolean>> | undefined;
+    let uninstalled = (): void => undefined;
+    const ended = new Promise<void>((resolve) => { uninstalled = resolve; });
+    // A driver of the run starts right after the check uninstall makes once it is confirmed, and writes the run's
+    // records once it drives, as `workflow resume` beside it would.
+    vi.spyOn(store, 'runsDrivenIn').mockImplementation(async (runs) => {
+      const driven = await runsDrivenIn(runs);
+
+      if (++checks === 2) {
+        driving = takeRunLock(config, run, async () => {
+          await ended;
+          await fse.outputJson(path.join(dataHome, 'workflows', 'owner.json'), { id: 'driver' });
+
+          return true;
+        }, { waitMs: 0 });
+      }
+
+      return driven;
+    });
+    // The driver's next try at the removal lock lands as uninstall releases it, and holds it until uninstall ends, as
+    // a driver slowed by a busy machine would.
+    const update = await import('../update.js');
+    const { releaseLock, withFileLock } = update;
+    const removal = runsRemovalLockIn(dataHome);
+    let tookRemoval = (): void => undefined;
+    const triedRemoval = new Promise<void>((resolve) => { tookRemoval = resolve; });
+    vi.spyOn(update, 'withFileLock').mockImplementation((lock, wait, body, options) => (lock === removal
+      ? withFileLock(lock, wait, async () => {
+        const value = await body();
+        tookRemoval();
+        await ended;
+
+        return value;
+      }, options)
+      : withFileLock(lock, wait, body, options)));
+    vi.spyOn(update, 'releaseLock').mockImplementation(async (lock) => {
+      await releaseLock(lock);
+
+      if (lock === removal) await Promise.race([triedRemoval, driving?.catch(() => undefined)]);
+    });
+
+    await uninstall({ force: true });
+    uninstalled();
+
+    expect(checks).toBe(2);
+    await expect(driving).rejects.toThrow(`Run ${run} was removed from this machine while teamai waited to drive it`);
+    expect(await fse.pathExists(dataHome), 'data home').toBe(false);
+  });
+
+  it.each([
+    { uninstalling: 'a project', isConfigured: true },
+    { uninstalling: 'with no valid configuration', isConfigured: false },
+  ])('holds the lock a driver takes through its whole removal of a data home, uninstalling $uninstalling, and removes it after', async ({ isConfigured }) => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const dataHome = path.join(teamaiHome, 'projects', 'current');
+    await fse.outputJson(path.join(dataHome, 'workflows', 'runs', 'r0123456789abcdef.json'), {});
+    if (isConfigured) {
+      mockAutoDetectInit.mockResolvedValue({
+        localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome }),
+        teamConfig: makeTeamConfig(),
+      });
+    } else mockAutoDetectInit.mockRejectedValue(new Error('no configuration'));
+    const fsUtils = await import('../utils/fs.js');
+    const { acquireLock, LockDirectoryGoneError, releaseLock } = await import('../update.js');
+    const { remove } = fsUtils;
+    const lock = runsRemovalLockIn(dataHome);
+    const takenAfter: string[] = [];
+    // A driver tries the lock after each removal, and a recursive removal may unlink the lock before the rest of what it removes.
+    vi.spyOn(fsUtils, 'remove').mockImplementation(async (removed) => {
+      if (lock === removed || lock.startsWith(removed + path.sep)) await fse.remove(lock);
+      const isTaken = await acquireLock(lock, { createParent: false }).catch((error: unknown) => {
+        if (error instanceof LockDirectoryGoneError) return false;
+        throw error;
+      });
+
+      if (isTaken) {
+        takenAfter.push(removed);
+        await releaseLock(lock);
+      }
+
+      await remove(removed);
+    });
+
+    await uninstall({ force: true });
+
+    expect(takenAfter).toEqual([]);
+    expect(await fse.pathExists(isConfigured ? dataHome : teamaiHome), 'removed home').toBe(false);
+  });
+
+  it('makes no data home to take its sync lock in, when the scope it uninstalls has none', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const dataHome = path.join(teamaiHome, 'projects', 'never-made');
+    mockAutoDetectInit.mockResolvedValue({
+      localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome }),
+      teamConfig: makeTeamConfig(),
+    });
+
+    await uninstall({ force: true });
+
+    expect(log.info).not.toHaveBeenCalledWith('Nothing to uninstall');
+    expect(log.error).not.toHaveBeenCalledWith(expect.stringContaining('Another teamai pull or push'));
+    expect(await fse.pathExists(dataHome), 'data home').toBe(false);
+  });
+
+  it('previews what it would remove in a dry run while a step runtime holds a place, warning that the uninstall would refuse', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const dataHome = path.join(teamaiHome, 'projects', 'current');
+    const record = path.join(dataHome, 'workflows', 'runs', 'r0123456789abcdef', 'attempts', 'a01234567', 'runtime.json');
+    await fse.outputJson(record, { runtime: 'box', driver: 'box', phase: 'running', open: { op: newOpId(), handle: 'teamai-r0123456789abcdef-a01234567' } });
+    mockAutoDetectInit.mockResolvedValue({
+      localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot: homeDir, dataHome }),
+      teamConfig: makeTeamConfig(),
+    });
+    const previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+
+    await uninstall({ dryRun: true });
+
+    const exitCode = process.exitCode;
+    process.exitCode = previousExitCode;
+    expect(exitCode).toBeUndefined();
+    expect(log.error).not.toHaveBeenCalledWith(expect.stringContaining('Cannot uninstall'));
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('`teamai workflow cancel r0123456789abcdef`'));
+    expect(log.info).toHaveBeenCalledWith('Dry run — no changes made');
+    expect(await fse.pathExists(record), 'run record').toBe(true);
+  });
+
+  it('previews the home it would remove in a dry run with no valid configuration, warning of a place a step runtime holds there', async () => {
+    const { homeDir, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const record = path.join(teamaiHome, 'projects', 'gone-checkout', 'workflows', 'runs', 'r0123456789abcdef', 'attempts', 'a01234567', 'runtime.json');
+    await fse.outputJson(record, { runtime: 'box', driver: 'box', phase: 'running', open: { op: newOpId(), handle: 'teamai-r0123456789abcdef-a01234567' } });
+    mockAutoDetectInit.mockRejectedValue(new Error('no configuration'));
+
+    await uninstall({ dryRun: true });
+
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('`teamai workflow cancel r0123456789abcdef`'));
+    expect(log.info).toHaveBeenCalledWith('Dry run — no changes made');
+  });
+
+  it('refuses with no valid configuration too, while a step runtime holds a place of a run in the home it removes', async () => {
+    const { homeDir, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const record = path.join(teamaiHome, 'projects', 'gone-checkout', 'workflows', 'runs', 'r0123456789abcdef', 'attempts', 'a01234567', 'runtime.json');
+    await fse.outputJson(record, { runtime: 'box', driver: 'box', phase: 'running', open: { op: newOpId(), handle: 'teamai-r0123456789abcdef-a01234567' } });
+    mockAutoDetectInit.mockRejectedValue(new Error('no configuration'));
+    const previousExitCode = process.exitCode;
+
+    await uninstall({ force: true });
+
+    expect(process.exitCode).toBe(1);
+    process.exitCode = previousExitCode;
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('`teamai workflow cancel r0123456789abcdef`'));
+    expect(await fse.pathExists(record), 'run record').toBe(true);
+  });
+
+  // A workspace-scope uninstall used to see no kept projects at all, because that
+  // list is filled for the user scope only, so it took the wrapper another
+  // checkout's hooks still run (#1808 review).
+  it('keeps the hook wrapper while another checkout on this HOME is still set up', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '');
+
+    const binDir = path.join(teamaiHome, 'bin');
+    const wrapper = path.join(binDir, 'teamai');
+    await fse.ensureDir(binDir);
+    await fse.writeFile(wrapper, '#!/bin/sh\n# Auto-generated by teamai — do not edit.\nexec node cli.js "$@"\n');
+    const runtimeState = path.join(teamaiHome, 'runtime-state');
+    await fse.outputJson(path.join(runtimeState, 't3', 'credentials.json'), {});
+
+    const other = path.join(tmpDir, 'other-checkout');
+    const otherHome = path.join(teamaiHome, 'projects', 'other-checkout');
+    await fse.ensureDir(other);
+    await fse.outputFile(path.join(otherHome, 'config.yaml'), YAML.stringify(
+      makeLocalConfig(other, path.join(other, '.teamai', 'team-repo'), { scope: 'project', projectRoot: other }),
+    ));
+    await writeAnchorFile(otherHome, other);
+
+    const teamConfig = makeTeamConfig({
+      sharing: {
+        skills: {},
+        rules: { enforced: [] },
+        docs: { localDir: `${teamaiHome}/docs` },
+        env: { injectShellProfile: false },
+      },
+    });
+    mockAutoDetectInit.mockResolvedValue({
+      localConfig: makeLocalConfig(homeDir, repoPath, {
+        scope: 'project',
+        projectRoot: homeDir,
+        dataHome: path.join(teamaiHome, 'projects', 'current'),
+      }),
+      teamConfig,
+    });
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(otherHome), 'other data home').toBe(true);
+    expect(await fse.pathExists(wrapper), 'wrapper').toBe(true);
+    expect(await fse.pathExists(runtimeState), 'runtime state').toBe(true);
+  });
+
+  // A workspace uninstall leaves the user scope's HOME hooks in place, and those
+  // hooks call the wrapper: no project registered is not the same as nothing
+  // left on the machine (#1808 review).
+  it('keeps the hook wrapper and the installation inventory while a user-scope install shares this HOME', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '');
+
+    const binDir = path.join(teamaiHome, 'bin');
+    const wrapper = path.join(binDir, 'teamai');
+    await fse.ensureDir(binDir);
+    await fse.writeFile(wrapper, '#!/bin/sh\n# Auto-generated by teamai — do not edit.\nexec node cli.js "$@"\n');
+    const inventory = path.join(teamaiHome, 'installations.json');
+    await fse.writeFile(inventory, '{"version":1,"installations":[]}');
+    await fse.outputFile(path.join(teamaiHome, 'config.yaml'), YAML.stringify({
+      ...makeLocalConfig(homeDir, repoPath),
+      dataHome: teamaiHome,
+    }));
+
+    const teamConfig = makeTeamConfig({
+      sharing: {
+        skills: {},
+        rules: { enforced: [] },
+        docs: { localDir: `${teamaiHome}/docs` },
+        env: { injectShellProfile: false },
+      },
+    });
+    mockAutoDetectInit.mockResolvedValue({
+      localConfig: makeLocalConfig(homeDir, repoPath, {
+        scope: 'project',
+        projectRoot: homeDir,
+        dataHome: path.join(teamaiHome, 'projects', 'current'),
+      }),
+      teamConfig,
+    });
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(wrapper), 'wrapper').toBe(true);
+    expect(await fse.pathExists(inventory), 'inventory').toBe(true);
   });
 
   // Regression (#693 review): scanning every candidate filename must not
@@ -781,7 +1552,7 @@ describe('uninstall', () => {
       expect(await fse.pathExists(path.join(projectConfig.dataHome!, 'env.sh'))).toBe(true);
       expect(await fse.pathExists(path.join(teamaiHome, 'config.yaml'))).toBe(false);
       if (detects) expect(await loaderBlocks(homeDir)).toBe(1);
-      const { log: freshLog } = await import('../utils/logger.js');
+      const { log: freshLog } = await import('@teamai/shared/log');
       expect(vi.mocked(freshLog.warn).mock.calls.some(([message]) => String(message).includes(`Could not read ${registry}`))).toBe(true);
     });
 
@@ -965,6 +1736,7 @@ describe('uninstall', () => {
       const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot });
       mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig });
       await fse.writeFile(path.join(projectRoot, 'AGENTS.md'), `${TEAMAI_CULTURE_START}\nold\n${TEAMAI_CULTURE_END}\n`);
+      await installAnotherProject(homeDir, tmpDir);
       await uninstall({ force: true, ...(targeted ? { agent: tool as string } : {}) });
       expect(await fse.readFile(globalFile, 'utf8')).toBe(before);
       if (configBefore) expect(await fse.readFile(path.join(homeDir, '.hermes', 'config.yaml'), 'utf8')).toBe(configBefore);
@@ -1002,8 +1774,14 @@ describe('uninstall', () => {
     expect(await fse.pathExists(agentHook)).toBe(true);
   });
 
-  it.each(['codex', 'codex-internal', 'tcodex'].flatMap((tool) => [[tool, false], [tool, true]] as const))(
+  it.each(['codex', 'codex-internal', 'tcodex', 'acme-codex'].flatMap((tool) => [[tool, false], [tool, true]] as const))(
     'preserves global %s hooks while excluding only the targeted project, legacy copy: %s', async (tool, legacy) => {
+    const { useToolInstances } = await import('../tool-registry.js');
+    useToolInstances(new Map([['acme-codex', {
+      kind: 'instance', name: 'acme-codex', extends: 'codex', home: { dir: '.acme-codex' },
+      source: 'personal', file: '/home/.teamai/tools/acme-codex.yaml', location: '~/.teamai/tools/acme-codex.yaml', revision: 'r1',
+    }]]));
+    onTestFinished(() => { useToolInstances(new Map()); });
     const homeDir = path.join(tmpDir, 'home');
     const projectRoot = path.join(tmpDir, 'project');
     const repoPath = path.join(projectRoot, '.teamai/team-repo');
@@ -1015,7 +1793,10 @@ describe('uninstall', () => {
     const before = await fse.readFile(globalHooks, 'utf8');
     const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot, enabledAgents: [tool] });
     await fse.outputFile(path.join(projectRoot, '.teamai/config.yaml'), 'scope: project\n');
-    const teamConfig = TeamaiConfigSchema.parse({ team: 't', repo: 'https://example.invalid/t.git' });
+    const parsed = TeamaiConfigSchema.parse({ team: 't', repo: 'https://example.invalid/t.git' });
+    const teamConfig = tool === 'acme-codex'
+      ? { ...parsed, toolPaths: { ...parsed.toolPaths, [tool]: { ...parsed.toolPaths.codex, settings: '.acme-codex/hooks.json', skills: '.acme-codex/skills' } } }
+      : parsed;
     mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig });
     const projectHooks = path.join(projectRoot, `.${tool}/hooks.json`);
     if (legacy) await actualHooks.reconcileHooks(projectHooks, tool, [], { manifestPath: path.join(projectRoot, '.teamai/managed-hooks.json') });
@@ -1028,7 +1809,92 @@ describe('uninstall', () => {
     if (legacy) expect(await actualHooks.hasTeamaiHooks(projectHooks, tool)).toBe(false);
   });
 
-  it.each(['pi', 'omp', 'hermes', 'codex', 'opencode'])('keeps global %s delivery and names it with the command that removes it', async (tool) => {
+  // Every tool whose hooks TOOLS puts in a machine-wide adapter, and the user hooks Codex and Copilot run in every project.
+  const machineWide = [
+    ...Object.entries(TOOLS).flatMap(([tool, { hooks }]) => hooks.user !== 'unknown' && hooks.user.channel === 'adapter' ? [{ tool, adapter: hooks.user.adapter }] : []),
+    { tool: 'codex', adapter: 'codex' as const },
+    { tool: 'copilot', adapter: 'copilot' as const },
+  ];
+
+  /** The adapter as pull leaves it: the path uninstall keeps or removes, and whether it still holds teamai's hooks. */
+  async function installMachineWide(adapter: HookAdapterId | 'codex' | 'copilot', homeDir: string): Promise<{ kept: string; holdsTeamai: () => Promise<boolean> }> {
+    const actualHooks = await vi.importActual<typeof import('../hooks.js')>('../hooks.js');
+    switch (adapter) {
+      case 'pi-extension': {
+        const kept = path.join(homeDir, '.pi', 'agent', 'extensions', 'teamai-hooks.ts');
+        await fse.outputFile(kept, TEAMAI_PI_HOOK);
+        return { kept, holdsTeamai: () => fse.pathExists(kept) };
+      }
+      case 'omp-extension': {
+        const { injectOmpHooks, OMP_HOOK_FILE } = await import('../omp-hooks.js');
+        await injectOmpHooks();
+        const kept = path.join(hookAdapterDir('omp-extension'), OMP_HOOK_FILE);
+        return { kept, holdsTeamai: () => fse.pathExists(kept) };
+      }
+      case 'opencode-plugin': {
+        const kept = path.join(homeDir, '.config', 'opencode', 'plugin', 'teamai-hooks.ts');
+        await fse.outputFile(kept, '// [teamai] hooks plugin');
+        return { kept, holdsTeamai: () => fse.pathExists(kept) };
+      }
+      case 'hermes-plugin': {
+        const { injectHermesHooks, getInstructionsPluginDir } = await import('../hermes-hooks.js');
+        await injectHermesHooks();
+        const kept = getInstructionsPluginDir();
+        return { kept, holdsTeamai: () => fse.pathExists(kept) };
+      }
+      case 'openclaw-hook': {
+        const { resolveOpenClawHooksDir, OPENCLAW_HOOK_DIR } = await import('../openclaw-hooks.js');
+        const kept = path.join(resolveOpenClawHooksDir('openclaw'), OPENCLAW_HOOK_DIR);
+        await fse.outputFile(path.join(kept, 'HOOK.md'), '---\nname: teamai-status-report\n---\n[teamai]\n');
+        await fse.outputFile(path.join(kept, 'handler.ts'), '// [teamai]\n');
+        return { kept, holdsTeamai: () => fse.pathExists(kept) };
+      }
+      case 'dsh-hooks': {
+        const { reconcileDshHooks, resolveDshHookConfigPath, resolveDshHomePatchPath } = await import('../dsh-hooks.js');
+        await reconcileDshHooks([], { manifestPath: path.join(homeDir, '.teamai', 'managed-hooks.json') });
+        return { kept: resolveDshHomePatchPath(), holdsTeamai: () => actualHooks.hasTeamaiHooks(resolveDshHookConfigPath(), 'dsh') };
+      }
+      case 'kiro-hooks': {
+        const { injectKiroHooks, kiroHookFile, ownsKiroHooks } = await import('../kiro-hooks.js');
+        await fse.ensureDir(path.join(homeDir, '.kiro'));
+        await injectKiroHooks();
+        return { kept: kiroHookFile(), holdsTeamai: ownsKiroHooks };
+      }
+      case 'agy-hooks': {
+        const { reconcileAgyHooks, agyHookFile, hasAgyHooks } = await import('../agy-hooks.js');
+        await reconcileAgyHooks();
+        return { kept: agyHookFile(), holdsTeamai: hasAgyHooks };
+      }
+      case 'codex': {
+        const kept = path.join(homeDir, '.codex/hooks.json');
+        await actualHooks.reconcileHooks(kept, 'codex', []);
+        return { kept, holdsTeamai: () => actualHooks.hasTeamaiHooks(kept, 'codex') };
+      }
+      case 'copilot': {
+        // Pull's built-ins, beside a member's hook that names teamai: it is theirs, whatever the uninstall.
+        const kept = path.join(homeDir, '.copilot/hooks/teamai.json');
+        await actualHooks.reconcileHooks(kept, 'copilot', [], { copilotGlobal: kept });
+        const file = await fse.readJson(kept);
+        file.hooks.Stop = [...file.hooks.Stop ?? [], { type: 'command', bash: 'echo member; teamai pull' }];
+        await fse.writeJson(kept, file);
+        return {
+          kept,
+          holdsTeamai: async () => {
+            const after = await fse.readJson(kept);
+            expect(JSON.stringify(after.hooks.Stop)).toContain('echo member; teamai pull');
+            return (after.hooks.SessionStart ?? []).length > 0;
+          },
+        };
+      }
+      default: {
+        const unhandled: never = adapter;
+        return unhandled;
+      }
+    }
+  }
+
+  it.each(machineWide.flatMap(({ tool, adapter }) => (['readable', 'unreadable', 'none', ...(tool === 'codex' ? ['legacy' as const] : [])] as const).map((another) => [tool, another, adapter] as const)))(
+    'keeps global %s delivery while another project, %s, may run it, and names it with the command that removes it', async (tool, another, adapter) => {
     const homeDir = path.join(tmpDir, 'home');
     const projectRoot = path.join(tmpDir, 'only-project');
     const repoPath = path.join(projectRoot, '.teamai', 'team-repo');
@@ -1038,42 +1904,88 @@ describe('uninstall', () => {
     await fse.ensureDir(repoPath);
     const actualHooks = await vi.importActual<typeof import('../hooks.js')>('../hooks.js');
     mockReconcileHooks.mockImplementation(actualHooks.reconcileHooks);
-    let kept: string;
-    if (tool === 'pi') {
-      kept = path.join(homeDir, '.pi', 'agent', 'extensions', 'teamai-hooks.ts');
-      await fse.outputFile(kept, TEAMAI_PI_HOOK);
-    } else if (tool === 'omp') {
-      const { injectOmpHooks, OMP_HOOK_FILE } = await import('../omp-hooks.js');
-      await injectOmpHooks();
-      kept = path.join(hookAdapterDir('omp-extension'), OMP_HOOK_FILE);
-    } else if (tool === 'opencode') {
-      kept = path.join(homeDir, '.config', 'opencode', 'plugin', 'teamai-hooks.ts');
-      await fse.outputFile(kept, '// [teamai] hooks plugin');
-    } else if (tool === 'hermes') {
-      const { injectHermesHooks, getInstructionsPluginDir } = await import('../hermes-hooks.js');
-      await injectHermesHooks();
-      kept = getInstructionsPluginDir();
-    } else {
-      kept = path.join(homeDir, '.codex/hooks.json');
-      await actualHooks.reconcileHooks(kept, 'codex', []);
-    }
+    const { kept, holdsTeamai } = await installMachineWide(adapter, homeDir);
     const teamConfig = TeamaiConfigSchema.parse({ team: 't', repo: 'https://example.invalid/t.git' });
     const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot });
     mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig });
+    const wrapper = path.join(homeDir, '.teamai', 'bin', 'teamai');
+    if (another === 'legacy') {
+      await fse.outputFile(wrapper, '#!/bin/sh\n# Auto-generated by teamai\n');
+      const legacy = path.join(tmpDir, 'legacy-checkout');
+      await fse.outputFile(path.join(legacy, '.teamai', 'config.yaml'), YAML.stringify(
+        makeLocalConfig(homeDir, path.join(legacy, '.teamai', 'team-repo'), { scope: 'project', projectRoot: legacy }),
+      ));
+    } else if (another !== 'none') {
+      await installAnotherProject(homeDir, tmpDir, { unreadable: another === 'unreadable' });
+    }
 
     const printed: string[] = [];
     const logSpy = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { printed.push(String(line ?? '')); });
     try {
-      await uninstall({ force: true });
+      await uninstall({ force: true, ...another === 'legacy' ? { keepSharedHooks: true } : {} });
     } finally {
       logSpy.mockRestore();
     }
 
-    expect(await fse.pathExists(kept)).toBe(true);
-    if (tool === 'codex') expect(await actualHooks.hasTeamaiHooks(kept, 'codex')).toBe(true);
     const summary = printed.join('\n');
+    if (another === 'none') {
+      expect(await holdsTeamai()).toBe(false);
+      expect(summary).not.toContain('run `teamai hooks remove` here first');
+      return;
+    }
+    expect(await holdsTeamai()).toBe(true);
     expect(summary).toContain(`     ${kept}`);
-    expect(summary).toContain('run `teamai hooks remove` here first');
+    if (another === 'legacy') {
+      expect(await fse.pathExists(wrapper)).toBe(true);
+      expect(summary).toContain('Kept as requested by --keep-shared-hooks.');
+    } else {
+      expect(summary).toContain('run `teamai hooks remove` here first');
+    }
+  });
+
+  it.each(['a project copy from an earlier release', 'the workspace OpenClaw names in the project'])(
+    'keeps OpenClaw\'s machine-wide hook another project runs, beside %s', async (place) => {
+    const homeDir = path.join(tmpDir, 'home');
+    const projectRoot = path.join(tmpDir, 'only-project');
+    const repoPath = path.join(projectRoot, '.teamai', 'team-repo');
+    vi.stubEnv('HOME', homeDir);
+    await fse.ensureDir(repoPath);
+    const { OPENCLAW_HOOK_DIR } = await import('../openclaw-hooks.js');
+    const projectHook = path.join(projectRoot, '.openclaw', 'hooks', OPENCLAW_HOOK_DIR, 'HOOK.md');
+    const stateHook = path.join(homeDir, '.openclaw', 'hooks', OPENCLAW_HOOK_DIR, 'HOOK.md');
+    await fse.outputFile(projectHook, '[teamai]\n');
+    if (place === 'a project copy from an earlier release') await fse.outputFile(stateHook, '[teamai]\n');
+    else await fse.outputJson(path.join(homeDir, '.openclaw', 'openclaw.json'), { agents: { defaults: { workspace: path.join(projectRoot, '.openclaw') } } });
+    const teamConfig = TeamaiConfigSchema.parse({ team: 't', repo: 'https://example.invalid/t.git' });
+    mockAutoDetectInit.mockResolvedValue({ localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot }), teamConfig });
+    await installAnotherProject(homeDir, tmpDir);
+
+    await uninstall({ force: true });
+
+    if (place === 'a project copy from an earlier release') {
+      expect(await fse.pathExists(projectHook)).toBe(false);
+      expect(await fse.pathExists(stateHook)).toBe(true);
+    } else {
+      expect(await fse.pathExists(projectHook)).toBe(true);
+    }
+  });
+
+  it('the last project to run OpenClaw takes its entry out of openclaw.json, with only a project copy of the hook left', async () => {
+    const homeDir = path.join(tmpDir, 'home');
+    const projectRoot = path.join(tmpDir, 'only-project');
+    const repoPath = path.join(projectRoot, '.teamai', 'team-repo');
+    vi.stubEnv('HOME', homeDir);
+    await fse.ensureDir(repoPath);
+    const { OPENCLAW_HOOK_DIR, OPENCLAW_HOOK_KEY } = await import('../openclaw-hooks.js');
+    await fse.outputFile(path.join(projectRoot, '.openclaw', 'hooks', OPENCLAW_HOOK_DIR, 'HOOK.md'), '[teamai]\n');
+    const config = path.join(homeDir, '.openclaw', 'openclaw.json');
+    await fse.outputJson(config, { hooks: { internal: { entries: { [OPENCLAW_HOOK_KEY]: { enabled: true }, 'member-hook': { enabled: true } } } } });
+    const teamConfig = TeamaiConfigSchema.parse({ team: 't', repo: 'https://example.invalid/t.git' });
+    mockAutoDetectInit.mockResolvedValue({ localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot }), teamConfig });
+
+    await uninstall({ force: true });
+
+    expect((await fse.readJson(config)).hooks.internal.entries).toEqual({ 'member-hook': { enabled: true } });
   });
 
   it('still removes global Codex hooks on a user-scope uninstall', async () => {
@@ -1179,6 +2091,664 @@ describe('uninstall', () => {
     await uninstall({ force: true, agent: 'pi' });
 
     expect(await fse.readFile(projectPiHook, 'utf8')).toBe('// user-owned extension');
+  });
+
+  it('removes the folders a worktree in self mode delivered in .teamai/delivered/, and leaves the team content (#1787)', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.outputFile(path.join(repoPath, 'delivered', 'hooks', 'block-secrets', 'scan.sh'), 'echo scan\n');
+    await fse.outputFile(path.join(repoPath, 'hooks', 'block-secrets', 'scan.sh'), 'echo scan\n');
+
+    const localConfig = makeLocalConfig(homeDir, repoPath, {
+      scope: 'project',
+      projectRoot,
+      repo: { localPath: repoPath, remote: '', kind: 'self', businessRepoRoot: projectRoot },
+    });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig({ toolPaths: {} }) });
+
+    await uninstall({ force: true });
+
+    expect([await fse.pathExists(path.join(repoPath, 'delivered')), await fse.pathExists(path.join(repoPath, 'hooks', 'block-secrets', 'scan.sh'))]).toEqual([false, true]);
+  });
+
+  it('removes the empty agents folder self mode seeds, and keeps one holding the member\'s agent', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.ensureDir(path.join(projectRoot, '.codex', 'agents'));
+    await fse.outputFile(path.join(projectRoot, '.claude', 'agents', 'mine.md'), '# mine\n');
+    const dataHome = path.join(homeDir, '.teamai', 'projects', 'business-repo-0123456789abcdef');
+    await fse.ensureDir(dataHome);
+
+    const localConfig = makeLocalConfig(homeDir, repoPath, {
+      scope: 'project',
+      projectRoot,
+      dataHome,
+      repo: { localPath: projectRoot, remote: '', kind: 'self', businessRepoRoot: projectRoot },
+    });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig({ toolPaths: { codex: { skills: '.codex/skills', agents: '.codex/agents' }, claude: { skills: '.claude/skills', agents: '.claude/agents' } } }) });
+
+    await uninstall({ force: true });
+
+    expect([await fse.pathExists(path.join(projectRoot, '.codex', 'agents')), await fse.pathExists(path.join(projectRoot, '.claude', 'agents', 'mine.md'))]).toEqual([false, true]);
+  });
+
+  // Self mode's init makes each tool's rules folder before a rule is in it (known-agents.ts), so a team with no rule leaves it empty.
+  it('removes the empty rules folder self mode seeds, and keeps one holding the member\'s rule', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.ensureDir(path.join(projectRoot, '.claude', 'rules'));
+    await fse.outputFile(path.join(projectRoot, '.cursor', 'rules', 'mine.mdc'), '# mine\n');
+    const dataHome = path.join(homeDir, '.teamai', 'projects', 'business-repo-0123456789abcdef');
+    await fse.ensureDir(dataHome);
+
+    const localConfig = makeLocalConfig(homeDir, repoPath, {
+      scope: 'project',
+      projectRoot,
+      dataHome,
+      repo: { localPath: projectRoot, remote: '', kind: 'self', businessRepoRoot: projectRoot },
+    });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig({ toolPaths: { claude: { skills: '.claude/skills', rules: '.claude/rules' }, cursor: { skills: '.cursor/skills', rules: '.cursor/rules' } } }) });
+
+    await uninstall({ force: true });
+
+    expect([await fse.pathExists(path.join(projectRoot, '.claude', 'rules')), await fse.pathExists(path.join(projectRoot, '.cursor', 'rules', 'mine.mdc'))]).toEqual([false, true]);
+  });
+
+  it.each([
+    ['takes a side branch origin has nothing to add to', [], ''],
+    ['keeps a side branch holding a publish that could not push, and names it', ['[teamai] learning: retry on 429'], '  teamai-learnings\n'],
+  ])('%s, and takes its worktree in the data home out of the project repository in self mode', async (_name, unpushed, left) => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.ensureDir(projectRoot);
+    const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+    git(projectRoot, 'init', '-q', '-b', 'main');
+    git(projectRoot, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const dataHome = path.join(homeDir, '.teamai', 'projects', 'business-repo-0123456789abcdef');
+    const worktree = path.join(dataHome, 'side-branches', 'learnings-wt');
+    git(projectRoot, 'worktree', 'add', '-q', '--orphan', '-b', 'teamai-learnings', worktree);
+    git(worktree, 'commit', '-q', '--allow-empty', '-m', '[teamai] Initialize learnings branch');
+    for (const message of unpushed) git(worktree, 'commit', '-q', '--allow-empty', '-m', message);
+
+    const localConfig = makeLocalConfig(homeDir, repoPath, {
+      scope: 'project',
+      projectRoot,
+      dataHome,
+      branchHome: path.dirname(worktree),
+      repo: { localPath: projectRoot, remote: '', kind: 'self', businessRepoRoot: projectRoot },
+    });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig({ toolPaths: {} }) });
+    const printed: string[] = [];
+    const logSpy = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { printed.push(String(line ?? '')); });
+    try {
+      await uninstall({ force: true });
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    expect([git(projectRoot, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length, await fse.pathExists(path.join(projectRoot, '.git', 'worktrees')), git(projectRoot, 'branch', '--list', 'teamai-*')]).toEqual([1, false, left]);
+    expect(printed.includes('     teamai-learnings')).toBe(left !== '');
+  });
+
+  it('removes the rule folder copies a remote team delivered in the worktree\'s .teamai/delivered/, and their exclude block (#1787)', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.ensureDir(projectRoot);
+    execFileSync('git', ['init', '-q'], { cwd: projectRoot });
+    const excludeFile = path.join(projectRoot, '.git', 'info', 'exclude');
+    await fse.writeFile(excludeFile, '# my own\nscratch/\n');
+    const copies = path.join(projectRoot, '.teamai', 'delivered');
+    await fse.outputFile(path.join(copies, 'rules', 'api-style', 'checklist.md'), '- name every endpoint\n');
+
+    const dataHome = path.join(homeDir, '.teamai', 'projects', 'business-repo-0123456789abcdef');
+    const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot, dataHome });
+    const { excludeDeliveredFolders } = await import('../git-exclude-delivered.js');
+    await excludeDeliveredFolders(localConfig, copies);
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig({ toolPaths: {} }) });
+
+    await uninstall({ force: true });
+
+    // The .teamai/ that held only them goes too.
+    expect([await fse.pathExists(path.dirname(copies)), await fse.readFile(excludeFile, 'utf8')]).toEqual([false, '# my own\nscratch/\n']);
+  });
+
+  describe('the worktrees failed and cancelled workflow runs kept', () => {
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+
+    /** A project whose runs kept `branches` in worktrees teamai made, each with one commit of the step's work. */
+    async function projectWithRunWorktrees(branches: string[]): Promise<{ projectRoot: string; worktrees: string[]; excludeBefore: string; configBefore: string }> {
+      const { homeDir, repoPath } = await setupFixture(tmpDir);
+      const projectRoot = path.join(tmpDir, 'business-repo');
+      vi.stubEnv('HOME', homeDir);
+      vi.stubEnv('SHELL', '/bin/zsh');
+      await fse.ensureDir(projectRoot);
+      git(projectRoot, 'init', '-q', '-b', 'main');
+      git(projectRoot, 'commit', '-q', '--allow-empty', '-m', 'init');
+      const excludeBefore = await fse.readFile(path.join(projectRoot, '.git', 'info', 'exclude'), 'utf8');
+      const configBefore = git(projectRoot, 'config', '--local', '--list');
+      const { ensureWorktree } = await import('../workflow/worktree.js');
+      const worktrees: string[] = [];
+
+      for (const branch of branches) {
+        const made = await ensureWorktree(projectRoot, branch, 'HEAD');
+        if ('error' in made) throw new Error(made.error);
+        await fse.writeFile(path.join(made.dir, 'work.txt'), `${branch}\n`);
+        git(made.dir, 'add', 'work.txt');
+        git(made.dir, 'commit', '-q', '-m', `work of ${branch}`);
+        worktrees.push(made.dir);
+      }
+
+      const dataHome = path.join(homeDir, '.teamai', 'projects', 'business-repo-0123456789abcdef');
+      await fse.ensureDir(dataHome);
+      mockAutoDetectInit.mockResolvedValue({ localConfig: makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot, dataHome }), teamConfig: makeTeamConfig({ toolPaths: {} }) });
+
+      return { projectRoot, worktrees, excludeBefore, configBefore };
+    }
+
+    it('removes each one no change of which is left out of its branch, with what git and teamai set up for them, and keeps the branches', async () => {
+      const branches = ['teamai/r0123456789abcdef/fail/p1', 'teamai/r1111111111111111/build/p1'];
+      const { projectRoot, worktrees, excludeBefore, configBefore } = await projectWithRunWorktrees(branches);
+      const printed: string[] = [];
+      const logSpy = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { printed.push(String(line ?? '')); });
+
+      try {
+        await uninstall({ dryRun: true });
+      } finally {
+        logSpy.mockRestore();
+      }
+
+      // The setup is the project's, named once: a run worktree is no checkout of the member's.
+      const realRoot = await fse.realpath(projectRoot);
+      expect(printed.filter((line) => line.includes('Workflow worktree setup in'))).toEqual([`   Workflow worktree setup in ${realRoot}, with no workflow worktree left:`]);
+      expect(printed.filter((line) => line.includes('extensions.worktreeConfig'))).toHaveLength(1);
+      // A run waiting at a gate keeps its worktree as well: the preview does not call every one failed.
+      expect(printed).toContain('   Worktrees teamai made for workflow runs (2), whose commits stay on their branches:');
+
+      await uninstall({ force: true });
+
+      expect(git(projectRoot, 'worktree', 'list', '--porcelain').match(/^worktree /gm)).toHaveLength(1);
+      expect(await fse.pathExists(path.join(projectRoot, '.git', 'worktrees'))).toBe(false);
+      expect(await Promise.all(worktrees.map((dir) => fse.pathExists(dir)))).toEqual([false, false]);
+      expect(git(projectRoot, 'config', '--local', '--list')).toBe(configBefore);
+      expect(await fse.readFile(path.join(projectRoot, '.git', 'info', 'exclude'), 'utf8')).toBe(excludeBefore);
+      expect(await fse.pathExists(path.join(projectRoot, '.teamai'))).toBe(false);
+      // The run's work is the member's: its branches stay, with their commits.
+      for (const branch of branches) expect(git(projectRoot, 'log', '-1', '--format=%s', branch).trim()).toBe(`work of ${branch}`);
+      const said = vi.mocked(log.success).mock.calls.map((call) => String(call[0])).join('\n');
+      for (const branch of branches) expect(said).toContain(branch);
+    });
+
+    it('runs no program a step planted in the config of the worktree it removes', async () => {
+      const { worktrees: [planted] } = await projectWithRunWorktrees(['teamai/r0123456789abcdef/fail/p1']);
+      const ran = path.join(tmpDir, 'planted-ran');
+      const program = path.join(tmpDir, 'planted.sh');
+      await fse.writeFile(program, `#!/bin/sh\ntouch '${ran}'\n`, { mode: 0o755 });
+      git(planted, 'config', '--worktree', 'core.fsmonitor', program);
+
+      await uninstall({ force: true });
+
+      expect([await fse.pathExists(planted), await fse.pathExists(ran)]).toEqual([false, false]);
+    });
+
+    it('removes the emptied folders in another checkout of the project whose runs kept worktrees', async () => {
+      const { projectRoot } = await projectWithRunWorktrees([]);
+      const linked = path.join(tmpDir, 'business-repo-linked');
+      git(projectRoot, 'worktree', 'add', '-q', '-b', 'feature', linked);
+      const { ensureWorktree } = await import('../workflow/worktree.js');
+      const made = await ensureWorktree(linked, 'teamai/r0123456789abcdef/fail/p1', 'HEAD');
+      if ('error' in made) throw new Error(made.error);
+      // Without it, the checkout is named for the folder the worktrees leave empty alone.
+      await fse.remove(path.join(linked, '.teamai', 'workflow-hooks'));
+      const printed: string[] = [];
+      const logSpy = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { printed.push(String(line ?? '')); });
+
+      try {
+        await uninstall({ dryRun: true });
+      } finally {
+        logSpy.mockRestore();
+      }
+
+      const realLinked = await fse.realpath(linked);
+      expect(printed).toContain(`     ${path.join(realLinked, '.teamai', 'workflow-worktrees')}`);
+
+      await uninstall({ force: true });
+
+      expect([await fse.pathExists(made.dir), await fse.pathExists(path.join(linked, '.teamai'))]).toEqual([false, false]);
+      expect(git(projectRoot, 'config', '--local', '--list')).not.toMatch(/worktreeconfig/i);
+    });
+
+    // Docker makes a missing bind mount source as an empty directory when a container starts, a step's mount of the
+    // worktree's git directory included, after the worktree went.
+    it('leaves no record git keeps of a run worktree that is gone, an empty one included', async () => {
+      const { projectRoot, worktrees: [done] } = await projectWithRunWorktrees(['teamai/r0123456789abcdef/pair/p1']);
+      git(projectRoot, 'worktree', 'remove', '--force', done);
+      const record = path.join(projectRoot, '.git', 'worktrees', path.basename(done));
+      await fse.ensureDir(record);
+
+      await uninstall({ force: true });
+
+      expect(await fse.pathExists(path.join(projectRoot, '.git', 'worktrees'))).toBe(false);
+    });
+
+    it('keeps a locked one whose directory is gone, as git keeps its record, and says so', async () => {
+      const { projectRoot, worktrees: [locked] } = await projectWithRunWorktrees(['teamai/r0123456789abcdef/fail/p1']);
+      git(projectRoot, 'worktree', 'lock', '--reason', 'on a USB disk', locked);
+      await fse.move(locked, `${locked}-unplugged`);
+
+      await uninstall({ force: true });
+
+      const realLocked = path.join(await fse.realpath(path.dirname(locked)), path.basename(locked));
+      expect(git(projectRoot, 'worktree', 'list', '--porcelain')).toContain(`worktree ${realLocked}\n`);
+      expect(vi.mocked(log.success).mock.calls.map((call) => String(call[0])).filter((line) => line.includes(realLocked))).toEqual([]);
+      expect(vi.mocked(log.warn).mock.calls.map((call) => String(call[0])).find((line) => line.startsWith(`Kept the workflow run worktree ${realLocked}:`))).toContain('on a USB disk');
+    });
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('keeps the setup when git could not forget a gone worktree\'s record, and says why', async () => {
+      const { projectRoot, worktrees: [done] } = await projectWithRunWorktrees(['teamai/r0123456789abcdef/pair/p1']);
+      git(projectRoot, 'worktree', 'remove', '--force', done);
+      const records = path.join(projectRoot, '.git', 'worktrees');
+      await fse.ensureDir(path.join(records, path.basename(done)));
+      await fse.chmod(records, 0o500);
+
+      try {
+        await uninstall({ force: true });
+      } finally {
+        await fse.chmod(records, 0o700);
+      }
+
+      expect(vi.mocked(log.warn).mock.calls.map((call) => String(call[0])).find((line) => line.startsWith('Failed to remove the workflow worktree setup in'))).toContain('git did not forget the worktrees whose directory is gone');
+      expect(await fse.readFile(path.join(projectRoot, '.git', 'info', 'exclude'), 'utf8')).toContain('.teamai/workflow-worktrees/');
+    });
+
+    it('names the command that removes a locked worktree it keeps', async () => {
+      const { projectRoot, worktrees: [locked] } = await projectWithRunWorktrees(['teamai/r0123456789abcdef/fail/p1']);
+      git(projectRoot, 'worktree', 'lock', '--reason', 'on a USB disk', locked);
+
+      await uninstall({ force: true });
+
+      const [realRoot, realLocked] = await Promise.all([fse.realpath(projectRoot), fse.realpath(locked)]);
+      const line = vi.mocked(log.warn).mock.calls.map((call) => String(call[0])).find((warned) => warned.includes(realLocked));
+      expect(line).toContain('on a USB disk');
+      // git refuses a single --force on a locked worktree.
+      expect(line).toContain(`git -C ${realRoot} worktree remove --force --force ${realLocked}`);
+    });
+
+    // A run started inside a failed run's worktree puts its own worktree inside that one, which teamai's exclude block hides.
+    it('keeps a worktree holding another run\'s worktree it keeps, so the changes in that one stay', async () => {
+      const { worktrees: [outer] } = await projectWithRunWorktrees(['teamai/r0123456789abcdef/fail/p1']);
+      const { ensureWorktree } = await import('../workflow/worktree.js');
+      const inner = await ensureWorktree(outer, 'teamai/r1111111111111111/build/p1', 'HEAD');
+      if ('error' in inner) throw new Error(inner.error);
+      const precious = path.join(inner.dir, 'precious.txt');
+      await fse.writeFile(precious, 'mine\n');
+
+      await uninstall({ force: true });
+
+      expect([await fse.pathExists(outer), await fse.readFile(precious, 'utf8')]).toEqual([true, 'mine\n']);
+      const realOuter = path.join(await fse.realpath(path.dirname(outer)), path.basename(outer));
+      expect(vi.mocked(log.warn).mock.calls.map((call) => String(call[0])).find((line) => line.startsWith(`Kept the workflow run worktree ${realOuter}:`))).toContain('precious.txt');
+    });
+
+    it.each([
+      ['a file no commit holds', async (dir: string) => fse.writeFile(path.join(dir, 'notes.txt'), 'mine\n'), 'notes.txt'],
+      ['an edit no commit holds', async (dir: string) => fse.appendFile(path.join(dir, 'work.txt'), 'more\n'), 'work.txt'],
+      ['a HEAD on no branch', async (dir: string) => { git(dir, 'checkout', '-q', '--detach'); }, 'detached'],
+      ['a file git ignores', async (dir: string) => {
+        await fse.appendFile(path.join(path.dirname(path.dirname(path.dirname(dir))), '.git', 'info', 'exclude'), '.env\n');
+        await fse.writeFile(path.join(dir, '.env'), 'TOKEN=mine\n');
+      }, '.env'],
+    ])('keeps one with %s, names it with the command that removes it, and keeps the setup the kept one needs', async (_name, leave, named) => {
+      const { projectRoot, worktrees: [clean, kept] } = await projectWithRunWorktrees(['teamai/r0123456789abcdef/fail/p1', 'teamai/r1111111111111111/build/p1']);
+      await leave(kept);
+      const printed: string[] = [];
+      const logSpy = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { printed.push(String(line ?? '')); });
+
+      try {
+        await uninstall({ dryRun: true });
+        expect(await Promise.all([clean, kept].map((dir) => fse.pathExists(dir)))).toEqual([true, true]);
+        await uninstall({ force: true });
+      } finally {
+        logSpy.mockRestore();
+      }
+
+      const realClean = path.join(await fse.realpath(path.dirname(clean)), path.basename(clean));
+      expect(printed.some((line) => line.includes(realClean)), 'the preview names the worktree it removes').toBe(true);
+      expect(await Promise.all([clean, kept].map((dir) => fse.pathExists(dir)))).toEqual([false, true]);
+      const warned = vi.mocked(log.warn).mock.calls.map((call) => String(call[0]));
+      // git names the worktrees by their real path.
+      const [realRoot, realKept] = await Promise.all([fse.realpath(projectRoot), fse.realpath(kept)]);
+      const keptLines = warned.filter((line) => line.includes(realKept));
+      // Once in the preview, once as the uninstall runs.
+      expect(keptLines.length).toBeGreaterThanOrEqual(2);
+      for (const line of keptLines) {
+        expect(line).toContain(named);
+        expect(line).toContain(`git -C ${realRoot} worktree remove --force ${realKept}`);
+      }
+      // The kept worktree still runs on the setup it was made with.
+      expect(git(projectRoot, 'config', '--local', '--get', 'extensions.worktreeConfig').trim()).toBe('true');
+      expect(await fse.readFile(path.join(projectRoot, '.git', 'info', 'exclude'), 'utf8')).toContain('.teamai/workflow-worktrees/');
+    });
+  });
+
+  it('removes the .teamai/delivered/ of every worktree of the project, which the exclude block it removes kept out of git (#1787)', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    const linked = path.join(tmpDir, 'business-repo-review');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.ensureDir(projectRoot);
+    const git = (...args: string[]): void => { execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', ...args], { cwd: projectRoot }); };
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'init');
+    git('worktree', 'add', '-q', linked);
+    const excludeFile = path.join(projectRoot, '.git', 'info', 'exclude');
+    await fse.writeFile(excludeFile, '# my own\nscratch/\n');
+    const copies = [projectRoot, linked].map((root) => path.join(root, '.teamai', 'delivered'));
+    for (const dir of copies) await fse.outputFile(path.join(dir, 'rules', 'api-style', 'checklist.md'), '- name every endpoint\n');
+
+    const dataHome = path.join(homeDir, '.teamai', 'projects', 'business-repo-0123456789abcdef');
+    const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot, dataHome });
+    const { excludeDeliveredFolders } = await import('../git-exclude-delivered.js');
+    for (const dir of copies) await excludeDeliveredFolders(localConfig, dir);
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig({ toolPaths: {} }) });
+
+    await uninstall({ force: true });
+
+    expect([...await Promise.all(copies.map((dir) => fse.pathExists(dir))), await fse.readFile(excludeFile, 'utf8')]).toEqual([false, false, '# my own\nscratch/\n']);
+  });
+
+  it('keeps the rule folder an edited copy it keeps names, and removes the other delivered folders (#1787)', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.ensureDir(projectRoot);
+    execFileSync('git', ['init', '-q'], { cwd: projectRoot });
+    await fse.outputFile(path.join(repoPath, 'rules', 'fe', 'api-style', 'RULE.md'), 'Read ${TEAMAI_RULE_DIR}/checklist.md.\n');
+    await fse.outputFile(path.join(repoPath, 'rules', 'fe', 'api-style', 'checklist.md'), '- name every endpoint\n');
+    const delivered = path.join(projectRoot, '.teamai', 'delivered');
+    const folder = path.join(delivered, 'rules', 'fe', 'api-style');
+    await fse.outputFile(path.join(folder, 'RULE.md'), 'Read ${TEAMAI_RULE_DIR}/checklist.md.\n');
+    await fse.outputFile(path.join(folder, 'checklist.md'), '- name every endpoint\n');
+    await fse.outputFile(path.join(delivered, 'mcp', 'jira', 'MCP.yaml'), 'transport: stdio\ncommand: node\n');
+    const flat = path.join(projectRoot, '.omp', 'rules', 'fe.api-style.md');
+    await fse.outputFile(flat, '---\nalwaysApply: true\n---\n\nRead .teamai/delivered/rules/fe/api-style/checklist.md.\n');
+
+    const dataHome = path.join(homeDir, '.teamai', 'projects', 'business-repo-0123456789abcdef');
+    const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot, dataHome, enabledAgents: ['omp'] });
+    const record: Record<string, string> = {};
+    const { recordDelivered } = await import('../resources/delivered-copies.js');
+    await recordDelivered(record, flat);
+    await saveStateForScope({
+      ...await loadStateForScope(localConfig),
+      lastPullByWorkspace: { [await checkoutKey(projectRoot)]: { rev: 'r1', targets: [], delivered: record } },
+    }, localConfig);
+    await fse.writeFile(flat, '---\nalwaysApply: true\n---\n\nRead .teamai/delivered/rules/fe/api-style/checklist.md first.\n');
+    const defaults = TeamaiConfigSchema.parse({ team: 't', repo: 'owner/repo' }).toolPaths;
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig({ toolPaths: { omp: defaults.omp } }) });
+
+    await uninstall({ force: true });
+
+    expect([
+      await fse.readFile(flat, 'utf8').then((text) => text.endsWith('checklist.md first.\n')),
+      await fse.readFile(path.join(folder, 'checklist.md'), 'utf8'),
+      await fse.pathExists(path.join(delivered, 'mcp')),
+      vi.mocked(log.warn).mock.calls.some(([message]) => String(message).includes(folder)),
+    ]).toEqual([true, '- name every endpoint\n', false, true]);
+  });
+
+  it('removes the copies of an agent folder with the folder (#1787)', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.ensureDir(projectRoot);
+    execFileSync('git', ['init', '-q'], { cwd: projectRoot });
+    await fse.outputFile(path.join(repoPath, 'agents', 'payments', 'reviewer', 'AGENT.md'), 'Apply ${TEAMAI_AGENT_DIR}/rubric.md.\n');
+    const folder = path.join(projectRoot, '.teamai', 'delivered', 'agents', 'payments', 'reviewer');
+    await fse.outputFile(path.join(folder, 'AGENT.md'), 'Apply ${TEAMAI_AGENT_DIR}/rubric.md.\n');
+    const copy = path.join(projectRoot, '.claude', 'agents', 'reviewer.md');
+    await fse.outputFile(copy, `Apply ${folder.split(path.sep).join('/')}/rubric.md.\n`);
+
+    const dataHome = path.join(homeDir, '.teamai', 'projects', 'business-repo-0123456789abcdef');
+    const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot, dataHome, enabledAgents: ['claude'] });
+    const record: Record<string, string> = {};
+    const { recordDelivered } = await import('../resources/delivered-copies.js');
+    await recordDelivered(record, copy);
+    await saveStateForScope({
+      ...await loadStateForScope(localConfig),
+      lastPullByWorkspace: { [await checkoutKey(projectRoot)]: { rev: 'r1', targets: [], delivered: record } },
+    }, localConfig);
+    const defaults = TeamaiConfigSchema.parse({ team: 't', repo: 'owner/repo' }).toolPaths;
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig({ toolPaths: { claude: defaults.claude } }) });
+
+    await uninstall({ force: true });
+
+    expect([await fse.pathExists(copy), await fse.pathExists(folder)]).toEqual([false, false]);
+  });
+
+  it('keeps, in another worktree of the project, the rule and agent folders a copy there names, and removes the folders no copy names (#1787)', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    const linked = path.join(tmpDir, 'business-repo-review');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.ensureDir(projectRoot);
+    const git = (...args: string[]): void => { execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', ...args], { cwd: projectRoot }); };
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'init');
+    git('worktree', 'add', '-q', linked);
+    const folder = (root: string, name: string): string => path.join(root, '.teamai', 'delivered', 'rules', name);
+    for (const root of [projectRoot, linked]) {
+      for (const name of ['api-style', 'api', 'testing']) await fse.outputFile(path.join(folder(root, name), 'RULE.md'), 'Read ${TEAMAI_RULE_DIR}/checklist.md.\n');
+      await fse.outputFile(path.join(folder(root, 'api-style'), 'checklist.md'), '- name every endpoint\n');
+    }
+    // The member edited the copy in the other worktree, which this uninstall leaves.
+    await fse.outputFile(path.join(linked, '.claude', 'rules', 'api-style.md'), 'Read .teamai/delivered/rules/api-style/checklist.md first.\n');
+    const agentFolder = (root: string, name: string): string => path.join(root, '.teamai', 'delivered', 'agents', name);
+    for (const root of [projectRoot, linked]) {
+      for (const name of ['reviewer', 'planner']) await fse.outputFile(path.join(agentFolder(root, name), 'AGENT.md'), 'Apply ${TEAMAI_AGENT_DIR}/rubric.md.\n');
+    }
+    await fse.outputFile(path.join(linked, '.claude', 'agents', 'reviewer.md'), `Apply ${agentFolder(linked, 'reviewer').split(path.sep).join('/')}/rubric.md, my way.\n`);
+
+    const dataHome = path.join(homeDir, '.teamai', 'projects', 'business-repo-0123456789abcdef');
+    const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot, dataHome, enabledAgents: ['claude'] });
+    const defaults = TeamaiConfigSchema.parse({ team: 't', repo: 'owner/repo' }).toolPaths;
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig({ toolPaths: { claude: defaults.claude } }) });
+
+    await uninstall({ force: true });
+
+    expect([
+      await fse.readFile(path.join(folder(linked, 'api-style'), 'checklist.md'), 'utf8'),
+      await fse.pathExists(folder(linked, 'testing')),
+      // `rules/api-style/` names the folder api-style, not api.
+      await fse.pathExists(folder(linked, 'api')),
+      await fse.pathExists(path.join(projectRoot, '.teamai', 'delivered')),
+      vi.mocked(log.warn).mock.calls.some(([message]) => String(message).includes(folder(linked, 'api-style'))),
+      await fse.pathExists(path.join(agentFolder(linked, 'reviewer'), 'AGENT.md')),
+      await fse.pathExists(agentFolder(linked, 'planner')),
+    ]).toEqual(['- name every endpoint\n', false, false, false, true, true, false]);
+  });
+
+  it('keeps the hook folder whose command CodeBuddy\'s project gate carries encoded, in settings it cannot rewrite (#1787)', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    const folder = path.join(repoPath, 'delivered', 'hooks', 'lint.0123abcd');
+    await fse.outputFile(path.join(folder, 'HOOK.yaml'), 'event: SessionStart\ncommand: bash "${TEAMAI_HOOK_DIR}/lint.sh"\n');
+    await fse.outputFile(path.join(folder, 'lint.sh'), 'echo lint\n');
+    const { encodeCodebuddyProjectGate } = await import('../codebuddy-team-hooks.js');
+    const encoded = Buffer.from(`bash "${folder.split(path.sep).join('/')}/lint.sh"`, 'utf8').toString('base64url');
+    const command = `teamai hook-dispatch session-start --tool codebuddy --team-hooks --team-hook-id lint --team-hook-gate ${encodeCodebuddyProjectGate(projectRoot)} --team-hook-command ${encoded}`;
+    const settings = path.join(projectRoot, '.codebuddy', 'settings.json');
+    // CodeBuddy's settings are JSONC: a comment the member wrote stays in them.
+    const written = { hooks: { SessionStart: [{ description: '[teamai:hook:lint] Lint', hooks: [{ type: 'command', command }] }] } };
+    await fse.outputFile(settings, `// The member's note.\n${JSON.stringify(written, null, 2)}\n`);
+    await fse.chmod(settings, 0o444);
+    await fse.chmod(path.dirname(settings), 0o555);
+    const localConfig = makeLocalConfig(homeDir, repoPath, {
+      scope: 'project',
+      projectRoot,
+      repo: { localPath: repoPath, remote: '', kind: 'self', businessRepoRoot: projectRoot },
+    });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig({ toolPaths: { codebuddy: { settings: '.codebuddy/settings.json' } } }) });
+
+    try {
+      await uninstall({ force: true });
+    } finally {
+      await fse.chmod(path.dirname(settings), 0o755);
+      await fse.chmod(settings, 0o644);
+    }
+
+    expect([
+      (await fse.readFile(settings, 'utf8')).includes(command),
+      await fse.readFile(path.join(folder, 'lint.sh'), 'utf8'),
+    ]).toEqual([true, 'echo lint\n']);
+  });
+
+  it('keeps the MCP server folder whose entry it cannot remove, and names it (#1787)', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.ensureDir(path.join(projectRoot, '.claude'));
+    execFileSync('git', ['init', '-q'], { cwd: projectRoot });
+    await fse.outputFile(path.join(repoPath, 'mcp', 'jira', 'MCP.yaml'), 'transport: stdio\ncommand: node\nargs: ["${TEAMAI_MCP_DIR}/server.mjs"]\n');
+    await fse.outputFile(path.join(repoPath, 'mcp', 'jira', 'server.mjs'), 'console.log("jira");\n');
+    const dataHome = path.join(homeDir, '.teamai', 'projects', 'business-repo-0123456789abcdef');
+    const localConfig = makeLocalConfig(homeDir, repoPath, { scope: 'project', projectRoot, dataHome, enabledAgents: ['claude'] });
+    const teamConfig = makeTeamConfig({ toolPaths: { claude: { skills: '.claude/skills', mcp: '.claude.json', mcpProject: '.mcp.json' } } });
+    const { reconcileMcpForConfig } = await import('../mcp-reconcile.js');
+    await reconcileMcpForConfig(teamConfig, localConfig);
+    const config = path.join(projectRoot, '.mcp.json');
+    const installed: { mcpServers: Record<string, { args: string[] }> } = await fse.readJson(config);
+    const script = installed.mcpServers.jira?.args[0] ?? '';
+    await fse.chmod(config, 0o444);
+    await fse.chmod(projectRoot, 0o555);
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig });
+
+    try {
+      await uninstall({ force: true });
+    } finally {
+      await fse.chmod(projectRoot, 0o755);
+      await fse.chmod(config, 0o644);
+    }
+
+    expect([
+      script.includes('/.teamai/delivered/mcp/jira.'),
+      await fse.readJson(config),
+      await fse.readFile(script, 'utf8'),
+      vi.mocked(log.warn).mock.calls.some(([message]) => String(message).includes(path.dirname(script.split('/').join(path.sep)))),
+    ]).toEqual([true, installed, 'console.log("jira");\n', true]);
+  });
+
+  it('removes teamai\'s copy of a rule folder, and leaves a member\'s rule of a name inside the folder (#1787)', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.outputFile(path.join(repoPath, 'rules', 'api-style', 'RULE.md'), 'Read ${TEAMAI_RULE_DIR}/checklist.md.\n');
+    await fse.outputFile(path.join(repoPath, 'rules', 'api-style', 'checklist.md'), '- name every endpoint\n');
+    const copy = path.join(homeDir, '.claude', 'rules', 'api-style.md');
+    await fse.outputFile(copy, 'Read ~/.teamai/rules/api-style/checklist.md.\n');
+    const own = path.join(homeDir, '.claude', 'rules', 'api-style', 'checklist.md');
+    await fse.outputFile(own, '- name every endpoint\n');
+    const localConfig = makeLocalConfig(homeDir, repoPath);
+    const record: Record<string, string> = {};
+    const { recordDelivered } = await import('../resources/delivered-copies.js');
+    await recordDelivered(record, copy);
+    await saveStateForScope({
+      ...await loadStateForScope(localConfig),
+      lastPullByWorkspace: { [await checkoutKey(homeDir)]: { rev: 'r1', targets: [], delivered: record } },
+    }, localConfig);
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig() });
+
+    await uninstall({ force: true });
+
+    expect([await fse.pathExists(copy), await fse.pathExists(own)]).toEqual([false, true]);
+  });
+
+  it('keeps, in the data home it removes, the rule folder a rule copy it keeps names (#1787)', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.outputFile(path.join(repoPath, 'rules', 'api-style', 'RULE.md'), 'Read ${TEAMAI_RULE_DIR}/checklist.md.\n');
+    const folder = path.join(homeDir, '.teamai', 'rules', 'api-style');
+    await fse.outputFile(path.join(folder, 'RULE.md'), 'Read ${TEAMAI_RULE_DIR}/checklist.md.\n');
+    await fse.outputFile(path.join(folder, 'checklist.md'), '- name every endpoint\n');
+    await fse.outputFile(path.join(homeDir, '.teamai', 'rules', 'testing', 'RULE.md'), 'Test first.\n');
+    const copy = path.join(homeDir, '.claude', 'rules', 'api-style.md');
+    await fse.outputFile(copy, `Read ${folder.split(path.sep).join('/')}/checklist.md first.\n`);
+    mockAutoDetectInit.mockResolvedValue({ localConfig: makeLocalConfig(homeDir, repoPath), teamConfig: makeTeamConfig() });
+
+    await uninstall({ force: true });
+
+    expect([
+      await fse.pathExists(copy),
+      await fse.readFile(path.join(folder, 'checklist.md'), 'utf8'),
+      await fse.pathExists(path.join(homeDir, '.teamai', 'rules', 'testing')),
+    ]).toEqual([true, '- name every endpoint\n', false]);
+  });
+
+  it.each([
+    { uninstalling: 'the user scope', detects: true },
+    { uninstalling: 'with no valid configuration', detects: false },
+  ])('keeps, in the data home it removes, the drivers, runtimes, sandbox profiles and tool instances the member wrote there, and its preview names them, uninstalling $uninstalling', async ({ detects }) => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    const own = ['drivers/gpu/DRIVER.yaml', 'runtimes/acme.yaml', 'sandboxes/default.yaml', 'tools/acme-claude.yaml'];
+    for (const file of own) await fse.outputFile(path.join(teamaiHome, file), 'mine\n');
+    await fse.outputFile(path.join(teamaiHome, 'rules', 'testing', 'RULE.md'), 'Test first.\n');
+    if (detects) mockAutoDetectInit.mockResolvedValue({ localConfig: makeLocalConfig(homeDir, repoPath), teamConfig: makeTeamConfig() });
+    else mockAutoDetectInit.mockRejectedValue(new Error('no configuration'));
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { printed.push(String(line ?? '')); });
+
+    await uninstall({ dryRun: true, force: true });
+
+    expect(printed.join('\n')).toContain(`     ${teamaiHome}/\n   but your own drivers, runtimes, sandbox profiles and tool instances in it, which teamai never writes:\n`
+      + ['drivers', 'runtimes', 'sandboxes', 'tools'].map((dir) => `     ${path.join(teamaiHome, dir)}\n`).join(''));
+
+    await uninstall({ force: true });
+
+    expect(await Promise.all(own.map((file) => fse.readFile(path.join(teamaiHome, file), 'utf8')))).toEqual(own.map(() => 'mine\n'));
+    expect(await fse.pathExists(path.join(teamaiHome, 'rules'))).toBe(false);
+  });
+
+  it('previews the delivered folders of a worktree in self mode by what they are, whatever their type (#1787)', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    const projectRoot = path.join(tmpDir, 'business-repo');
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.outputFile(path.join(repoPath, 'delivered', 'mcp', 'jira-lite', 'MCP.yaml'), 'transport: stdio\ncommand: node\n');
+
+    const localConfig = makeLocalConfig(homeDir, repoPath, {
+      scope: 'project',
+      projectRoot,
+      repo: { localPath: repoPath, remote: '', kind: 'self', businessRepoRoot: projectRoot },
+    });
+    mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig({ toolPaths: {} }) });
+
+    const printed: string[] = [];
+    const logSpy = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { printed.push(String(line ?? '')); });
+    try {
+      await uninstall({ force: true, dryRun: true });
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    expect(printed).toContain(`   Team folders delivered in a worktree: ${path.join(repoPath, 'delivered')}`);
   });
 
   it('targeted WorkBuddy uninstall keeps the .codebuddy rule CodeBuddy still reads (#945)', async () => {
@@ -1865,7 +3435,7 @@ describe('uninstall', () => {
       repo: { localPath: repoPath, remote: '', kind: 'self', businessRepoRoot: projectRoot },
     });
     mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig() });
-    const { log: freshLog } = await import('../utils/logger.js');
+    const { log: freshLog } = await import('@teamai/shared/log');
     vi.mocked(freshLog.info).mockClear();
 
     await uninstall({ force: true });
@@ -1904,7 +3474,7 @@ describe('uninstall', () => {
       toolPaths: { claude: { skills: '.claude/skills', mcp: '.claude.json', mcpProject: '.mcp.json' } },
     });
     mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig });
-    const { log: freshLog } = await import('../utils/logger.js');
+    const { log: freshLog } = await import('@teamai/shared/log');
 
     await uninstall({ force: true });
 
@@ -2173,7 +3743,7 @@ describe('uninstall', () => {
     it('keeps the block when managed-mcp.json is gone and the token is still in .mcp.json', async () => {
       const { projectRoot, excludeFile } = await setup();
       await fse.writeJson(path.join(projectRoot, '.mcp.json'), { mcpServers: { jira } });
-      const { log: freshLog } = await import('../utils/logger.js');
+      const { log: freshLog } = await import('@teamai/shared/log');
 
       await uninstall({ force: true });
 
@@ -2198,7 +3768,7 @@ describe('uninstall', () => {
       const { repoPath, projectRoot, excludeFile } = await setup();
       await fse.outputFile(path.join(repoPath, 'mcp', 'mcp.yaml'), 'servers:\n  - name: docs\n    transport: http\n    url: https://docs.example/mcp\n');
       await fse.writeJson(path.join(projectRoot, '.mcp.json'), { mcpServers: { jira } });
-      const { log: freshLog } = await import('../utils/logger.js');
+      const { log: freshLog } = await import('@teamai/shared/log');
 
       await uninstall({ force: true });
 
@@ -2270,7 +3840,7 @@ describe('uninstall', () => {
       withCodeBuddy(localConfig);
       vi.stubEnv('TEAM_BASE_URL', 'https://base.example');
       await fse.writeJson(path.join(projectRoot, '.mcp.json'), { mcpServers: { mine: { url: 'https://base.example/mcp' } } });
-      const { log: freshLog } = await import('../utils/logger.js');
+      const { log: freshLog } = await import('@teamai/shared/log');
 
       await uninstall({ force: true });
 
@@ -2304,7 +3874,7 @@ describe('uninstall', () => {
       const { trackResolvedMcpFiles, recordUnverifiedMcpServers } = await import('../mcp-resolved-files.js');
       await trackResolvedMcpFiles(localConfig, [{ tool: 'claude', file }]);
       expect(await recordUnverifiedMcpServers(localConfig, [{ file, names: ['jira'] }])).toBe('written');
-      const { log: freshLog } = await import('../utils/logger.js');
+      const { log: freshLog } = await import('@teamai/shared/log');
 
       await uninstall({ force: true });
 
@@ -2329,7 +3899,7 @@ describe('uninstall', () => {
 
       it('keeps the block while it holds a server, naming it', async () => {
         const { excludeFile, old } = await setupRecorded({ mcpServers: { jira } });
-        const { log: freshLog } = await import('../utils/logger.js');
+        const { log: freshLog } = await import('@teamai/shared/log');
 
         await uninstall({ force: true });
 
@@ -2383,7 +3953,7 @@ describe('uninstall', () => {
 
       it('keeps the landing path\'s line while the file there holds the token', async () => {
         const { excludeFile } = await setupLinked({ jira });
-        const { log: freshLog } = await import('../utils/logger.js');
+        const { log: freshLog } = await import('@teamai/shared/log');
 
         await uninstall({ force: true });
 
@@ -2488,7 +4058,7 @@ describe('uninstall', () => {
 
     it('keeps the block while the config there holds a server, saying teamai cannot judge it', async () => {
       const { excludeFile, linked, cursorDir } = await setupNestedLinked({ mcpServers: { mine: { url: 'https://mine.example/mcp' } } });
-      const { log: freshLog } = await import('../utils/logger.js');
+      const { log: freshLog } = await import('@teamai/shared/log');
 
       await uninstall({ force: true });
 
@@ -2623,6 +4193,7 @@ describe('uninstall', () => {
     });
     const localConfig = makeLocalConfig(projectRoot, repoPath, { scope: 'project', projectRoot });
     mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig });
+    await installAnotherProject(homeDir, tmpDir);
 
     await uninstall({ force: true });
 
@@ -2730,17 +4301,13 @@ describe('uninstall', () => {
     const ref = { config, entry };
     await saveStateForScope({ ...await loadStateForScope(localConfig), opencodeContextEntries: [ref] }, localConfig);
     const originalRename = fse.rename.bind(fse);
-    const originalRead = fse.readFile.bind(fse);
     if (failure === 'write failure') {
       vi.spyOn(fse, 'rename').mockImplementation((...args: Parameters<typeof fse.rename>) => {
         if (args[1] === config) return Promise.reject(new Error('EACCES'));
         return originalRename(...args);
       });
     } else {
-      vi.spyOn(fse, 'readFile').mockImplementation((...args: Parameters<typeof fse.readFile>) => {
-        if (args[0] === config) return Promise.reject(new Error('EACCES'));
-        return originalRead(...args);
-      });
+      await fse.chmod(config, 0o000);
     }
     const previousExitCode = process.exitCode;
     commitTeamRepo(repoPath);
@@ -2749,6 +4316,7 @@ describe('uninstall', () => {
     process.exitCode = previousExitCode;
     expect((await loadStateForScope(localConfig)).opencodeContextEntries).toEqual([ref]);
     vi.restoreAllMocks();
+    await fse.chmod(config, 0o644);
     expect((await fse.readJson(config)).instructions).toEqual([entry]);
     mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig });
     await uninstall({ force: true, ...(scenario !== 'full uninstall' ? { agent: 'opencode' } : {}) });
@@ -3038,6 +4606,74 @@ describe('uninstall', () => {
     expect(await fse.pathExists(path.join(homeDir, '.claude', 'skills', 'my-own-skill', 'SKILL.md'))).toBe(true);
   });
 
+  it('removes the skills directory once the skills it delivered, and the staging folders copies left, were all it held', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.remove(path.join(homeDir, '.claude', 'skills', 'my-own-skill'));
+    // A copy cut short that wrote no owner yet, as an older teamai's or one another host made, fresh.
+    await fse.outputFile(path.join(homeDir, '.claude', 'skills', '.review.5e6f7a8b.staging', 'SKILL.md'), 'Half copied.\n');
+    mockAutoDetectInit.mockResolvedValue({ localConfig: makeLocalConfig(homeDir, repoPath), teamConfig: makeTeamConfig() });
+    commitTeamRepo(repoPath);
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(path.join(homeDir, '.claude', 'skills'))).toBe(false);
+    expect(await fse.pathExists(path.join(homeDir, '.claude'))).toBe(true);
+  });
+
+  it('keeps a staging folder a copy on this host or another sharing the home still writes, or may, and the skills directory with it', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.remove(path.join(homeDir, '.claude', 'skills', 'my-own-skill'));
+    const copier = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    onTestFinished(() => { copier.kill('SIGKILL'); });
+    await new Promise((resolve) => { copier.once('spawn', resolve); });
+    const writing = path.join(homeDir, '.claude', 'skills', '.review.3a4b5c6d.staging');
+    await fse.outputJson(path.join(writing, 'owner.json'), { pid: copier.pid, startedAt: new Date().toISOString(), host: os.hostname() });
+    // An owner whose pid runs but whose start nothing records: whether it still copies cannot be told.
+    const untold = path.join(homeDir, '.claude', 'skills', '.review.0c1d2e3f.staging');
+    await fse.outputJson(path.join(untold, 'owner.json'), { pid: copier.pid, host: os.hostname() });
+    // A container sharing this home copies a skill now: its pid names nothing here, and its folder is fresh.
+    const elsewhere = path.join(homeDir, '.claude', 'skills', '.review.7d8e9f0a.staging');
+    await fse.outputJson(path.join(elsewhere, 'owner.json'), { pid: 4242, startedAt: new Date().toISOString(), host: 'teamai-container' });
+    // One another host left two hours ago is a copy that died there.
+    const leftElsewhere = path.join(homeDir, '.claude', 'skills', '.review.9a0b1c2d.staging');
+    await fse.outputJson(path.join(leftElsewhere, 'owner.json'), { pid: 4242, startedAt: new Date().toISOString(), host: 'teamai-container' });
+    const twoHoursAgo = new Date(Date.now() - 2 * 3_600_000);
+    await fse.utimes(leftElsewhere, twoHoursAgo, twoHoursAgo);
+    mockAutoDetectInit.mockResolvedValue({ localConfig: makeLocalConfig(homeDir, repoPath), teamConfig: makeTeamConfig() });
+    commitTeamRepo(repoPath);
+    vi.mocked(log.warn).mockClear();
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(path.join(homeDir, '.claude', 'skills', 'team-skill'))).toBe(false);
+    expect(await fse.pathExists(writing)).toBe(true);
+    expect(await fse.pathExists(untold)).toBe(true);
+    expect(await fse.pathExists(elsewhere)).toBe(true);
+    expect(await fse.pathExists(leftElsewhere)).toBe(false);
+    // Each is named, so the member knows why the skills directory stays.
+    const warnings = vi.mocked(log.warn).mock.calls.map(([message]) => String(message));
+    expect(warnings).toEqual(expect.arrayContaining([expect.stringContaining(`Kept ${writing}:`), expect.stringContaining(`Kept ${untold}:`), expect.stringContaining(`Kept ${elsewhere}:`)]));
+  });
+
+  it('keeps an empty folder of the member\'s in the skills directory, and the directory with it', async () => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    await fse.remove(path.join(homeDir, '.claude', 'skills', 'my-own-skill'));
+    await fse.ensureDir(path.join(homeDir, '.claude', 'skills', 'drafts'));
+    mockAutoDetectInit.mockResolvedValue({ localConfig: makeLocalConfig(homeDir, repoPath), teamConfig: makeTeamConfig() });
+    commitTeamRepo(repoPath);
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(path.join(homeDir, '.claude', 'skills', 'team-skill'))).toBe(false);
+    expect(await fse.pathExists(path.join(homeDir, '.claude', 'skills', 'drafts'))).toBe(true);
+  });
+
   it('保留 CLAUDE.md 中非 teamai 的内容', async () => {
     const { homeDir, repoPath } = await setupFixture(tmpDir);
     vi.stubEnv('HOME', homeDir);
@@ -3235,18 +4871,64 @@ describe('uninstall', () => {
     expect(await fse.pathExists(membersAgent)).toBe(true);
   });
 
-  it('uninstall summary lists teamai-managed MCP servers', async () => {
+  it('keeps the ownership home when another scope has an unreadable MCP record', async () => {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    await fse.ensureDir(path.join(homeDir, '.openclaw', 'workspace'));
+    const file = path.join(homeDir, '.openclaw', 'openclaw.json');
+    const entry = { transport: 'streamable-http', url: 'https://team.example/mcp' };
+    await fse.outputJson(file, { mcp: { servers: { shared: entry } } });
+    const manifest = { openclaw: [{ name: 'shared', hash: entryHash(entry), file }] };
+    const own = path.join(teamaiHome, 'managed-mcp.json');
+    await fse.outputJson(own, manifest);
+    await fse.outputFile(path.join(teamaiHome, 'projects', 'other', 'workspaces', 'checkout', 'managed-mcp.json'), '{ broken');
+    mockAutoDetectInit.mockResolvedValue({
+      localConfig: makeLocalConfig(homeDir, repoPath),
+      teamConfig: makeTeamConfig({ toolPaths: { openclaw: { skills: '.openclaw/skills', mcp: '.openclaw/openclaw.json' } } }),
+    });
+    const exitCode = process.exitCode;
+    try {
+      await uninstall({ force: true });
+      expect((await fse.readJson(file)).mcp.servers.shared).toEqual(entry);
+      expect(await fse.readJson(own)).toEqual(manifest);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = exitCode;
+    }
+  });
+
+  it.each(['user', 'project'] as const)('%s uninstall summary lists teamai-managed MCP servers', async (scope) => {
     const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
     vi.stubEnv('HOME', homeDir);
     vi.stubEnv('SHELL', '/bin/zsh');
+    const projectRoot = path.join(tmpDir, 'work', 'api');
+    const localConfig = scope === 'user' ? makeLocalConfig(homeDir, repoPath)
+      : makeLocalConfig(projectRoot, repoPath, { scope, projectRoot, dataHome: path.join(teamaiHome, 'projects', 'api') });
+    if (scope === 'project') {
+      await fse.ensureDir(projectRoot);
+      execFileSync('git', ['init', '-q', projectRoot]);
+    }
+    const own = scope === 'user' ? path.join(teamaiHome, 'managed-mcp.json') : managedMcpManifestPath(getDataHome(localConfig), projectRoot);
+    const other = scope === 'user' ? path.join(teamaiHome, 'projects', 'other', 'workspaces', 'checkout', 'managed-mcp.json')
+      : path.join(teamaiHome, 'managed-mcp.json');
 
-    await fse.writeJson(path.join(teamaiHome, 'managed-mcp.json'), {
+    const record = (tool: string, file: string, name = 'shared') => ({ name, hash: 'ghi', file: path.join(homeDir, file) });
+    const sharedHomes = {
+      openclaw: [record('openclaw', '.openclaw/openclaw.json')],
+      hermes: [record('hermes', '.hermes/config.yaml')],
+      dsh: [record('dsh', '.dsh/cordis.patch.yml')],
+    };
+    await fse.outputJson(own, {
       claude: [{ name: 'gpu-analysis', hash: 'abc' }],
       cursor: [{ name: 'context7', hash: 'def' }],
+      ...sharedHomes,
+      openclaw: [...sharedHomes.openclaw, record('openclaw', '.openclaw/openclaw.json', 'solo')],
     });
+    // The other scope still records the servers the three shared-home tools keep in their one user config.
+    await fse.outputJson(other, sharedHomes);
 
     mockAutoDetectInit.mockResolvedValue({
-      localConfig: makeLocalConfig(homeDir, repoPath),
+      localConfig,
       teamConfig: makeTeamConfig({
         toolPaths: {
           claude: {
@@ -3269,9 +4951,11 @@ describe('uninstall', () => {
     spy.mockRestore();
 
     const summary = lines.join('\n');
-    expect(summary).toContain('MCP servers (2):');
-    expect(summary).toContain('claude/gpu-analysis');
-    expect(summary).toContain('cursor/context7');
+    expect(summary).toContain('MCP servers (6):');
+    expect(summary).toContain('claude/gpu-analysis\n');
+    expect(summary).toContain('cursor/context7\n');
+    expect(summary).toContain('openclaw/solo\n');
+    for (const tool of ['openclaw', 'hermes', 'dsh']) expect(summary).toContain(`${tool}/shared (kept: another scope may still deliver it)`);
   });
 
   it('什么都不存在时正常退出', async () => {
@@ -3452,7 +5136,97 @@ describe('uninstall', () => {
     await uninstall({ force: true });
 
     expect(await fse.readJson(settings)).toEqual(userInstall);
-    expect(JSON.stringify(await fse.readJson(checkoutSettings))).not.toContain('echo workspace-hook');
+    // The checkout's settings file held nothing but this workspace's hook, so it
+    // goes with it (#1808).
+    expect(await fse.pathExists(checkoutSettings)).toBe(false);
+  });
+
+  describe('a team tool instance in a workspace', () => {
+    const ACME_CLAUDE = 'schemaVersion: v1alpha1\nname: acme-claude\nextends: claude\ncommand: acme-claude\nhome: { dir: .acme-claude }\n';
+
+    afterEach(async () => {
+      const { resetToolInstancesForTests } = await import('../tool-instances.js');
+      resetToolInstancesForTests();
+    });
+
+    /** A workspace whose team repo adds acme-claude, set up as init leaves it: its rules and agents folders made before anything is in them. */
+    async function setupInstance(): Promise<{ projectRoot: string; folder: string }> {
+      const { homeDir, repoPath } = await setupFixture(tmpDir);
+      vi.stubEnv('HOME', homeDir);
+      vi.stubEnv('SHELL', '/bin/zsh');
+      const projectRoot = path.join(tmpDir, 'workspace');
+      const folder = path.join(projectRoot, '.acme-claude');
+      await fse.outputFile(path.join(repoPath, 'teamai.yaml'), YAML.stringify(makeTeamConfig()));
+      await fse.outputFile(path.join(repoPath, 'tools', 'acme-claude.yaml'), ACME_CLAUDE);
+      for (const dir of ['agents', 'rules']) await fse.ensureDir(path.join(folder, dir));
+      const localConfig = makeLocalConfig(projectRoot, repoPath, { scope: 'project', projectRoot, enabledAgents: ['claude', 'acme-claude'] });
+      const { loadTeamConfig } = await import('../config.js');
+      mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: await loadTeamConfig(repoPath, localConfig) });
+
+      return { projectRoot, folder };
+    }
+
+    it('removes the folders it set up for the instance once nothing is in them', async () => {
+      const { folder } = await setupInstance();
+
+      await uninstall({ force: true });
+
+      expect([await fse.pathExists(path.join(folder, 'agents')), await fse.pathExists(path.join(folder, 'rules'))]).toEqual([false, false]);
+    });
+
+    it('removes the folders it set up in the home the instance\'s own variable moves', async () => {
+      const { homeDir, repoPath } = await setupFixture(tmpDir);
+      vi.stubEnv('HOME', homeDir);
+      vi.stubEnv('SHELL', '/bin/zsh');
+      const moved = path.join(homeDir, 'work', 'acme-moved');
+      vi.stubEnv('ACME_CLAUDE_CONFIG_DIR', moved);
+      await fse.outputFile(path.join(repoPath, 'teamai.yaml'), YAML.stringify(makeTeamConfig()));
+      await fse.outputFile(path.join(repoPath, 'tools', 'acme-claude.yaml'), ACME_CLAUDE.replace('home: { dir: .acme-claude }', 'home: { dir: .acme-claude, env: ACME_CLAUDE_CONFIG_DIR }'));
+      for (const dir of ['agents', 'rules']) await fse.ensureDir(path.join(moved, dir));
+      const localConfig = makeLocalConfig(homeDir, repoPath, { enabledAgents: ['claude', 'acme-claude'] });
+      const { loadTeamConfig } = await import('../config.js');
+      mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: await loadTeamConfig(repoPath, localConfig) });
+
+      await uninstall({ force: true });
+
+      expect([await fse.pathExists(path.join(moved, 'agents')), await fse.pathExists(path.join(moved, 'rules'))]).toEqual([false, false]);
+    });
+
+    it('removes the instance\'s home folder in the workspace when nothing of the member\'s is in it, and keeps it with what is', async () => {
+      const { folder } = await setupInstance();
+
+      await uninstall({ force: true });
+
+      expect(await fse.pathExists(folder)).toBe(false);
+
+      const kept = await setupInstance();
+      await fse.outputFile(path.join(kept.folder, 'notes.md'), 'mine\n');
+
+      await uninstall({ force: true });
+
+      expect(await fse.readdir(kept.folder)).toEqual(['notes.md']);
+    });
+
+    it.each([
+      { instance: 'with no home of its own, which takes the paths of the tool it extends', file: 'schemaVersion: v1alpha1\nname: acme-claude\nextends: claude\n', root: '.claude' },
+      { instance: 'whose project MCP file is in the root of the tool it extends', file: 'schemaVersion: v1alpha1\nname: acme-codex\nextends: codex\nhome: { dir: .acme-codex }\n', root: '.codex' },
+    ])('keeps the shipped tool\'s folders an instance $instance shares', async ({ file, root }) => {
+      const { homeDir, repoPath } = await setupFixture(tmpDir);
+      vi.stubEnv('HOME', homeDir);
+      vi.stubEnv('SHELL', '/bin/zsh');
+      const projectRoot = path.join(tmpDir, 'workspace');
+      const name = /name: (\S+)/.exec(file)?.[1] ?? '';
+      await fse.outputFile(path.join(repoPath, 'teamai.yaml'), YAML.stringify(makeTeamConfig()));
+      await fse.outputFile(path.join(repoPath, 'tools', `${name}.yaml`), file);
+      await fse.ensureDir(path.join(projectRoot, root));
+      const localConfig = makeLocalConfig(projectRoot, repoPath, { scope: 'project', projectRoot, enabledAgents: [name] });
+      const { loadTeamConfig } = await import('../config.js');
+      mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: await loadTeamConfig(repoPath, localConfig) });
+
+      await uninstall({ force: true });
+
+      expect(await fse.pathExists(path.join(projectRoot, root))).toBe(true);
+    });
   });
 
   describe('with two workspaces and no user scope', () => {
@@ -3503,6 +5277,31 @@ describe('uninstall', () => {
       await uninstall({ force: true });
 
       expect(JSON.stringify(await fse.readJson(settings).catch(() => ({})))).not.toContain('teamai hook-dispatch');
+    });
+
+    it('a workspace uninstall leaves HOME\'s Claude hooks, and the wrapper they call, to the HTTP agent, and says so', async () => {
+      const { settings } = await installBoth(['codex']);
+      const home = path.join(tmpDir, 'home');
+      // The HTTP agent is the only other install.
+      await fse.remove(path.join(home, '.teamai', 'projects', 'web'));
+      await fse.outputJson(path.join(home, '.teamai', 'local-agent', 'config.json'), {
+        endpoint: 'https://teamai.test/api', token: 't', localAgentId: 'a', createdAt: '2026-01-01T00:00:00.000Z', workspaceBindings: {},
+      });
+      const wrapper = path.join(home, '.teamai', 'bin', 'teamai');
+      await fse.outputFile(wrapper, '#!/bin/sh\n# Auto-generated by teamai\n');
+      expect(JSON.stringify(await fse.readJson(settings))).toContain('teamai hook-dispatch session-start');
+
+      const printed: string[] = [];
+      const logSpy = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { printed.push(String(line ?? '')); });
+      try {
+        await uninstall({ force: true });
+      } finally {
+        logSpy.mockRestore();
+      }
+
+      expect(JSON.stringify(await fse.readJson(settings))).toContain('teamai hook-dispatch session-start');
+      expect(printed).toContain(`     ${settings} (teamai's built-ins stay for other installs)`);
+      expect(await fse.pathExists(wrapper)).toBe(true);
     });
   });
 
@@ -4021,6 +5820,27 @@ describe('uninstall', () => {
     expect(warnings).toContainEqual(expect.stringContaining(`Kept ${edited}:`));
   });
 
+  it.each(['clean', 'extra file', 'edited'] as const)('cleans up a legacy-named workflow stub (%s)', async (state) => {
+    const { homeDir, repoPath } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    const name = 'teamai-share-learnings';
+    const dir = path.join(homeDir, '.claude', 'skills', name);
+    const stub = path.join(dir, 'SKILL.md');
+    const notes = path.join(dir, 'notes.md');
+    const generated = renderWorkflowSkill({ name, description: 'Share learnings', invoke: 'ask', source: 'default', skill: name }, 'claude');
+    const content = state === 'edited' ? `${generated}\nMy own instructions.\n` : generated;
+    await fse.outputFile(stub, content);
+    if (state === 'extra file') await fse.outputFile(notes, 'My own notes.');
+    mockAutoDetectInit.mockResolvedValue({ localConfig: makeLocalConfig(homeDir, repoPath), teamConfig: makeTeamConfig() });
+
+    await uninstall({ force: true });
+
+    if (state === 'edited') expect(await fse.readFile(stub, 'utf8')).toBe(content);
+    else expect(await fse.pathExists(stub)).toBe(false);
+    if (state === 'extra file') expect(await fse.readFile(notes, 'utf8')).toBe('My own notes.');
+    if (state === 'clean') expect(await fse.pathExists(dir)).toBe(false);
+  });
+
   it('names a packaged file the repository started tracking after the plan once, as tracked, not as a file TeamAI did not put there', async () => {
     const { homeDir, repoPath } = await setupFixture(tmpDir);
     vi.stubEnv('HOME', homeDir);
@@ -4054,7 +5874,7 @@ describe('uninstall', () => {
 
     const localConfig = makeLocalConfig(homeDir, repoPath);
     mockAutoDetectInit.mockResolvedValue({ localConfig, teamConfig: makeTeamConfig() });
-    const { log: freshLog } = await import('../utils/logger.js');
+    const { log: freshLog } = await import('@teamai/shared/log');
     try {
       await uninstall({ force: true });
     } finally {
@@ -5060,8 +6880,13 @@ describe('user-scope uninstall and the projects still set up (#1025)', () => {
       'state.json': '{"a":1}',
       'team-repo/README.md': '# team\n',
     });
+    // What the project's step runtimes keep, such as the journal of a place one still has open.
+    const journal = path.join(teamaiHome, 'runtime-state', 'sandbox', 'places', 'teamai-r0123456789abcdef-a01234567.json');
+    await fse.outputFile(journal, '{"a":1}');
 
     await uninstall({ force: true });
+
+    expect(await fse.readFile(journal, 'utf8')).toBe('{"a":1}');
 
     expect(await fse.readFile(path.join(dir, 'config.yaml'), 'utf8')).toBe('scope: project\nrepo:\n  localPath: /x\n');
     expect(await fse.readFile(path.join(dir, 'state.json'), 'utf8')).toBe('{"a":1}');

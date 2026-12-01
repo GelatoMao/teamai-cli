@@ -1,16 +1,17 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildSync } from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { GIT_AT_START_PAYLOAD_KEY } from '../dashboard-collector.js';
+import { addGitHeadAtStop, GIT_AT_START_PAYLOAD_KEY, GIT_AT_STOP_PAYLOAD_KEY, gitStateAtStopIn, parseHookEvent, readGitStateAtStop } from '../dashboard-collector.js';
 import { CAPTURE_PAYLOAD_KEY, SessionCaptures } from '../session-flow/captures.js';
+import { loadStateForScope, saveStateForScope } from '../config.js';
 import { saveScopeSelection } from '../scope-selection.js';
 import type { LocalConfig } from '../types.js';
 import { withSkillFrontmatter } from '../resources/skills.js';
-import { log } from '../utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { commitFile, fakeClaude, git, initRepo, recordDelivery } from './helpers/delivered-checkout.js';
 import type { HookStdin } from '../hook-dispatch.js';
 
@@ -66,10 +67,11 @@ fs.promises.writeFile = async (file, ...rest) => { hold(file); return write(file
   fs.writeFileSync(script, `import { SessionCaptures } from ${JSON.stringify(path.resolve('src/session-flow/captures.ts'))};
 SessionCaptures.addToolVersion(${JSON.stringify(config)}, 'claude', ${JSON.stringify(payload)}).catch((error) => { console.error(error); process.exitCode = 1; });
 `);
-  // Match the shipped bundle layout: package-info resolves ../package.json.
+  // Match the shipped bundle layout: package-info resolves ../package.json. tsup takes a package's `module`
+  // entry before `main`, as here: jsonc-parser's `main` is a UMD build that a bundle cannot load.
   fs.copyFileSync(path.resolve('package.json'), path.join(root, 'package.json'));
   const compiled = path.join(root, 'dist', 'writer.mjs');
-  buildSync({ entryPoints: [script], outfile: compiled, bundle: true, platform: 'node', format: 'esm', banner: { js: "import { createRequire as fixtureCreateRequire } from 'node:module'; const require = fixtureCreateRequire(import.meta.url);" } });
+  buildSync({ entryPoints: [script], outfile: compiled, bundle: true, platform: 'node', format: 'esm', mainFields: ['module', 'main'], banner: { js: "import { createRequire as fixtureCreateRequire } from 'node:module'; const require = fixtureCreateRequire(import.meta.url);" } });
   const child = spawn(process.execPath, [compiled], {
     env: { ...process.env, NODE_OPTIONS: `--require ${preload}` }, stdio: 'inherit',
   });
@@ -175,6 +177,28 @@ describe('session captures (#1178)', () => {
       teamSkills: { review: [skill] },
       teamSkillInfo: { review: {} },
     }]);
+  });
+
+  it('captures the record of the checkout the session starts in, for a linked worktree and its main checkout alike', async () => {
+    const { config, project, rev, skill } = checkout();
+    const worktree = path.join(path.dirname(project), 'worktree');
+    git(project, 'worktree', 'add', '-q', '--detach', worktree);
+    const linked: LocalConfig = { ...config, projectRoot: worktree };
+    const docs = path.join(worktree, '.claude', 'skills', 'docs', 'SKILL.md');
+    fs.mkdirSync(path.dirname(docs), { recursive: true });
+    fs.writeFileSync(docs, 'docs\n');
+    const later = commitFile(config.repo.localPath, 'skills/docs/SKILL.md');
+    await recordDelivery(config, { rev, targets: ['claude'], files: [skill] });
+    const main = await loadStateForScope(config);
+    await recordDelivery(linked, { rev: later, targets: ['claude'], files: [docs] });
+    const both = await loadStateForScope(config);
+    await saveStateForScope({ ...both, lastPullByWorkspace: { ...main.lastPullByWorkspace, ...both.lastPullByWorkspace } }, config);
+
+    await SessionCaptures.atStart(config, 'claude', start(project), {});
+    await SessionCaptures.atStart(linked, 'claude', start(worktree), {});
+
+    expect((await SessionCaptures.read(config, 'claude-code', SESSION)).map((capture) => [capture.agent.team?.revision, capture.teamSkills]))
+      .toEqual([[rev, { review: [skill] }], [later, { docs: [docs] }]]);
   });
 
   it('records each delivered team skill\'s description and skills namespace, and a root skill without one (#1469)', async () => {
@@ -311,7 +335,7 @@ describe('session captures (#1178)', () => {
     const { config, project, rev, skill } = checkout();
     await recordDelivery(config, { rev: rev.slice(0, 7), targets: ['claude'], files: [skill] });
 
-    for (const by of ['workflow', 'scorer']) await SessionCaptures.atStart(config, 'claude', start(project), { TEAMAI_LAUNCHED_BY: by });
+    for (const by of ['workflow', 'confined']) await SessionCaptures.atStart(config, 'claude', start(project), { TEAMAI_LAUNCHED_BY: by });
     // A skill driver's command steps and runners carry only its attempt marker.
     await SessionCaptures.atStart(config, 'claude', start(project), { TEAMAI_WORKFLOW_ATTEMPT: 'r0123456789abcdef/a0000000a' });
 
@@ -398,11 +422,11 @@ describe('session captures (#1178)', () => {
     await SessionCaptures.atStart(config, 'claude', start(project), {});
     await SessionCaptures.atStart(config, 'claude', start(project, { source: 'resume' }), {});
 
-    const unchanged = await SessionCaptures.checkoutDelivery(config, 'claude');
+    const unchanged = await SessionCaptures.checkoutDelivery(config);
     await SessionCaptures.markTeamChanged(config, 'claude', start(project), unchanged);
     expect((await SessionCaptures.read(config, 'claude-code', SESSION)).map((capture) => capture.teamChanged)).toEqual([undefined, undefined]);
 
-    const before = await SessionCaptures.checkoutDelivery(config, 'claude');
+    const before = await SessionCaptures.checkoutDelivery(config);
     await recordDelivery(config, { rev: commitFile(config.repo.localPath, 'skills/other/SKILL.md'), targets: ['claude'], files: [skill] });
     await SessionCaptures.markTeamChanged(config, 'claude', start(project), before);
     expect((await SessionCaptures.read(config, 'claude-code', SESSION)).map((capture) => capture.teamChanged)).toEqual([true, true]);
@@ -411,7 +435,7 @@ describe('session captures (#1178)', () => {
   it('records an empty skills inventory after the session own pull delivered none (#1469)', async () => {
     const { config, project, rev } = checkout();
     const captureId = await SessionCaptures.atStart(config, 'claude', start(project), {});
-    const before = await SessionCaptures.checkoutDelivery(config, 'claude');
+    const before = await SessionCaptures.checkoutDelivery(config);
     await recordDelivery(config, { rev, targets: ['claude'], files: [] });
 
     await SessionCaptures.markTeamChanged(config, 'claude', withCapture(start(project), captureId), before);
@@ -424,7 +448,7 @@ describe('session captures (#1178)', () => {
     await recordDelivery(config, { rev, targets: ['claude'], files: [skill] });
     const captureId = await SessionCaptures.atStart(config, 'claude', start(project), {});
 
-    const before = await SessionCaptures.checkoutDelivery(config, 'claude');
+    const before = await SessionCaptures.checkoutDelivery(config);
     const deploy = path.join(project, '.claude', 'skills', 'deploy', 'SKILL.md');
     fs.mkdirSync(path.dirname(deploy), { recursive: true });
     fs.writeFileSync(deploy, 'deploy\n');
@@ -440,7 +464,7 @@ describe('session captures (#1178)', () => {
     await SessionCaptures.atStart(config, 'claude', start(project), {});
     const resumed = await SessionCaptures.atStart(config, 'claude', start(project, { source: 'resume' }), {});
 
-    const before = await SessionCaptures.checkoutDelivery(config, 'claude');
+    const before = await SessionCaptures.checkoutDelivery(config);
     const deploy = path.join(project, '.claude', 'skills', 'deploy', 'SKILL.md');
     fs.mkdirSync(path.dirname(deploy), { recursive: true });
     fs.writeFileSync(deploy, 'deploy\n');
@@ -457,7 +481,7 @@ describe('session captures (#1178)', () => {
     fs.rmSync(path.dirname(skill), { recursive: true });
     const captureId = await SessionCaptures.atStart(config, 'claude', start(project), {});
 
-    const before = await SessionCaptures.checkoutDelivery(config, 'claude');
+    const before = await SessionCaptures.checkoutDelivery(config);
     fs.mkdirSync(path.dirname(skill), { recursive: true });
     fs.writeFileSync(skill, 'review\n');
     await SessionCaptures.markTeamChanged(config, 'claude', withCapture(start(project), captureId), before);
@@ -503,7 +527,7 @@ describe('session captures (#1178)', () => {
     await recordDelivery(backend, { rev: rev.slice(0, 7), targets: ['claude'], files: [skill] });
     await SessionCaptures.atStart(backend, 'claude', start(project), {});
 
-    const before = await SessionCaptures.checkoutDelivery(backend, 'claude');
+    const before = await SessionCaptures.checkoutDelivery(backend);
     await recordDelivery({ ...config, primaryRole: 'frontend' }, { rev: rev.slice(0, 7), targets: ['claude'], files: [skill] });
     await SessionCaptures.markTeamChanged(backend, 'claude', start(project), before);
 
@@ -515,7 +539,7 @@ describe('session captures (#1178)', () => {
     await recordDelivery(config, { rev: rev.slice(0, 7), targets: ['claude'], files: [skill], children: 'children-before' });
     await SessionCaptures.atStart(config, 'claude', start(project), {});
 
-    const before = await SessionCaptures.checkoutDelivery(config, 'claude');
+    const before = await SessionCaptures.checkoutDelivery(config);
     await recordDelivery(config, { rev: rev.slice(0, 7), targets: ['claude'], files: [skill], children: 'children-after' });
     await SessionCaptures.markTeamChanged(config, 'claude', start(project), before);
 
@@ -543,7 +567,7 @@ describe('session captures (#1178)', () => {
     const writer = stalledVersionWriter(path.dirname(project), config, withCapture(start(project), captureId));
     await expect.poll(() => fs.existsSync(writer.stalled), { timeout: 10_000 }).toBe(true);
 
-    const before = await SessionCaptures.checkoutDelivery(config, 'claude');
+    const before = await SessionCaptures.checkoutDelivery(config);
     await recordDelivery(config, { rev: commitFile(config.repo.localPath, 'skills/other/SKILL.md'), targets: ['claude'], files: [skill] });
     const marked = SessionCaptures.markTeamChanged(config, 'claude', start(project), before);
     await Promise.race([marked, new Promise((resolve) => setTimeout(resolve, 1000))]);
@@ -553,4 +577,97 @@ describe('session captures (#1178)', () => {
     expect((await SessionCaptures.read(config, 'claude-code', SESSION)).map(({ agent, teamChanged }) => ({ version: agent.tool.version, teamChanged })))
       .toEqual([{ version: '2.1.308', teamChanged: true }]);
   }, 30_000);
+});
+
+describe('the end record a Stop writes beside the captures', () => {
+  const stop = (project: string, extra: HookStdin = {}): HookStdin => ({ session_id: SESSION, cwd: project, hook_event_name: 'Stop', ...extra });
+  const endOf = async (config: LocalConfig) => (await SessionCaptures.list(config)).find((one) => one.sessionId === SESSION)?.end;
+
+  it('records the commit the session ended on, and the last Stop wins', async () => {
+    const { config, project } = checkout();
+    await SessionCaptures.atStart(config, 'claude', start(project), {});
+    await SessionCaptures.atStop(config, 'claude', stop(project));
+    const solution = commitFile(project, 'src/fix.js');
+
+    await SessionCaptures.atStop(config, 'claude', stop(project));
+
+    expect(await endOf(config)).toEqual({ sessionId: SESSION, source: 'claude-code', end: { commit: solution, dirty: false }, at: expect.any(String) });
+  });
+
+  it('records dirty when the session ended with tracked files modified, and not for an untracked file', async () => {
+    const { config, project } = checkout();
+    await SessionCaptures.atStart(config, 'claude', start(project), {});
+    fs.writeFileSync(path.join(project, 'notes.txt'), 'untracked\n');
+    await SessionCaptures.atStop(config, 'claude', stop(project));
+    const clean = await endOf(config);
+    fs.writeFileSync(path.join(project, 'README.md'), 'changed\n');
+
+    await SessionCaptures.atStop(config, 'claude', stop(project));
+
+    expect([clean?.end.dirty, (await endOf(config))?.end]).toEqual([false, { commit: git(project, 'rev-parse', 'HEAD'), dirty: true }]);
+  });
+
+  it('keeps the previous end record when git cannot read the checkout at a Stop', async () => {
+    const { config, project } = checkout();
+    await SessionCaptures.atStart(config, 'claude', start(project), {});
+    await SessionCaptures.atStop(config, 'claude', stop(project));
+    const before = await endOf(config);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-captures-no-git-'));
+    cleanups.push(() => fs.rmSync(outside, { recursive: true, force: true }));
+
+    await SessionCaptures.atStop(config, 'claude', stop(outside));
+
+    expect(await endOf(config)).toEqual(before);
+    expect(before?.end.commit).toBe(git(project, 'rev-parse', 'HEAD'));
+  });
+
+  it('takes the one git status its Stop read, so the end record and the Stop event start no git of their own', async () => {
+    const { config, project } = checkout();
+    await SessionCaptures.atStart(config, 'claude', start(project), {});
+    const bin = path.join(path.dirname(project), 'bin');
+    const calls = path.join(path.dirname(project), 'git-calls.log');
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+    vi.stubEnv('PATH', `${bin}${path.delimiter}${process.env.PATH ?? ''}`);
+    const handed = await readGitStateAtStop(project);
+    const payload = stop(project, { [GIT_AT_STOP_PAYLOAD_KEY]: handed });
+    await SessionCaptures.atStop(config, 'claude', payload);
+    const event = await parseHookEvent(JSON.stringify(payload), 'claude');
+    if (event) await addGitHeadAtStop(event, gitStateAtStopIn(payload));
+    vi.unstubAllEnvs();
+
+    // `git --version` runs once per process, whatever it reads.
+    expect(fs.readFileSync(calls, 'utf8').split('\n').filter((call) => call !== '' && call !== '--version')).toHaveLength(1);
+    expect([(await endOf(config))?.end, event?.gitHead, event?.gitBranch])
+      .toEqual([{ commit: git(project, 'rev-parse', 'HEAD'), dirty: false }, git(project, 'rev-parse', 'HEAD'), git(project, 'branch', '--show-current')]);
+  });
+
+  it('writes no end record for a session with no capture, such as one teamai launched', async () => {
+    const { config, project } = checkout();
+    await SessionCaptures.atStart(config, 'claude', start(project), { TEAMAI_LAUNCHED_BY: 'workflow' });
+
+    await SessionCaptures.atStop(config, 'claude', stop(project));
+
+    expect(fs.existsSync(path.join(config.dataHome ?? '', 'sessions', 'captures', 'claude-code', SESSION))).toBe(false);
+  });
+
+  it('is swept with the captures once the session\'s file is gone', async () => {
+    const { config, project } = checkout();
+    const transcript = path.join(path.dirname(project), 'gone.jsonl');
+    fs.writeFileSync(transcript, '{}\n');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date(Date.now() - 2 * 24 * 60 * 60 * 1000));
+      await SessionCaptures.atStart(config, 'claude', start(project, { transcript_path: transcript }), {});
+      await SessionCaptures.atStop(config, 'claude', stop(project));
+    } finally {
+      vi.useRealTimers();
+    }
+    fs.rmSync(transcript);
+
+    await SessionCaptures.sweep(config);
+
+    expect(fs.existsSync(path.join(config.dataHome ?? '', 'sessions', 'captures', 'claude-code', SESSION))).toBe(false);
+  });
 });

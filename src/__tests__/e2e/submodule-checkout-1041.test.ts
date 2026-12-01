@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installFakeCodex, readFakeCodexState } from '../helpers/fake-codex.js';
+import { installFakeCodex, readFakeCodexState } from '@teamai/tool-codex/testing';
 import { waitForDetachedChildren } from '../helpers/detached-processes.js';
 
 const CLI = fileURLToPath(new URL('../../../dist/index.js', import.meta.url));
@@ -253,7 +253,9 @@ describe('multi-repo checkout delivery', () => {
 
     expect(dispatch(linked).stdout).toBe('');
     expect(fs.existsSync(indexFile) ? json(indexFile).projects : {}).toEqual({});
-    expect(read(path.join(m.home, '.codex/hooks.json'))).not.toContain('--team-hooks');
+    // The only install on the machine goes, so its machine-wide hook file may go with it (#1825).
+    const homeHooks = path.join(m.home, '.codex/hooks.json');
+    expect(fs.existsSync(homeHooks) ? read(homeHooks) : '').not.toContain('--team-hooks');
   });
 
   it('cleans older team hooks from an inherited clone Git directory and keeps member hooks', () => {
@@ -434,8 +436,10 @@ describe('multi-repo checkout delivery', () => {
     expect(m.git(['status', '--porcelain'], m.checkout)).toBe('');
     m.cli(['uninstall', '--force'], m.checkout);
     expect(m.git(['config', '--local', '--list'], child)).not.toContain('hook.teamai-');
-    expect(read(claude)).not.toContain('echo fixture');
-    expect(read(path.join(child, '.claude/settings.local.json'))).not.toContain('echo fixture');
+    // A settings file that held only teamai's hooks goes with them (#1808).
+    const afterUninstall = (file: string) => (fs.existsSync(file) ? read(file) : '');
+    expect(afterUninstall(claude)).not.toContain('echo fixture');
+    expect(afterUninstall(path.join(child, '.claude/settings.local.json'))).not.toContain('echo fixture');
     expect(fs.lstatSync(path.join(m.checkout, '.claude/skills')).isSymbolicLink()).toBe(true);
     expect(read(path.join(m.checkout, '.agents/skills/local/SKILL.md'))).toBe(originalSkill);
     expect(fs.existsSync(path.join(m.checkout, '.agents/skills/teamai/SKILL.md'))).toBe(false);

@@ -4,13 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { loadLocalConfigForScope } from '../config.js';
-import { syncScorerDefinitions, type SyncScorerOptions, type SyncScorerResult } from '../scorers/cache.js';
-import { log } from '../utils/logger.js';
-import { pathExists, readFileSafe, remove, writeJsonAtomic } from '../utils/fs.js';
+import { log } from '@teamai/shared/log';
+import { pathExists, remove, writeJsonAtomic } from '../utils/fs.js';
 import { isSafeNamespaceSegment } from '../manifest-schema.js';
 import { resolveResourceNamespaces } from '../resource-namespaces.js';
 import { roleDeclaration, type ResourceNamespaces } from '../roles.js';
-import { resolveNamespacedItems, type NamespaceCandidate } from '../namespace-resolver.js';
+import { RESOURCE_LAYOUTS, Resources, type ResourceSource } from '../resources/resolver.js';
 import {
   getBusinessRoot,
   getDataHome,
@@ -20,66 +19,45 @@ import {
   type LocalConfig,
 } from '../types.js';
 import { LineCounter, parseDocument } from 'yaml';
-import { formatDiagnostic, parseWorkflow, promptFileDiagnostics, stepField } from './parse.js';
+import { formatDiagnostic, parseWorkflow, promptFileDiagnostics, resolveFolderFiles, stepField } from './parse.js';
 import { locate, valueNode, type WorkflowFiles } from './parse-context.js';
 import { stepWorkflow, type CachedWorkflow, type OutputSchema, type ResolvedWorkflow, type WorkflowDefinition, type WorkflowDiagnostic, type WorkflowStep } from './types.js';
+import { DefaultFolders } from '../default-folders.js';
 import { DefaultWorkflows } from '../default-workflows.js';
+import { WORKFLOW_MARKER, WorkflowFolder, type WorkflowFolderFile, type WorkflowFolderRead } from './folder.js';
+import { InheritedFolders, type Inheritance } from '../resources/inherited-folders.js';
+import { getCurrentVersion } from '../package-info.js';
+import { confinedOf } from './workspace.js';
+import { WORKFLOW_DIR_ENV } from '../launch-context.js';
 import { assertSafePath, assertWithinRoot } from '../utils/path-safety.js';
-import { createGit } from '../utils/git.js';
+import { createGit, getDefaultBranch } from '../utils/git.js';
+import { failureReason } from '../utils/branch-worktree.js';
+import { gitAnswer, git as gitAt, saidYes, unansweredGit, type GitAnswer } from './worktree.js';
 import {
   remotelyReachableRevision, revisionHoldsSources, withoutStaleTeamRevision, type ReachableRevision,
 } from '../utils/team-revision.js';
+import { readRegularFile } from '@teamai/shared/regular-file';
 
-export type SyncWorkflowOptions = SyncScorerOptions;
+export interface SyncWorkflowOptions {
+  scopeLabel?: string;
+  dryRun?: boolean;
+}
 
 export interface SyncWorkflowResult {
   cached: string[];
   kept: string[];
   invalid: WorkflowDiagnostic[];
   unrunnable: string[];
-  /** The scorers of the same tree, synced first. */
-  scorers: SyncScorerResult;
-  /**
-   * Scorers a step or a suite lists that `scorers` has no valid version of. A workflow still runs, and its step without
-   * them; a suite does not start.
-   */
-  unknownScorers: UnknownScorer[];
+  /** teamai's defaults that cannot start against the team's workflows they run, each with what pull prints about it. */
+  brokenDefaults: Array<{ name: string; message: string }>;
+  /** Each file's definition as this sync settled it, the one start runs: for the checks of what its steps list. */
+  settled: Array<{ relativePath: string; definition: WorkflowDefinition }>;
   /** `alias_conflict` on each cached workflow whose alias another one has as alias or name. Each still starts by name. */
   aliasConflicts: WorkflowDiagnostic[];
-}
-
-export type UnknownScorer = { file: string; scorer: string } & (
-  /** `step` is the step's path, such as `check.review`. */
-  | { kind: 'step'; step: string }
-  | { kind: 'suite'; suite: string }
-);
-
-export function formatUnknownScorer(unknown: UnknownScorer): string {
-  const { file, scorer } = unknown;
-
-  switch (unknown.kind) {
-    case 'step':
-      return `${file}: step "${unknown.step}" lists scorer "${scorer}", which has no valid scorers/${scorer}.md; the step runs without it`;
-    case 'suite':
-      return `${file}: suite "${unknown.suite}" lists scorer "${scorer}", which has no valid scorers/${scorer}.md; the benchmark does not start without it`;
-    default: {
-      const unhandled: never = unknown;
-
-      return unhandled;
-    }
-  }
-}
-
-/** The scorers a definition's steps list, including inside its inline workflows, with each step's path. */
-function scorersListedBy(definition: { steps: WorkflowStep[] }, prefix = ''): Array<{ step: string; scorer: string }> {
-  return definition.steps.flatMap((step) => {
-    const child = stepWorkflow(step);
-
-    return [
-      ...(step.scorers?.names ?? []).map((scorer) => ({ step: `${prefix}${step.id}`, scorer })),
-      ...(child?.kind === 'inline' ? scorersListedBy(child.workflow, `${prefix}${step.id}.`) : []),
-    ];
-  });
+  /** Each folder this sync skipped, at its path from the team root, with what pull prints about it. */
+  skipped: Array<{ path: string; message: string }>;
+  /** Each file of a team folder over a default that replaces no file of it, left out, with what pull warns about it. */
+  strays: Array<{ path: string; message: string }>;
 }
 
 /** One version of a file, as its reference checks read it: this revision, or the copy the cache keeps. */
@@ -95,6 +73,9 @@ interface Candidate extends Version {
   stem: string;
   sourceHash: string;
   teamRevision?: string;
+  /** Every file of a workflow folder. */
+  files?: WorkflowFolderFile[];
+  inherited?: Inheritance;
 }
 
 /** What a file runs after this sync, and why the versions it did not pick cannot run. */
@@ -125,7 +106,10 @@ function cachePath(config: LocalConfig, name: string): string {
 }
 
 /** The fields a cache file must hold to be read as workflow `name`; `syncWorkflows` writes the rest. */
-const CacheFileSchema = z.looseObject({ definition: z.looseObject({ schemaVersion: z.literal('v1alpha1'), name: z.string() }) });
+const CacheFileSchema = z.looseObject({
+  definition: z.looseObject({ schemaVersion: z.literal('v1alpha1'), name: z.string() }),
+  files: z.array(z.object({ path: z.string(), executable: z.boolean(), content: z.string() })).optional(),
+});
 
 function isCachedWorkflow(value: unknown, name: string): value is CachedWorkflow {
   const cached = CacheFileSchema.safeParse(value);
@@ -134,7 +118,7 @@ function isCachedWorkflow(value: unknown, name: string): value is CachedWorkflow
 }
 
 async function readCache(config: LocalConfig, name: string): Promise<CachedWorkflow | null> {
-  const raw = await readFileSafe(cachePath(config, name));
+  const raw = await readRegularFile(cachePath(config, name), 'utf8').catch(() => null);
 
   if (raw === null) return null;
 
@@ -148,31 +132,38 @@ async function readCache(config: LocalConfig, name: string): Promise<CachedWorkf
 }
 
 /**
- * The cache entry of a name that two namespaces the member receives both define: the sync's diagnostic, kept in place
- * of a definition, so teamai's default of that name does not stand in for the team's.
+ * The cache entry of a name that two namespaces the member receives both define, or that one place defines twice, as a
+ * file and as a folder (`duplicate`; an entry without a reason is one written before folders): the sync's diagnostic,
+ * kept in place of a definition, so teamai's default of that name does not stand in for the team's.
  */
-const NamespaceConflictSchema = z.object({ conflict: z.string() });
+const NamespaceConflictSchema = z.object({ conflict: z.string(), reason: z.literal('duplicate').optional() });
 
-async function readConflict(config: LocalConfig, name: string): Promise<string | undefined> {
-  const raw = await readFileSafe(cachePath(config, name));
+type NamespaceConflict = z.infer<typeof NamespaceConflictSchema>;
+
+async function readConflict(config: LocalConfig, name: string): Promise<NamespaceConflict | undefined> {
+  const raw = await readRegularFile(cachePath(config, name), 'utf8').catch(() => null);
 
   if (raw === null) return undefined;
 
   try {
-    return NamespaceConflictSchema.safeParse(JSON.parse(raw)).data?.conflict;
+    return NamespaceConflictSchema.safeParse(JSON.parse(raw)).data;
   } catch {
     return undefined;
   }
 }
 
 /**
- * Why `name` has no runnable version when the last sync found it in two namespaces the member receives, for a refusal
- * with code `workflow_namespace_conflict`.
+ * Why `name` has no runnable version when the last sync found it in two namespaces the member receives, or twice in one
+ * place, for a refusal with code `workflow_namespace_conflict`.
  */
 export async function namespaceConflictOf(config: LocalConfig, name: string): Promise<string | undefined> {
   const conflict = await readConflict(config, name);
 
-  return conflict === undefined ? undefined : `${conflict}. Keep it in one namespace, push it, run teamai pull, and start again.`;
+  if (conflict === undefined) return undefined;
+
+  return conflict.reason === 'duplicate'
+    ? `${conflict.conflict}. Remove one of them, push, run teamai pull, and start again.`
+    : `${conflict.conflict}. Keep it in one namespace, push it, run teamai pull, and start again.`;
 }
 
 /**
@@ -188,7 +179,7 @@ export async function loadCachedWorkflow(config: LocalConfig, name: string): Pro
   const aliases = team.filter((entry) => entry.definition.alias === name);
 
   if (aliases.length === 1) return { ...aliases[0], source: 'team' };
-  const shipped = DefaultWorkflows.named(name);
+  const shipped = (await shippedWorkflows()).get(name);
 
   return shipped && aliases.length === 0 && await readConflict(config, name) === undefined ? { ...shipped, source: 'default' } : null;
 }
@@ -210,6 +201,13 @@ export async function resolveStart(config: LocalConfig, name: string): Promise<{
   const user = await loadLocalConfigForScope('user', undefined, { dryRun: true });
   const there = user ? await loadCachedWorkflow(user, name) : null;
 
+  // A project's subjects are labelled as its own team decides, never by a file of another team it did not pull.
+  if (user && there?.source === 'team' && DefaultWorkflows.isGuarded(there.definition.name)) {
+    log.warn(`[workflows] Ignored the user scope's ${there.definition.name} from this project: teamai's default runs here. Replace it for this project in the project's team repo.`);
+
+    return { config, workflow: here };
+  }
+
   return user && there?.source === 'team' ? { config: user, workflow: there } : { config, workflow: here };
 }
 
@@ -219,13 +217,34 @@ export async function resolveStart(config: LocalConfig, name: string): Promise<{
  */
 export async function listCachedWorkflows(config: LocalConfig): Promise<ResolvedWorkflow[]> {
   const team = await listTeamWorkflows(config);
+  const shipped = [...(await shippedWorkflows()).values()];
   const taken = new Set(team.flatMap(({ definition }) => [definition.name, ...(definition.alias ? [definition.alias] : [])]));
-  const conflicted = new Set((await Promise.all(DefaultWorkflows.all().map(async ({ definition }) => (await readConflict(config, definition.name) === undefined ? [] : [definition.name])))).flat());
+  const conflicted = new Set((await Promise.all(shipped.map(async ({ definition }) => (await readConflict(config, definition.name) === undefined ? [] : [definition.name])))).flat());
 
   return [
     ...team.map((entry) => ({ ...entry, source: 'team' as const })),
-    ...DefaultWorkflows.all().filter(({ definition }) => !taken.has(definition.name) && !conflicted.has(definition.name)).map((entry) => ({ ...entry, source: 'default' as const })),
+    ...shipped.flatMap((entry) => (taken.has(entry.definition.name) || conflicted.has(entry.definition.name) ? [] : [{ ...entry, source: 'default' as const }])),
   ].sort((left, right) => (left.definition.name < right.definition.name ? -1 : 1));
+}
+
+/** teamai's default workflows by name, for the lookups and the checks that walk definitions. */
+async function shippedWorkflows(): Promise<ReadonlyMap<string, CachedWorkflow>> {
+  const found = await Resources.list(RESOURCE_LAYOUTS.workflows, { teamai: DefaultWorkflows.layer });
+
+  return new Map(found.flatMap((resolution) => (
+    resolution.kind === 'resolved' && resolution.item.layer === 'teamai' ? [[resolution.name, resolution.item.shipped] as const] : []
+  )));
+}
+
+/**
+ * Why the folder at `folderPath` breaks the contract of teamai's default folder `stem`, when it is one: each a
+ * diagnostic with no code, so the version pull last took keeps running.
+ */
+async function defaultFolderProblems(stem: string, folderPath: string, files: readonly WorkflowFolderFile[]): Promise<WorkflowDiagnostic[]> {
+  if (!DefaultFolders.isName('workflows', stem)) return [];
+  const problems = await DefaultFolders.problems({ kind: 'workflows', name: stem }, files.map((file) => ({ path: file.path, executable: file.executable, bytes: Buffer.from(file.content, 'utf8') })));
+
+  return problems.map((problem) => ({ file: `${folderPath}params.yaml`, line: 1, column: 1, field: '(root)', message: `${folderPath}${problem}` }));
 }
 
 /** The cached team files in name order. */
@@ -271,63 +290,49 @@ export async function workflowFileNames(dir: string): Promise<string[]> {
 }
 
 /**
- * Validate `scorers/` first, then each `workflows/*.yaml` on its own, and cache only files that pass.
+ * Validate each `workflows/*.yaml` on its own, and cache only files that pass.
  * An invalid file keeps its last cached definition; a file that was never valid
  * stays unrunnable. The cache then holds only what this sync settled, so start
  * finds no version that was not checked against the others. Nothing here fails the caller.
  */
-export async function syncWorkflowDefinitions(
-  config: LocalConfig,
-  options: SyncWorkflowOptions = {},
-): Promise<SyncWorkflowResult> {
-  const scorers = await syncScorerDefinitions(config, options);
-  const result: SyncWorkflowResult = { cached: [], kept: [], invalid: [], unrunnable: [], scorers, unknownScorers: [], aliasConflicts: [] };
-  const dir = path.join(getKnowledgeDir(config), 'workflows');
+export async function syncWorkflowDefinitions(config: LocalConfig, options: SyncWorkflowOptions): Promise<SyncWorkflowResult> {
+  const result: SyncWorkflowResult = { cached: [], kept: [], invalid: [], unrunnable: [], brokenDefaults: [], settled: [], aliasConflicts: [], skipped: [], strays: [] };
   const knowledgeRoot = getKnowledgeDir(config);
   // Asked on the first valid file: a team without workflows starts no git here.
   let reachable: Promise<ReachableRevision | undefined> | undefined;
   const checked: Checked[] = [];
-  const rawCandidates: Array<{ stem: string; relativePath: string; full: string; namespace: string | null }> = [];
+  const shipped = await shippedWorkflows();
 
-  for (const name of await workflowFileNames(dir)) {
-    rawCandidates.push({
-      stem: name.replace(/\.yaml$/, ''),
-      relativePath: `workflows/${name}`,
-      full: path.join(dir, name),
-      namespace: null,
-    });
-  }
+  // Read on the first namespace on disk, workflows' or prompts': a root-only tree needs no manifest read, and an
+  // unconditional read here would fire before the push's pull refreshes the clone, the stale mapping the #649 review
+  // forbids. A manifest that cannot be read resolves to an empty namespace set (conservative), while a manifest-free team
+  // discovers prompt namespaces from disk below.
+  let manifest: Promise<Partial<ResourceNamespaces> | null> | undefined;
 
-  try {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
-
-      if (!isSafeNamespaceSegment(entry.name)) continue;
-      const ns = entry.name;
-      const nsDir = path.join(dir, ns);
-
-      for (const name of await workflowFileNames(nsDir)) {
-        rawCandidates.push({
-          stem: name.replace(/\.yaml$/, ''),
-          relativePath: `workflows/${ns}/${name}`,
-          full: path.join(nsDir, name),
-          namespace: ns,
-        });
-      }
+  const readManifest = (): Promise<Partial<ResourceNamespaces> | null> => (manifest ??= (async () => {
+    try {
+      return (await resolveResourceNamespaces(config))?.activeNamespaces ?? null;
+    } catch {
+      // A manifest exists but cannot be read: be conservative. Treating
+      // every on-disk namespace as active (the null fallback) would cache
+      // an inactive namespace's workflow as runnable for this member.
+      // An empty resolution means "no namespace is active".
+      return {};
     }
-  } catch {
-    // dir missing or unreadable
-  }
+  })());
 
-  // Resolve namespaces when namespaced candidates exist on disk — workflows
-  // OR prompts. A root-only tree needs no manifest read, and an unconditional
-  // read here would fire before the push's pull refreshes the clone — the
-  // stale mapping the #649 review forbids. A manifest that cannot be read
-  // resolves to an empty namespace set (conservative), while a manifest-free
-  // team discovers prompt namespaces from disk below.
-  let hasNamespaced = rawCandidates.some((c) => c.namespace !== null);
+  const { resolutions: found, diagnostics: unread } = await Resources.survey(RESOURCE_LAYOUTS.workflows, {
+    team: {
+      root: knowledgeRoot,
+      namespaces: async () => {
+        const active = await readManifest();
+
+        return active === null ? 'legacy' : active.workflows ?? [];
+      },
+    },
+  });
+
+  let hasNamespaced = manifest !== undefined;
 
   if (!hasNamespaced) {
     // Prompt namespaces are independent of workflow layout: a root-only
@@ -346,21 +351,7 @@ export async function syncWorkflowDefinitions(
     }
   }
 
-  let activeNamespaces: Partial<ResourceNamespaces> | null = null;
-
-  if (hasNamespaced) {
-    try {
-      activeNamespaces = (await resolveResourceNamespaces(config))?.activeNamespaces ?? null;
-    } catch {
-      // A manifest exists but cannot be read: be conservative. Treating
-      // every on-disk namespace as active (the null fallback) would cache
-      // an inactive namespace's workflow as runnable for this member.
-      // An empty resolution means "no namespace is active".
-      activeNamespaces = {};
-    }
-  }
-
-  const activeWorkflows = activeNamespaces?.workflows ?? (activeNamespaces ? [] : null);
+  const activeNamespaces = hasNamespaced ? await readManifest() : null;
   const activePrompts = activeNamespaces?.prompts ?? (activeNamespaces ? [] : null);
   // Manifest-free: discover prompt namespaces from disk so a namespaced
   // prompt directory is still found even without a roles/projects manifest.
@@ -382,65 +373,98 @@ export async function syncWorkflowDefinitions(
     effectiveActivePrompts = discovered.size > 0 ? [...discovered] : null;
   }
 
-  const effectiveActiveWorkflows = activeWorkflows ?? [
-    ...new Set(rawCandidates.flatMap((candidate) => (
-      candidate.namespace === null ? [] : [candidate.namespace]
-    ))),
-  ];
+  const toCheck: Array<{ stem: string; source: ResourceSource<unknown> }> = [];
+  const duplicates = new Set<string>();
 
-  const byStem = new Map<string, Array<{ stem: string; relativePath: string; full: string; namespace: string | null }>>();
-
-  for (const cand of rawCandidates) {
-    const group = byStem.get(cand.stem) ?? [];
-    group.push(cand);
-    byStem.set(cand.stem, group);
-  }
-
-  const toCheck: Array<{ stem: string; relativePath: string; full: string }> = [];
-
-  for (const [stem, group] of byStem) {
-    const namespaceCandidatesList: NamespaceCandidate<{ stem: string; relativePath: string; full: string }>[] = group.map((c) => ({
-      name: c.stem,
-      source: c.relativePath,
-      namespace: c.namespace,
-      value: c,
-    }));
-
-    const resolution = resolveNamespacedItems(namespaceCandidatesList, effectiveActiveWorkflows);
+  for (const resolution of found) {
+    const stem = resolution.name;
 
     if (resolution.kind === 'conflict') {
+      const [first, second] = [resolution.first.source.path, resolution.second.source.path];
+
+      if (resolution.reason === 'duplicate') duplicates.add(stem);
+
       checked.push({
         stem,
-        relativePath: resolution.first.source,
+        relativePath: first,
         diagnostics: [{
-          file: resolution.first.source,
+          file: first,
           line: 1,
           column: 1,
           field: '(root)',
           code: 'workflow_namespace_conflict',
-          message: `Workflow "${stem}" is defined in multiple active namespaces (${resolution.first.source} and ${resolution.second.source}); conflicting workflows have no runnable version`,
+          message: resolution.reason === 'duplicate'
+            ? `Workflow "${stem}" is defined twice in one place, as ${first} and as ${second}; a workflow defined twice has no runnable version`
+            : `Workflow "${stem}" is defined in multiple active namespaces (${first} and ${second}); conflicting workflows have no runnable version`,
         }],
       });
       continue;
     }
 
-    if (resolution.items.length > 0) {
-      toCheck.push(resolution.items[0].value);
-    }
-  }
+    const { source } = resolution.item;
 
-  for (const { stem, relativePath, full } of toCheck) {
-    let stat: Awaited<ReturnType<typeof fs.lstat>>;
-
-    try {
-      stat = await fs.lstat(full);
-    } catch {
+    // A teamai- name only replaces a default (#1787, common rule 5). A single file keeps its older meaning.
+    if (source.kind === 'folder' && stem.startsWith(DefaultWorkflows.PREFIX) && !shipped.has(stem)) {
+      const message = `${source.path} is skipped: a teamai- name only replaces a teamai default, and teamai has no workflow named ${stem}. Rename the folder.`;
+      result.skipped.push({ path: source.path, message });
+      log.warn(`[workflows] ${message}`);
       continue;
     }
 
-    // A symlink is not a workflow file, even when the target is a YAML file outside this directory.
-    if (stat.isSymbolicLink() || !stat.isFile()) continue;
-    const content = await readFileSafe(full);
+    toCheck.push({ stem, source });
+  }
+
+  // A folder the survey cannot read, such as one that is a symlink: its name is the folder's.
+  for (const { path: folderPath, message } of unread.filter(({ kind }) => kind === 'invalid')) {
+    const relativePath = `${folderPath}${WORKFLOW_MARKER}`;
+    checked.push({ stem: path.posix.basename(folderPath), relativePath, diagnostics: [{ file: relativePath, line: 1, column: 1, field: '(root)', code: 'workflow_folder_invalid', message }] });
+  }
+
+  for (const { stem, source } of toCheck) {
+    const own = source.kind === 'folder' ? await WorkflowFolder.read(source.full) : undefined;
+    const base = own?.kind === 'files' ? shipped.get(stem)?.files : undefined;
+    const merged = own?.kind === 'files' && base ? InheritedFolders.merge({ team: own.files, teamai: base, marker: WORKFLOW_MARKER }) : undefined;
+    const read: WorkflowFolderRead | undefined = merged ? WorkflowFolder.withinLimit(merged.files.map(({ layer: _layer, ...file }) => file)) : own;
+
+    for (const file of merged?.strays ?? []) {
+      const message = InheritedFolders.strayMessage(source.path, file);
+      result.strays.push({ path: `${source.path}${file}`, message });
+      log.warn(`[workflows] ${message}`);
+    }
+
+    const relativePath = read ? `${source.path}${WORKFLOW_MARKER}` : source.path;
+
+    if (read?.kind === 'invalid') {
+      checked.push({ stem, relativePath, diagnostics: [{
+        file: relativePath, line: 1, column: 1, field: '(root)', code: 'workflow_folder_invalid', message: `${source.path} is not a valid workflow folder: ${read.problem}`,
+      }] });
+      continue;
+    }
+
+    const folder = read;
+    let content: string | null;
+
+    if (folder) {
+      content = folder.files.find((file) => file.path === WORKFLOW_MARKER)?.content ?? null;
+      // A default's params.yaml is its parameters, not a workflow.
+      const data = DefaultFolders.isName('workflows', stem) ? 'params.yaml' : null;
+      const yaml = folder.files.flatMap((file) => (file.path !== WORKFLOW_MARKER && file.path !== data && file.path.endsWith('.yaml') ? [file.path] : []));
+
+      if (yaml.length === 1) log.info(`[workflows] ${source.path} is a workflow folder; ${yaml.join(', ')} in it is not a workflow`);
+      else if (yaml.length > 1) log.info(`[workflows] ${source.path} is a workflow folder; ${yaml.join(', ')} in it are not workflows`);
+    } else {
+      let stat: Awaited<ReturnType<typeof fs.lstat>>;
+
+      try {
+        stat = await fs.lstat(source.full);
+      } catch {
+        continue;
+      }
+
+      // A symlink is not a workflow file, even when the target is a YAML file outside this directory.
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
+      content = await readRegularFile(source.full, 'utf8').catch(() => null);
+    }
 
     if (content === null) {
       checked.push({ stem, relativePath, diagnostics: [{ file: relativePath, line: 1, column: 1, field: '(root)', message: 'workflow file could not be read' }] });
@@ -454,20 +478,45 @@ export async function syncWorkflowDefinitions(
       continue;
     }
 
-    const resolved = await resolvePromptFiles(config, parsed.definition, parsed.promptFileLocations, relativePath, effectiveActivePrompts);
+    const resolved = await resolvePromptFiles(config, parsed.definition, parsed.promptFileLocations, relativePath, effectiveActivePrompts, folder ? { path: source.path, files: folder.files } : undefined);
 
     if (!resolved.ok) {
       checked.push({ stem, relativePath, diagnostics: resolved.diagnostics });
       continue;
     }
 
-    const hash = createHash('sha256').update(content);
+    const refused = [
+      ...await DefaultWorkflows.overrideProblems(relativePath, resolved.definition, config),
+      ...(folder ? await defaultFolderProblems(stem, source.path, folder.files) : []),
+    ];
 
-    for (const source of resolved.sources) {
-      hash.update('\0').update(source.path).update('\0').update(source.content);
+    if (refused.length > 0) {
+      checked.push({ stem, relativePath, diagnostics: refused });
+      continue;
     }
 
-    const sources = [{ path: relativePath, content }, ...resolved.sources];
+    // A folder that inherits teamai's WORKFLOW.yaml runs teamai's steps, which the team has no file of its own to change.
+    const inheritsSteps = merged?.files.some((file) => file.path === WORKFLOW_MARKER && file.layer === 'teamai') === true;
+
+    if (!inheritsSteps) for (const warning of DefaultWorkflows.callerWarnings(relativePath, resolved.definition)) log.warn(`[workflows] ${warning}`);
+
+    for (const step of confinedFolderReaders(resolved.definition)) {
+      log.warn(`[workflows] ${relativePath}: step ${step} is confined and may not be able to read $TEAMAI_WORKFLOW_DIR`);
+    }
+
+    const hash = createHash('sha256').update(content);
+
+    for (const prompt of resolved.sources) {
+      hash.update('\0').update(prompt.path).update('\0').update(prompt.content);
+    }
+
+    // Only the team's own files are in its commit; the ones a default gave are pinned by the teamai version that gave them.
+    const teamFiles = merged ? merged.files.filter((file) => file.layer === 'team') : folder?.files;
+
+    const sources = teamFiles
+      ? teamFiles.map((file) => ({ path: `${source.path}${file.path}`, content: file.content, readsCrlfAsLf: true }))
+      : [{ path: relativePath, content }, ...resolved.sources];
+
     const revision = await (reachable ??= remotelyReachableRevision(knowledgeRoot));
 
     const teamRevision = await revisionHoldsSources(knowledgeRoot, revision, sources)
@@ -475,10 +524,16 @@ export async function syncWorkflowDefinitions(
       : undefined;
 
     const candidate: Candidate = {
-      stem, relativePath, content, definition: resolved.definition, sourceHash: hash.digest('hex'), promptFileLocations: parsed.promptFileLocations,
+      stem, relativePath, content, definition: resolved.definition, sourceHash: folder ? WorkflowFolder.hash(folder.files) : hash.digest('hex'), promptFileLocations: parsed.promptFileLocations,
     };
 
     if (teamRevision) candidate.teamRevision = teamRevision;
+
+    if (folder) candidate.files = folder.files;
+
+    const inherited = merged ? InheritedFolders.inheritanceOf(merged, getCurrentVersion()) : null;
+
+    if (inherited) candidate.inherited = inherited;
     checked.push(candidate);
   }
 
@@ -495,7 +550,7 @@ export async function syncWorkflowDefinitions(
     }
   }
 
-  const settle = checkReferences(checked, kept, await declaredRoleIds(knowledgeRoot));
+  const settle = checkReferences(checked, kept, await declaredRoleIds(knowledgeRoot), shipped);
 
   const conflicted = new Set<string>();
 
@@ -518,10 +573,12 @@ export async function syncWorkflowDefinitions(
       if (conflict) {
         conflicted.add(stem);
 
-        if (!options.dryRun) await writeJsonAtomic(cachePath(config, stem), { conflict: conflict.message });
+        const entry: NamespaceConflict = duplicates.has(stem) ? { conflict: conflict.message, reason: 'duplicate' } : { conflict: conflict.message };
+
+        if (!options.dryRun) await writeJsonAtomic(cachePath(config, stem), entry);
       }
 
-      log.warn(DefaultWorkflows.named(stem) && !conflict
+      log.warn(shipped.has(stem) && !conflict
         ? `[workflows] ${relativePath} has no runnable version, so teamai's default ${stem} stays in effect`
         : `[workflows] ${relativePath} has no runnable version`);
     }
@@ -547,11 +604,15 @@ export async function syncWorkflowDefinitions(
     // Equal bytes are still stored at the earlier entry's revision; the loop that filled `kept` dropped it if origin no longer reaches it.
     const teamRevision = file.teamRevision ?? (previous?.sourceHash === file.sourceHash ? previous.teamRevision : undefined);
 
-    if (options.dryRun || (previous?.sourceHash === file.sourceHash && previous.teamRevision === teamRevision)) continue;
+    if (options.dryRun || (previous?.sourceHash === file.sourceHash && previous.teamRevision === teamRevision && previous.inherited?.teamaiVersion === file.inherited?.teamaiVersion)) continue;
 
-    const pinned: Pick<CachedWorkflow, 'teamRevision'> = {};
+    const pinned: Pick<CachedWorkflow, 'teamRevision' | 'files' | 'inherited'> = {};
 
     if (teamRevision) pinned.teamRevision = teamRevision;
+
+    if (file.files) pinned.files = file.files;
+
+    if (file.inherited) pinned.inherited = file.inherited;
 
     await writeJsonAtomic(cachePath(config, file.definition.name), {
       relativePath: file.relativePath,
@@ -565,17 +626,11 @@ export async function syncWorkflowDefinitions(
   }
 
   if (!options.dryRun) await dropUnsettled(config, new Set([...result.cached, ...result.kept, ...conflicted]));
-  const valid = new Set(scorers.cached);
+  result.settled = checked.flatMap((file) => {
+    const { definition } = settle(file.stem);
 
-  for (const file of checked) {
-    const definition = settle(file.stem).definition;
-
-    for (const { step, scorer } of definition ? scorersListedBy(definition) : []) {
-      if (!valid.has(scorer)) result.unknownScorers.push({ kind: 'step', file: file.relativePath, step, scorer });
-    }
-  }
-
-  for (const unknown of result.unknownScorers) log.warn(`[workflows] ${formatUnknownScorer(unknown)}`);
+    return definition ? [{ relativePath: file.relativePath, definition }] : [];
+  });
 
   const versions = checked.flatMap((file): AliasSource[] => {
     const { definition, revision } = settle(file.stem);
@@ -607,21 +662,23 @@ export async function syncWorkflowDefinitions(
   const runnable = (name: string): WorkflowDefinition | null => {
     const team = settledTeam(name);
 
-    return team === undefined ? DefaultWorkflows.named(name)?.definition ?? null : team;
+    return team === undefined ? shipped.get(name)?.definition ?? null : team;
   };
 
-  for (const shipped of DefaultWorkflows.all()) {
-    if (settledTeam(shipped.definition.name) !== undefined || shipped.content === undefined) continue;
-    const parsed = parseWorkflow(shipped.relativePath, shipped.content, { runnable, cycle: () => undefined });
+  for (const entry of shipped.values()) {
+    if (settledTeam(entry.definition.name) !== undefined || entry.content === undefined) continue;
+    const parsed = parseWorkflow(entry.relativePath, entry.content, { runnable, cycle: () => undefined });
 
-    const retypedBy = workflowsRunBy(shipped.definition).flatMap((run) => {
+    const retypedBy = workflowsRunBy(entry.definition).flatMap((run) => {
       const child = runnable(run.workflow);
 
-      return child ? retypedInputs(shipped.definition, run, child) : [];
+      return child ? retypedInputs({ defaults: shipped, parent: entry.definition, run, child }) : [];
     });
 
     for (const reason of [...(parsed.ok ? [] : parsed.diagnostics.map(({ message }) => message)), ...retypedBy]) {
-      log.warn(`[workflows] teamai's default ${shipped.definition.name} cannot start: ${reason}`);
+      const message = `teamai's default ${entry.definition.name} cannot start: ${reason}`;
+      result.brokenDefaults.push({ name: entry.definition.name, message });
+      log.warn(`[workflows] ${message}`);
     }
   }
 
@@ -685,6 +742,20 @@ export function workflowsRunBy(definition: { steps: WorkflowStep[] }, prefix = '
   });
 }
 
+/**
+ * The path of each step confined to a directory whose prompt names TEAMAI_WORKFLOW_DIR, such as `group.judge`: a
+ * confined launch reads only that directory, so the folder may be out of its reach.
+ */
+function confinedFolderReaders(definition: { steps: WorkflowStep[] }, prefix = ''): string[] {
+  return definition.steps.flatMap((step) => {
+    const child = stepWorkflow(step);
+
+    if (child?.kind === 'inline') return confinedFolderReaders(child.workflow, `${prefix}${step.id}.`);
+
+    return confinedOf(step) !== undefined && step.prompt?.includes(WORKFLOW_DIR_ENV) ? [`${prefix}${step.id}`] : [];
+  });
+}
+
 /** A step that runs a workflow file by name: the step's path, the workflow's name, and the inputs the step passes it. */
 export interface WorkflowRun {
   step: string;
@@ -692,9 +763,17 @@ export interface WorkflowRun {
   with?: WorkflowStep['with'];
 }
 
+/** The folder a workflow is written as: its files, and their sourceHash. */
+export interface PinnedFolder {
+  sourceHash: string;
+  files: WorkflowFolderFile[];
+}
+
 /** The workflows a cached workflow runs, by name, and one hash over its sources and theirs. */
 export interface WorkflowTree {
   workflows: Record<string, WorkflowDefinition>;
+  /** The folder each of `workflows` written as one is, by the same name. */
+  folders: Record<string, PinnedFolder>;
   sourceHash: string;
   /** The team commit that stores every one of those sources, when one does. */
   teamRevision?: string;
@@ -704,14 +783,14 @@ type TreeFailure = { code: 'workflow_recursion' | 'workflow_not_found' | 'invali
 
 /**
  * Why step `step` of workflow `parent` cannot start `child` with the inputs its `with` names, or undefined when they
- * fit. Every declared input is required, so the names alone tell, before any value renders: a run that would fail
+ * fit. Every declared input without a default is required, so the names alone tell, before any value renders: a run that would fail
  * there, after the steps before it already ran, never starts.
  */
 function withMismatch(parent: string, { step, with: passed }: Pick<WorkflowRun, 'step' | 'with'>, child: WorkflowDefinition): TreeFailure | undefined {
   const names = Object.keys(passed ?? {});
   const declared = Object.keys(child.inputs ?? {});
   const extra = names.filter((name) => !declared.includes(name));
-  const missing = declared.filter((name) => !names.includes(name));
+  const missing = declared.filter((name) => !names.includes(name) && !Object.hasOwn(child.defaults?.inputs ?? {}, name));
 
   const message = extra.length > 0
     ? `Workflow "${parent}" step "${step}" passes ${extra.join(', ')} to workflow "${child.name}", which does not declare them. Make the two agree, then pull again.`
@@ -762,10 +841,16 @@ function sameType(left: OutputSchema, right: OutputSchema): boolean {
  * for teamai's own definition of that workflow, so a value of the default's type would fail `child` at the step,
  * after the steps before it ran. Team workflows are matched by input name only.
  */
-function retypedInputs(parent: WorkflowDefinition, { step, workflow, with: passed }: WorkflowRun, child: WorkflowDefinition): string[] {
-  const shipped = DefaultWorkflows.named(workflow)?.definition;
+function retypedInputs({ defaults, parent, run, child }: {
+  readonly defaults: ReadonlyMap<string, CachedWorkflow>;
+  readonly parent: WorkflowDefinition;
+  readonly run: WorkflowRun;
+  readonly child: WorkflowDefinition;
+}): string[] {
+  const { step, workflow, with: passed } = run;
+  const shipped = defaults.get(workflow)?.definition;
 
-  if (DefaultWorkflows.named(parent.name)?.definition !== parent || !shipped || shipped === child) return [];
+  if (defaults.get(parent.name)?.definition !== parent || !shipped || shipped === child) return [];
 
   return Object.keys(passed ?? {})
     .filter((input) => {
@@ -783,11 +868,13 @@ export async function loadWorkflowTree(
   cached: CachedWorkflow,
 ): Promise<WorkflowTree | { failed: TreeFailure }> {
   const workflows: Record<string, WorkflowDefinition> = {};
+  const folders: Record<string, PinnedFolder> = {};
   const hashes: Array<[string, string]> = [];
   const revisions: Array<string | undefined> = [cached.teamRevision];
+  const shipped = await shippedWorkflows();
 
   const retyped = (parent: WorkflowDefinition, run: WorkflowRun, child: WorkflowDefinition): TreeFailure | undefined => {
-    const [reason] = retypedInputs(parent, run, child);
+    const [reason] = retypedInputs({ defaults: shipped, parent, run, child });
 
     return reason === undefined ? undefined : { code: 'invalid_inputs', message: `Workflow "${parent.name}" ${reason}. Make the two agree, then pull again.` };
   };
@@ -814,13 +901,15 @@ export async function loadWorkflowTree(
       const child = await loadCachedWorkflow(config, workflow);
 
       if (!child) {
-        return { code: 'workflow_not_found', message: `Workflow "${definition.name}" step "${step}" runs workflow "${workflow}", which has no runnable version. Check workflows/${workflow}.yaml and pull again.` };
+        return { code: 'workflow_not_found', message: `Workflow "${definition.name}" step "${step}" runs workflow "${workflow}", which has no runnable version. Check workflows/${workflow}.yaml, or workflows/${workflow}/WORKFLOW.yaml for a folder, and pull again.` };
       }
 
       const unfit = withMismatch(definition.name, run, child.definition) ?? retyped(definition, run, child.definition);
 
       if (unfit) return unfit;
       workflows[workflow] = child.definition;
+
+      if (child.files) folders[workflow] = { sourceHash: child.sourceHash, files: child.files };
       hashes.push([workflow, child.sourceHash]);
       revisions.push(child.teamRevision);
       const failed = await visit(child.definition, [...through, workflow]);
@@ -839,14 +928,14 @@ export async function loadWorkflowTree(
     ? cached.teamRevision
     : undefined;
 
-  if (hashes.length === 0) return treeWithRevision({ workflows, sourceHash: cached.sourceHash }, teamRevision);
+  if (hashes.length === 0) return treeWithRevision({ workflows, folders, sourceHash: cached.sourceHash }, teamRevision);
   const hash = createHash('sha256').update(cached.sourceHash);
 
   for (const [name, sourceHash] of hashes.sort(([left], [right]) => left.localeCompare(right))) {
     hash.update('\0').update(name).update('\0').update(sourceHash);
   }
 
-  return treeWithRevision({ workflows, sourceHash: hash.digest('hex') }, teamRevision);
+  return treeWithRevision({ workflows, folders, sourceHash: hash.digest('hex') }, teamRevision);
 }
 
 /** `tree`, with `teamRevision` when every workflow in it is from that team commit. */
@@ -856,11 +945,20 @@ function treeWithRevision(tree: WorkflowTree, teamRevision: string | undefined):
   return tree;
 }
 
-/** A workflow, every workflow it runs, and one hash over all of their sources. */
+/** A workflow, every workflow it runs, the folders of those written as one, and one hash over all of their sources. */
 export interface WorkflowBundle {
   definition: WorkflowDefinition;
   workflows: Record<string, WorkflowDefinition>;
+  /** The folder `definition` is written as. */
+  folder?: PinnedFolder;
+  /** The folder each of `workflows` written as one is, by the same name. */
+  folders: Record<string, PinnedFolder>;
   sourceHash: string;
+}
+
+/** The folder `cached` is written as, or undefined for a single file. */
+export function folderOf(cached: CachedWorkflow): PinnedFolder | undefined {
+  return cached.files ? { sourceHash: cached.sourceHash, files: cached.files } : undefined;
 }
 
 export async function loadWorkflowBundle(config: LocalConfig, name: string): Promise<WorkflowBundle | { failed: string }> {
@@ -870,8 +968,12 @@ export async function loadWorkflowBundle(config: LocalConfig, name: string): Pro
   const tree = await loadWorkflowTree(config, cached);
 
   if ('failed' in tree) return { failed: tree.failed.message };
+  const bundle: WorkflowBundle = { definition: cached.definition, workflows: tree.workflows, folders: tree.folders, sourceHash: tree.sourceHash };
+  const folder = folderOf(cached);
 
-  return { definition: cached.definition, workflows: tree.workflows, sourceHash: tree.sourceHash };
+  if (folder) bundle.folder = folder;
+
+  return bundle;
 }
 
 /**
@@ -888,6 +990,36 @@ export async function loadWorkflowBundleAt(config: LocalConfig, name: string, re
 }
 
 /**
+ * Where team commit `revision` is, for a member about to read workflows at it, from `checkout`, the repository that
+ * holds the team's files (the business repository in self mode): `member` when the member would run it itself, as
+ * `checkout`'s HEAD or the team's default branch on origin holds it; `elsewhere` when only another ref has it, such as a
+ * side branch or teamai-reports, whose commits come from whoever can push there; `missing` when `checkout` lacks it
+ * even after fetching origin, with `fetchError`, the fetch's own error, when the fetch failed.
+ */
+export type TeamCommitReach =
+  | { kind: 'member' }
+  | { kind: 'elsewhere'; checkout: string; selfMode: boolean }
+  | { kind: 'missing'; checkout: string; fetchError: string | undefined };
+
+export async function teamCommitReach(config: LocalConfig, revision: string): Promise<TeamCommitReach> {
+  const selfMode = isSelfMode(config);
+  const checkout = selfMode ? getBusinessRoot(config) : config.repo.localPath;
+  const present = async (): Promise<boolean> => saidYes(gitAnswer(await gitAt(checkout, ['cat-file', '-e', `${revision}^{commit}`])), `whether ${checkout} has commit ${revision}`);
+
+  if (!await present()) {
+    const fetched = await gitAt(checkout, ['fetch', '--quiet', 'origin']);
+
+    if (fetched.code !== 0) return { kind: 'missing', checkout, fetchError: failureReason(fetched.stderr) || `git fetch exited with code ${fetched.code}` };
+
+    if (!await present()) return { kind: 'missing', checkout, fetchError: undefined };
+  }
+
+  const reaches = async (tip: string): Promise<boolean> => saidYes(gitAnswer(await gitAt(checkout, ['merge-base', '--is-ancestor', revision, tip])), `whether ${tip} in ${checkout} holds ${revision}`);
+
+  return await reaches('HEAD') || await reaches(`refs/remotes/origin/${await getDefaultBranch(checkout)}`) ? { kind: 'member' } : { kind: 'elsewhere', checkout, selfMode };
+}
+
+/**
  * Calls `use` with `config` at team commit `revision`. Its team repo is a `--shared` clone at that commit and its data
  * home a directory of its own, both removed once `use` settles. Only a fetch of origin, when the team repo lacks the
  * commit, touches the member's repository. A commit it cannot reach, or an error `use` throws, is `{ failed }`.
@@ -899,15 +1031,19 @@ export async function withTeamRevision<T>(
 ): Promise<T | { failed: string }> {
   const repoRoot = isSelfMode(config) ? getBusinessRoot(config) : config.repo.localPath;
   const git = createGit(repoRoot);
-  const present = (): Promise<boolean> => git.raw(['cat-file', '-e', `${revision}^{commit}`]).then(() => true, () => false);
+  const present = async (): Promise<GitAnswer> => gitAnswer(await gitAt(repoRoot, ['cat-file', '-e', `${revision}^{commit}`]));
+  let found = await present();
 
-  if (!await present()) {
+  if (found.said === 'no') {
     const fetched = await git.fetch(['origin']).then(() => '', (cause: unknown) => (cause instanceof Error ? cause.message.trim() : String(cause)));
+    found = await present();
 
-    if (!await present()) {
+    if (found.said === 'no') {
       return { failed: `the team repo at ${repoRoot} does not have it, even after fetching origin${fetched ? ` (${fetched})` : ''}` };
     }
   }
+
+  if (found.said === 'nothing') return { failed: unansweredGit(`whether the team repo at ${repoRoot} has it`, found.result).message };
 
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'teamai-revision-'));
 
@@ -962,7 +1098,12 @@ async function declaredRoleIds(knowledgeRoot: string): Promise<ReadonlySet<strin
  * that fits. When every failing version waits, they run each other in a cycle: the revisions on it fall back first, because
  * a kept copy taken out of a cycle only leaves the file that runs it with nothing to run.
  */
-function checkReferences(checked: Checked[], kept: Map<string, CachedWorkflow | null>, roles: ReadonlySet<string> | undefined): (stem: string) => Settled {
+function checkReferences(
+  checked: Checked[],
+  kept: Map<string, CachedWorkflow | null>,
+  roles: ReadonlySet<string> | undefined,
+  shipped: ReadonlyMap<string, CachedWorkflow>,
+): (stem: string) => Settled {
   const candidates = new Map(checked.flatMap((file) => ('definition' in file ? [[file.stem, file] as const] : [])));
 
   // The version each file is at; a file with no version left is not in the map.
@@ -981,7 +1122,7 @@ function checkReferences(checked: Checked[], kept: Map<string, CachedWorkflow | 
   };
 
   // A name no team version is chosen for runs teamai's default of that name, as `loadCachedWorkflow` resolves it.
-  const runs = (workflow: string): WorkflowDefinition | null => own(workflow) ?? DefaultWorkflows.named(workflow)?.definition ?? null;
+  const runs = (workflow: string): WorkflowDefinition | null => own(workflow) ?? shipped.get(workflow)?.definition ?? null;
 
   // Every workflow a file runs at its version, directly or not; the file itself when it runs in a cycle.
   const reach = (stem: string): Set<string> => {
@@ -1035,9 +1176,11 @@ function checkReferences(checked: Checked[], kept: Map<string, CachedWorkflow | 
 
       if (child?.kind === 'inline') promptFiles(child.workflow.steps, [...trail, index]);
 
-      if (step.promptFile === undefined || step.prompt === undefined) return;
+      const text = step.promptFile !== undefined ? step.prompt : step.answerFile !== undefined ? step.answer : undefined;
+
+      if (text === undefined) return;
       const at = version.promptFileLocations[stepField([...trail, index])] ?? { line: 1, column: 1 };
-      diagnostics.push(...promptFileDiagnostics(version.relativePath, version.definition, [...trail, index], step.prompt, at, files));
+      diagnostics.push(...promptFileDiagnostics(version.relativePath, version.definition, [...trail, index], text, at, files));
     });
 
     promptFiles(version.definition.steps, []);
@@ -1100,20 +1243,85 @@ function checkReferences(checked: Checked[], kept: Map<string, CachedWorkflow | 
   return (stem) => ({ definition: own(stem), revision: revisionProblems.get(stem) ?? [], kept: keptProblems.get(stem) ?? [] });
 }
 
-/** Resolves every `prompt_file`, including those inside inline workflows. */
+/**
+ * Resolves every `prompt_file` and `answer_file`, including those inside inline workflows, into the step's `prompt` or
+ * `answer`: in a workflow folder, the folder's own file of that path; else a file under `prompts/`, looked up in the
+ * active namespaces first. `sources` are the files under `prompts/` it read, which a folder's sourceHash already covers.
+ */
 async function resolvePromptFiles(
   config: LocalConfig,
   definition: WorkflowDefinition,
   locations: Record<string, { line: number; column: number }>,
   workflowFile: string,
-  activePromptsNamespaces: readonly string[] | null = null,
+  activePromptsNamespaces: readonly string[] | null,
+  folder: { path: string; files: readonly WorkflowFolderFile[] } | undefined,
 ): Promise<
   | { ok: true; definition: WorkflowDefinition; sources: Array<{ path: string; content: string }> }
   | { ok: false; diagnostics: WorkflowDiagnostic[] }
 > {
+  if (folder) {
+    const read = resolveFolderFiles(workflowFile, definition, locations, folder);
+
+    return read.ok ? { ...read, sources: [] } : read;
+  }
+
   const root = path.resolve(config.repo.localPath);
   const diagnostics: WorkflowDiagnostic[] = [];
   const sources: Array<{ path: string; content: string }> = [];
+
+  /** The text of `written`, under prompts/ as `step` gives it, or the diagnostic that says why it has none. */
+  const promptsText = async (key: 'prompt_file' | 'answer_file', written: string, at: Omit<WorkflowDiagnostic, 'message'>): Promise<{ path: string; content: string } | WorkflowDiagnostic> => {
+    let promptPath = written;
+    const promptRelative = promptPath.replace(/^[\\/]/, '');
+
+    if (promptRelative.startsWith('prompts/') && activePromptsNamespaces && activePromptsNamespaces.length > 0) {
+      const leaf = promptRelative.slice('prompts/'.length);
+      // Namespace lookup works for any leaf depth — a nested path like
+      // prompts/topic/note.md resolves to prompts/<ns>/topic/note.md
+      // just as a flat prompts/note.md resolves to prompts/<ns>/note.md.
+      //
+      // A leaf whose first segment is already an active namespace is explicit
+      // and resolved as written: prepending another namespace would look up
+      // prompts/<other>/ops/note.md and load that file instead.
+      const lead = leaf.split('/')[0];
+      const alreadyNamespaced = lead !== undefined && activePromptsNamespaces.includes(lead);
+
+      const found = alreadyNamespaced ? [] : (await Promise.all(
+        activePromptsNamespaces.map(async (ns) => {
+          const candidate = path.join(root, 'prompts', ns, ...leaf.split('/'));
+
+          return (await pathExists(candidate)) ? `prompts/${ns}/${leaf}` : null;
+        }),
+      )).filter((p): p is string => p !== null);
+
+      if (found.length === 1) {
+        promptPath = found[0];
+      } else if (found.length > 1) {
+        return {
+          ...at,
+          code: 'prompt_namespace_conflict',
+          message: `${key} "${written}" is ambiguous between active namespaces (${found.join(', ')}); fix the conflict or specify the prompt path explicitly`,
+        };
+      }
+    }
+
+    const target = path.resolve(root, promptPath);
+
+    try {
+      assertWithinRoot(path.join(root, 'prompts'), target);
+      const stat = await fs.lstat(target);
+
+      if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('not a regular file');
+      assertSafePath(target, [root]);
+      const prompt = await readRegularFile(target, 'utf8').catch(() => null);
+
+      if (prompt === null) throw new Error('unreadable');
+
+      return { path: promptPath, content: prompt };
+    } catch {
+      return { ...at, message: `${key} "${written}" must be a readable, non-symlink file under prompts/` };
+    }
+  };
 
   const resolveSteps = async (given: WorkflowStep[], trail: number[]): Promise<WorkflowStep[]> => {
     const steps = [...given];
@@ -1127,74 +1335,22 @@ async function resolvePromptFiles(
         continue;
       }
 
-      if (!step.promptFile) continue;
+      const written = step.promptFile ?? step.answerFile;
 
-      let promptPath = step.promptFile;
+      if (written === undefined) continue;
+      const key = step.promptFile !== undefined ? 'prompt_file' : 'answer_file';
       const location = locations[field] ?? { line: 1, column: 1 };
+      const at = { file: workflowFile, line: location.line, column: location.column, field: `${field}.${key}` };
+      const read = await promptsText(key, written, at);
 
-      const promptRelative = promptPath.replace(/^[\\/]/, '');
-
-      if (promptRelative.startsWith('prompts/') && activePromptsNamespaces && activePromptsNamespaces.length > 0) {
-        const leaf = promptRelative.slice('prompts/'.length);
-        // Namespace lookup works for any leaf depth — a nested path like
-        // prompts/topic/note.md resolves to prompts/<ns>/topic/note.md
-        // just as a flat prompts/note.md resolves to prompts/<ns>/note.md.
-        //
-        // A leaf whose first segment is already an active namespace is explicit
-        // and resolved as written: prepending another namespace would look up
-        // prompts/<other>/ops/note.md and load that file instead.
-        const lead = leaf.split('/')[0];
-        const alreadyNamespaced = lead !== undefined && activePromptsNamespaces.includes(lead);
-
-        const found = alreadyNamespaced ? [] : (await Promise.all(
-          activePromptsNamespaces.map(async (ns) => {
-            const candidate = path.join(root, 'prompts', ns, ...leaf.split('/'));
-
-            return (await pathExists(candidate)) ? `prompts/${ns}/${leaf}` : null;
-          }),
-        )).filter((p): p is string => p !== null);
-
-        if (found.length === 1) {
-          promptPath = found[0];
-        } else if (found.length > 1) {
-          diagnostics.push({
-            file: workflowFile,
-            line: location.line,
-            column: location.column,
-            field: `${field}.prompt_file`,
-            code: 'prompt_namespace_conflict',
-            message: `prompt_file "${step.promptFile}" is ambiguous between active namespaces (${found.join(', ')}); fix the conflict or specify the prompt path explicitly`,
-          });
-          continue;
-        }
-      }
-
-      const target = path.resolve(root, promptPath);
-      let prompt: string | null = null;
-
-      try {
-        assertWithinRoot(path.join(root, 'prompts'), target);
-        const stat = await fs.lstat(target);
-
-        if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('not a regular file');
-        assertSafePath(target, [root]);
-        prompt = await readFileSafe(target);
-
-        if (prompt === null) throw new Error('unreadable');
-      } catch {
-        diagnostics.push({
-          file: workflowFile,
-          line: location.line,
-          column: location.column,
-          field: `${field}.prompt_file`,
-          message: `prompt_file "${step.promptFile}" must be a readable, non-symlink file under prompts/`,
-        });
+      if ('message' in read) {
+        diagnostics.push(read);
         continue;
       }
 
-      diagnostics.push(...promptFileDiagnostics(workflowFile, definition, [...trail, index], prompt, location));
-      sources.push({ path: promptPath, content: prompt });
-      steps[index] = { ...step, prompt };
+      sources.push(read);
+      diagnostics.push(...promptFileDiagnostics(workflowFile, definition, [...trail, index], read.content, location));
+      steps[index] = key === 'prompt_file' ? { ...step, prompt: read.content } : { ...step, answer: read.content };
     }
 
     return steps;

@@ -2,7 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { getUserHome } from '../utils/home.js';
+import { getUserHome } from '@teamai/shared/home';
 import { getTeamaiHome, getDataHome, getEnvBackupPath, resolveBaseDir, type LocalConfig } from '../types.js';
 
 const originalHome = process.env.HOME;
@@ -52,7 +52,7 @@ describe('getUserHome', () => {
     delete process.env.HOME;
     process.env.USERPROFILE = 'C:\\Users\\alice';
 
-    const { getTeamaiHomeDir, getUserConfigPath, getUserStatePath } = await import('../types.js');
+    const { getMachineDashboardDir, getSessionStateDir, getTeamaiHomeDir, getUserConfigPath, getUserStatePath } = await import('../types.js');
 
     expect(getTeamaiHomeDir()).toBe(path.join('C:\\Users\\alice', '.teamai'));
     expect(getUserConfigPath()).toBe(
@@ -61,6 +61,8 @@ describe('getUserHome', () => {
     expect(getUserStatePath()).toBe(
       path.join('C:\\Users\\alice', '.teamai', 'state.json'),
     );
+    expect(getMachineDashboardDir()).toBe(path.join('C:\\Users\\alice', '.teamai', 'dashboard'));
+    expect(getSessionStateDir()).toBe(path.join('C:\\Users\\alice', '.teamai', 'sessions'));
   });
 
   it('falls back to os.homedir when neither environment variable is available', () => {
@@ -129,10 +131,10 @@ describe('getDataHome (machine-data home resolver)', () => {
     process.env.HOME = '/home/alice';
     const cfg = makeConfig({
       scope: 'project',
-      projectRoot: '/work/self-repo',
-      repo: { localPath: '/work/self-repo/.teamai', remote: '', kind: 'self' },
+      projectRoot: '/work/self-mode-repo',
+      repo: { localPath: '/work/self-mode-repo/.teamai', remote: '', kind: 'self' },
     });
-    expect(getDataHome(cfg)).toBe(path.join('/work/self-repo', '.teamai'));
+    expect(getDataHome(cfg)).toBe(path.join('/work/self-mode-repo', '.teamai'));
   });
 
   it('co-locates the env backup with the data home (git + self)', () => {
@@ -146,8 +148,8 @@ describe('getDataHome (machine-data home resolver)', () => {
 
     const self = makeConfig({
       scope: 'project',
-      projectRoot: '/work/self-repo',
-      repo: { localPath: '/work/self-repo/.teamai', remote: '', kind: 'self' },
+      projectRoot: '/work/self-mode-repo',
+      repo: { localPath: '/work/self-mode-repo/.teamai', remote: '', kind: 'self' },
     });
     expect(path.dirname(getEnvBackupPath(self))).toBe(getDataHome(self));
     expect(getEnvBackupPath(self)).toBe(path.join(getDataHome(self), 'env.local'));

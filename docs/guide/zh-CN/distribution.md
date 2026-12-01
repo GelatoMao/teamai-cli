@@ -10,13 +10,13 @@
 
 ### 项目 checkout
 
-同一仓库的 linked worktree 共用项目的 TeamAI 配置和数据，但每个 checkout 都会在自己的工具目录中接收资源。`init` 和 `pull` 会安装 Git checkout hooks，在新 worktree 中为已启用的工具创建根目录并拉取资源，然后 checkout 命令才会返回。有些 agent 工具创建 worktree 时不跑 Git hooks，比如 Claude Code 的 `EnterWorktree` 和 Codex CLI。这样的 worktree 会在其中第一次开会话或第一次用工具时，在后台按同样方式准备好。
+同一仓库的 linked worktree 共用项目的 TeamAI 配置和数据，但每个 checkout 都会在自己的工具目录中接收 Agent 资源。`init` 和 `pull` 会安装 Git checkout hooks，在新 worktree 中为已启用的工具创建根目录并拉取资源，然后 checkout 命令才会返回。有些 agent 工具创建 worktree 时不跑 Git hooks，比如 Claude Code 的 `EnterWorktree` 和 Codex CLI。这样的 worktree 会在其中第一次开会话或第一次用工具时，在后台按同样方式准备好。
 
 在 superproject worktree 中创建的子模块克隆会继承原始子模块的 TeamAI 配置和数据分区。首次 pull 会根据原始配置为克隆创建工具根目录、将资源投递到这些目录，并安装由该克隆拥有的 hooks。每个 checkout 分别记录 hook 所有权；完整卸载会移除所有 checkout 所记录的 hooks。定向卸载行为见[卸载](./faq.md#卸载)。
 
 ### 独立的 teamai 仓库
 
-团队资产在单独的仓库里。当前项目只是指向它。
+团队资源在单独的仓库里。当前项目只是指向它。
 
 只进当前项目：
 
@@ -52,13 +52,15 @@ teamai pull --team-ref main  # 用团队的默认分支名解除固定
 
 固定信息保存在该 workspace 的本地配置中，对其所有 checkout 和 hook pull 生效。分支会跟随新提交；标签和提交保持固定。提交必须能从远程分支到达。`pull` 和 `status` 会显示固定状态。
 
+固定版本只作用于 workspace：仅安装 user scope 时不能固定，也不能同时固定两个 scope。如果 workspace 继承 user scope，或 user scope 指向同一个团队仓库，TeamAI 也会拒绝固定，因为多个 workspace 共用 user scope 的团队仓库副本。要验证分支在 workspace scope 的下发，请用独立的 workspace 安装，不继承 user scope，也不要同时安装指向同一团队仓库的 user scope。这样只能验证 workspace 下发，不能验证两个 scope 叠加后的行为。
+
 切换版本时，新版本没有的 skill、rule 和 agent 的未修改副本会被移除。修改过的副本会保留，解除固定时会指出哪些修改会被 `push` 发到默认分支。固定期间 `push` 不发送任何内容，`source add`、`source remove` 和写入团队 wiki 的 `import` 会拒绝执行；pull 仍上报用量和 learnings。固定版本的 pull 失败或交付不完整时退出码为 1。`--team-ref` 不能与 `--dry-run` 同用。
 
-此功能要求 workspace 安装，不继承 user scope，且同一团队未在 user scope 安装。不支持 HTTP 或单仓库模式。其他 workspace 保持各自的版本。
+此功能要求 workspace 安装，不继承 user scope，且同一团队未在 user scope 安装。不支持 HTTP 或 self 模式。其他 workspace 保持各自的版本。
 
 ### 不独立
 
-业务仓库自己就是团队仓库。资产写在这个仓库的 `.teamai/` 里。
+业务仓库自己就是团队仓库。资源写在这个仓库的 `.teamai/` 里。
 
 ```bash
 cd /path/to/my-workspace
@@ -103,6 +105,14 @@ sharing:
 
 `teamai push` 发送所有分布式资源类型——skills、rules、agents、docs、env、hooks、mcp、models、claudemd、learnings、wiki、workflows、prompts、scorers、benchmarks——并按 `--project` 和 `--role` 做命名空间放置。
 
+### 共享指令：`claudemd/` 或 `agentsmd/`
+
+共享指令放在团队仓库的 `claudemd/` 里。约定用 `AGENTS.md` 的团队可以把这个目录命名为 `agentsmd/`——Claude Code 原生读取 `AGENTS.md`，而目录名本身不带别的含义：两种名字下，命名空间布局、按工具投递和文件格式完全一致。
+
+- 两种目录都可以，现有 `claudemd/` 仓库照常工作，不需要迁移。
+- 共享指令文件在它该在的目录里编写、从那里推送，所以团队仓库还只有 `claudemd/` 时也能推入一个 `agentsmd/` 文件。
+- 仓库里**同时有**两个目录时，两个目录的文件都会被收集；同名文件只投递一次，`agentsmd/` 那份优先。名字不同的文件都会投递，各用自己的名字。`teamai doctor` 会说明投递的是哪一份、哪一份没有投递。
+
 ### Git 权限
 
 同事能推分支、能开 pull request。主干保持保护。
@@ -144,7 +154,7 @@ scripts:
 - `preInit` 在 `teamai init` 里跑，本地配置已保存、hook 还没装。它可以读终端。init 会一直等，没有超时。非交互 init（没有终端、设置了 `CI` 或 `TEAMAI_NONINTERACTIVE`）会跳过。之后在终端里执行 `teamai script run preInit`。
 - `postInit` 在 hook 装好之后跑。init 等它结束，再同步一次 MCP，这样脚本里填的值会生效。跳过规则和 `preInit` 一样。`teamai script run postInit` 会再跑一次并同步 MCP。
 - `prePull` 在一次完整 pull 的开头、该 scope 同步之前跑。它不能读终端。pull 最多等 90 秒，超时后让它继续在后台跑。inline pull 不跑它。
-- `postPull` 在完整 pull 结束之后跑。会话启动最多等 90 秒，超时后留在后台。交互式 `teamai pull` 不等。inline pull 不跑。失败记在 `~/.teamai/debug.log`。
+- `postPull` 在完整 pull 结束之后跑。会话启动最多等 90 秒，超时后留在后台。交互式 `teamai pull` 把输出直接打到终端，等待上限同样是 90 秒。inline pull 不跑。失败记在 `~/.teamai/debug.log`。
 - `postDeploy` 对每个新建的 linked worktree 或 submodule checkout 只跑一次，在它第一次交付做完后跑。Git hook 在那条 git 命令返回前跑它；hook 连不上团队仓库时，由它之后的后台 pull 跑。agent 工具不经 Git hooks 创建的 worktree，或在设置 TeamAI 之前就有的 worktree，由工具在那里的第一次会话或工具调用在后台跑。这条路径不会跑 `teamai init`。pull 最多等 15 秒。用 `teamai script run postDeploy` 再跑。脚本应当可以重复执行，并且保留已经存在的个人文件。
 
 ## 角色和项目
@@ -153,9 +163,9 @@ scripts:
 
 项目是正在做的服务。在当前目录设成这个项目后，会再收到项目上声明的资源。
 
-`knowledge` 包含 rules 和共享指令（`claudemd/`）。项目还可以单独声明 learnings、env、hooks、mcp、models、docs、wiki。
+`knowledge` 包含 rules 和共享指令（`claudemd/`，团队用这个名字时也可以是 `agentsmd/`）。项目还可以单独声明 learnings、env、hooks、mcp、models、docs、wiki。
 
-基准测试套件按 `resources.benchmarks` 分发。`benchmarks/<suite>/` 发给所有人。某个角色或项目列出 `<ns>` 后，`benchmarks/<ns>/<suite>/` 只发给激活了 `<ns>` 的成员，`benchmarks/<ns>/` 下放套件，不能直接放 `suite.yaml`。
+基准测试套件按 `resources.benchmarks` 分发。`benchmarks/<suite>/` 发给所有人。某个角色或项目列出 `<ns>` 后，`benchmarks/<ns>/<suite>/` 只发给激活了 `<ns>` 的成员，`benchmarks/<ns>/` 下放套件，不能直接放 `SUITE.yaml`。
 
 ```yaml
 # manifest/roles.yaml
@@ -245,7 +255,20 @@ teamai roles list --json
 
 ## 把技能限定给部分成员
 
-Namespace 只对设置了角色的成员过滤：`primaryRole` 未设置的成员会同步全部技能，因此只有 `manifest/roles.yaml` 并不限定任何人。有了 `manifest/members.yaml` 这个缺口就被补上——未列出的成员只接收共享资源。`teamai init` 会让新成员选择角色；manifest 之前入队的成员需要执行一次 `teamai roles set <role-id>`。之后的 pull 会收回新 namespace 之外、由 teamai 下发的副本（本地改过的保留）。
+默认情况下，Namespace 只对设置了角色的成员过滤：`primaryRole` 未设置的成员会同步全部技能，因此只有 `manifest/roles.yaml` 并不限定任何人。有了 `manifest/members.yaml` 这个缺口就被补上——未列出的成员只接收共享资源。`teamai init` 会让新成员选择角色；manifest 之前入队的成员需要执行一次 `teamai roles set <role-id>`。之后的 pull 会收回新 namespace 之外、由 teamai 下发的副本（本地改过的保留）。
+
+如需成员自行选择角色，同时要求指定技能命名空间必须有角色才能分发，在团队配置中设置：
+
+```yaml
+# teamai.yaml
+sharing:
+  skills:
+    roleRequiredNamespaces: [bus_common, ebao, health]
+```
+
+列出的命名空间只有在有效角色的 `resources.skills` 中声明后才会分发。没有角色时，pull 跳过这些命名空间并提示执行 `teamai roles list`、`teamai roles set developer`，然后 `teamai pull`。角色必须已在 `manifest/roles.yaml` 中定义；teamai 不会替成员选择角色。团队分配的角色仍遵循 `manifest/members.yaml`。工作流副本使用其步骤角色。
+
+标签和项目选择同样受此条件约束。工作区先按各子目录自身的有效角色筛选，再合并其资源。pull 会移除不再符合条件、且未被修改的 teamai 下发副本，并保留本地改动。省略配置或设置为 `[]` 时保持原有行为；未列出的命名空间和其它资源类型沿用现有规则。名称是 `skills/` 下的单层目录名，不是路径或通配符。团队依赖此配置前，所有成员都必须升级到支持它的 CLI。
 
 要提醒一直没设角色的成员，可以用强制规则让 agent 检查 `teamai roles list` 并催促设置——强制规则成员不可删除：
 
@@ -256,7 +279,30 @@ sharing:
     enforced: [set-your-role]
 ```
 
-标签从不做限定：订阅只会额外拉取匹配标签的技能。限定用 namespace + 角色，标签用于自愿加法。
+标签会额外拉取匹配技能，但不能绕过 `roleRequiredNamespaces`。标签用于允许范围内的自愿加法。
+
+### 让目录只加载单个项目：`namespaceMerge`
+
+默认情况下，成员的角色命名空间与激活的项目命名空间取**并集**：两个维度都做加法，所以同时持有服务 A、B 角色的成员在任何目录都会收到两者。这是刻意为之——两个维度之间没有运行时优先级。
+
+如果团队希望每个服务目录**只加载该服务**的资源，可以改用交集：
+
+```yaml
+# teamai.yaml
+sharing:
+  namespaceMerge: intersect   # 默认 union
+```
+
+`intersect` 下，角色命名空间是成员可见范围的**评审上限**，激活的项目则**限定当前目录**实际投递的内容。被指派了服务 A、B 的成员，在服务 A 目录里执行 `teamai projects set svc-a` 后，只收到两者都声明的命名空间（服务 A，以及 `common` 这类共享命名空间）；服务 B 目录则收到服务 B。成员的整体访问权限不变——此模式只收窄某个目录加载的内容。
+
+某一侧为空的轴会退化到另一侧，因此此模式只收窄**同时**有角色和激活项目的成员：
+
+- **没有角色**的成员保留其项目所选的内容（与 `union` 一致）。
+- **没有激活项目**的目录保留角色所选的内容（与 `union` 一致）。
+- 角色**未列出**的项目命名空间会被丢弃（角色仍是上限）。
+- `learnings` 保持角色+项目的并集，与 `union` 下一致（使 pull 激活与贡献路由一致）。
+
+省略配置（或用 `union`）保持原有加法行为。团队依赖此配置前，所有成员都必须升级到支持它的 CLI。
 
 ### 根目录和命名空间里有同名技能
 
@@ -277,7 +323,7 @@ skills/legacy/code-review/SKILL.md   旧 monorepo 的清单；没有角色列出
 | 角色 `dev` | `skills/dev/release` | 无 | 无 |
 | 角色 `sre` | 无 | `skills/sre/oncall` | 无 |
 
-有角色的成员拿到角色接收的命名空间；根目录技能只能通过[标签](#标签)到达，且活跃命名空间里的同名副本会取代它。没有角色也没有项目的成员拿到全部技能：根目录那份优先，两个命名空间之间名称排序靠前的优先。每台机器拿到的副本都一样，`pull` 会逐条说明跳过了哪一份：
+有角色的成员拿到角色接收的命名空间；根目录技能只能通过[标签](#标签)到达，且活跃命名空间里的同名副本会取代它。未配置 `roleRequiredNamespaces` 时，没有角色也没有项目的成员拿到全部技能：根目录那份优先，两个命名空间之间名称排序靠前的优先。每台机器拿到的副本都一样，`pull` 会逐条说明跳过了哪一份：
 
 ```text
 $ teamai pull

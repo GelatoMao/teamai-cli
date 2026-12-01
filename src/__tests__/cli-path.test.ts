@@ -11,7 +11,9 @@ vi.mock('node:child_process', () => ({
   spawnSync: vi.fn(),
 }));
 
-vi.mock('node:fs', () => ({
+// Partial: the launcher's module graph reads fs as it loads.
+vi.mock('node:fs', async (importOriginal) => ({
+  ...await importOriginal<typeof import('node:fs')>(),
   existsSync: vi.fn(),
 }));
 
@@ -23,7 +25,7 @@ vi.mock('cross-spawn', () => ({
   default: Object.assign(vi.fn(), { sync: vi.fn() }),
 }));
 
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
   log: { info: vi.fn(), success: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), dim: vi.fn() },
   spinner: () => ({
     start: vi.fn().mockReturnThis(),
@@ -34,14 +36,15 @@ vi.mock('../utils/logger.js', () => ({
   }),
 }));
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import crossSpawn from 'cross-spawn';
-import { pickWindowsCommand, resolveCliPath } from '../utils/cli-path.js';
+import { pickWindowsCommand, resolveCliPath, resolvePathCommand } from '@teamai/shared/cli-path';
 import { ghExec, isGhInstalled } from '../providers/github/gh-cli.js';
 import { cnbExec, isCnbInstalled } from '../providers/cnb/cnb-cli.js';
 
 const mockedExecFileSync = execFileSync as Mock;
+const mockedNodeSpawnSync = spawnSync as Mock;
 const mockedExistsSync = existsSync as Mock;
 const mockedCrossSpawnSync = crossSpawn.sync as unknown as Mock;
 
@@ -64,8 +67,26 @@ describe('resolveCliPath', () => {
   it('uses `where` on Windows and returns a launchable path', () => {
     mockedExecFileSync.mockReturnValue(`${GH_EXE}\r\n`);
     expect(resolveCliPath('gh', 'win32')).toBe(GH_EXE);
-    expect(mockedExecFileSync).toHaveBeenCalledWith('where', ['gh'], expect.anything());
+    expect(mockedExecFileSync).toHaveBeenCalledWith('where', ['$PATH:gh'], expect.anything());
   });
+
+  it('searches only PATH on Windows, so a claude.cmd in the working directory is not picked', () => {
+    // `where claude` lists the working directory first; `where $PATH:claude` lists only PATH entries.
+    const installed = 'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd';
+    mockedExecFileSync.mockReturnValue(`${installed}\r\n`);
+    expect(resolveCliPath('claude', 'win32')).toBe(installed);
+    expect(mockedExecFileSync).toHaveBeenCalledTimes(1);
+    expect(mockedExecFileSync).toHaveBeenCalledWith('where', ['$PATH:claude'], expect.anything());
+  });
+
+  it.each(['.:claude', 'C:claude', '$PATH:claude', 'claude*', 'claude?'])(
+    'returns null on Windows without running `where` for the pattern %s',
+    (name) => {
+      mockedExecFileSync.mockReturnValue('C:\\checkout\\claude.cmd\r\n');
+      expect(resolveCliPath(name, 'win32')).toBeNull();
+      expect(mockedExecFileSync).not.toHaveBeenCalled();
+    },
+  );
 
   it('rejects the MSYS path `which` prints on Windows', () => {
     // The exact string the old `execSync('which gh')` handed to spawnSync.
@@ -77,9 +98,19 @@ describe('resolveCliPath', () => {
     expect(pickWindowsCommand(out)).toBe('C:\\npm\\gh.cmd');
   });
 
-  it('prefers a native .exe over a .cmd or .bat of the same name, as PATHEXT does', () => {
-    expect(pickWindowsCommand('C:\\tools\\claude.cmd\r\nC:\\Program Files\\Claude\\claude.exe\r\n')).toBe('C:\\Program Files\\Claude\\claude.exe');
+  it('keeps PATH directory precedence before executable extension precedence', () => {
+    expect(pickWindowsCommand('C:\\tools\\claude.cmd\r\nC:\\Program Files\\Claude\\claude.exe\r\n')).toBe('C:\\tools\\claude.cmd');
+    expect(pickWindowsCommand('C:\\tools\\claude.bat\nC:\\other\\claude.cmd\n')).toBe('C:\\tools\\claude.bat');
+  });
+
+  it('prefers a native .exe over a .cmd or .bat in the same directory', () => {
     expect(pickWindowsCommand('C:\\tools\\claude.bat\nC:\\tools\\claude.exe\n')).toBe('C:\\tools\\claude.exe');
+    expect(pickWindowsCommand('C:\\TOOLS\\claude.cmd\nC:/tools/claude.exe\n')).toBe('C:/tools/claude.exe');
+  });
+
+  it('resolves a first-directory shim ahead of a later native executable', () => {
+    mockedExecFileSync.mockReturnValue('C:\\first\\gh\nC:\\first\\gh.cmd\nC:\\later\\gh.exe\n');
+    expect(resolveCliPath('gh', 'win32')).toBe('C:\\first\\gh.cmd');
   });
 
   it('trims the `where` lines and matches the extension case-insensitively', () => {
@@ -133,6 +164,38 @@ describe('resolveCliPath', () => {
     mockedExistsSync.mockReturnValue(false);
     expect(resolveCliPath('gh', 'linux')).toBeNull();
   });
+});
+
+/**
+ * A command a config file names, such as a team tool instance's, must be the program installed on PATH. On Windows,
+ * `where <name>` searches the current directory first, and the current directory is the project checkout.
+ */
+describe('resolvePathCommand', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockedExistsSync.mockReturnValue(true);
+  });
+
+  it('asks `where` on Windows for the PATH directories alone, so a file in the checkout does not shadow the installed one', () => {
+    mockedExecFileSync.mockReturnValue('C:\\Tools\\acme\\acme-claude.cmd\r\n');
+    expect(resolvePathCommand('acme-claude', 'win32')).toBe('C:\\Tools\\acme\\acme-claude.cmd');
+    expect(mockedExecFileSync).toHaveBeenCalledWith('where', ['$PATH:acme-claude'], expect.anything());
+  });
+
+  it('looks the name up on PATH on POSIX, as resolveCliPath does', () => {
+    mockedExecFileSync.mockReturnValue('/opt/acme/bin/acme-claude\n');
+    expect(resolvePathCommand('acme-claude', 'linux')).toBe('/opt/acme/bin/acme-claude');
+    expect(mockedExecFileSync).toHaveBeenCalledWith('which', ['acme-claude'], expect.anything());
+  });
+
+  it.each(['./acme-claude', 'bin/acme-claude', String.raw`tools\acme-claude`, 'C:acme-claude', '.:acme-claude', '$PATH:acme-claude', 'acme*', 'acme-claude?', 'acme claude'])(
+    'finds nothing for %s, a path or a pattern `where` reads as a place or a wildcard, and runs no lookup',
+    (command) => {
+      expect(resolvePathCommand(command, 'win32')).toBeNull();
+      expect(resolvePathCommand(command, 'linux')).toBeNull();
+      expect(mockedExecFileSync).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('gh-cli launches the resolved executable', () => {
@@ -217,20 +280,45 @@ describe('cnb-cli launches the resolved executable', () => {
     vi.clearAllMocks();
     mockedExistsSync.mockReturnValue(true);
     mockedCrossSpawnSync.mockReturnValue({ status: 0, stdout: '', stderr: '' });
+    // A `.cmd` shim is a batch file, which Windows starts under cmd.exe through
+    // node:child_process.spawnSync instead of cross-spawn (spawnCommandSync), so that launcher needs a result too.
+    mockedNodeSpawnSync.mockReturnValue({ status: 0, stdout: '', stderr: '' });
   });
 
-  it('starts the resolved .cmd shim through cross-spawn', () => {
+  // The shim is npm's only Windows entry point for cnb, and a batch file cannot be spawned: spawnCommandSync hands it
+  // to cmd.exe with its arguments escaped for the shim's own `%*` line. Everywhere else it is an ordinary file and
+  // cross-spawn starts it, which is the path CI (ubuntu/macos) has always exercised.
+  it('starts the resolved .cmd shim through the launcher that can run a batch file', () => {
     mockedExecFileSync.mockReturnValue(`${CNB_SHIM}\r\n`);
     cnbExec(['status']);
-    expect(mockedCrossSpawnSync).toHaveBeenCalledWith(CNB_SHIM, ['status'], expect.anything());
+
+    if (process.platform === 'win32') {
+      expect(mockedNodeSpawnSync).toHaveBeenCalledWith(
+        expect.stringMatching(/cmd\.exe$/i),
+        expect.arrayContaining([expect.stringContaining(CNB_SHIM.split('/').join('\\'))]),
+        expect.objectContaining({ windowsVerbatimArguments: true }),
+      );
+      expect(mockedCrossSpawnSync).not.toHaveBeenCalled();
+    } else {
+      expect(mockedCrossSpawnSync).toHaveBeenCalledWith(CNB_SHIM, ['status'], expect.anything());
+    }
   });
 
-  it('forwards inheritStdio through cross-spawn', () => {
+  it('forwards inheritStdio to the launcher that starts the shim', () => {
     mockedExecFileSync.mockReturnValue(`${CNB_SHIM}\r\n`);
     cnbExec(['login'], { inheritStdio: true });
-    expect(mockedCrossSpawnSync).toHaveBeenCalledWith(
-      CNB_SHIM, ['login'], expect.objectContaining({ stdio: 'inherit' }),
-    );
+
+    if (process.platform === 'win32') {
+      expect(mockedNodeSpawnSync).toHaveBeenCalledWith(
+        expect.stringMatching(/cmd\.exe$/i),
+        expect.any(Array),
+        expect.objectContaining({ stdio: 'inherit', windowsVerbatimArguments: true }),
+      );
+    } else {
+      expect(mockedCrossSpawnSync).toHaveBeenCalledWith(
+        CNB_SHIM, ['login'], expect.objectContaining({ stdio: 'inherit' }),
+      );
+    }
   });
 
   it('returns 127 with an explicit message rather than a bare status 1', () => {

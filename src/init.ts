@@ -1,22 +1,42 @@
 import YAML from 'yaml';
-import { parseYaml } from './utils/yaml.js';
+import { parseYaml } from '@teamai/shared/yaml';
 import { z, type ZodTypeAny } from 'zod';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readWorkspaceChildren } from './workspace-children.js';
 import { readSelfModeMarker } from './bootstrap.js';
-import { hasUserScopeInstall, saveLocalConfig, loadTeamConfig, saveLocalConfigForScope, loadLocalConfigForScope, loadStateForScope, refreshRoleAssignment, saveStateForScope, resolveProjectDataHome } from './config.js';
+import { hasUserScopeInstall, loadMemberSettings, markMemberSettingsWritten, saveLocalConfig, loadTeamConfig, saveLocalConfigForScope, loadLocalConfigForScope, loadStateForScope, refreshRoleAssignment, saveStateForScope, resolveProjectDataHome, teamToolIds } from './config.js';
 import { codexTrustPolicy, deliveredHookFiles, describeUnappliedTeamHooks, hasTeamaiHooks, reconcileHooks, reconcileTeamHooksForConfig, reportCodexTrust, trustCodexForScope } from './hooks.js';
 import { configureGitUser, resolveAnchors, initRepo, isGitRepo, getRemoteUrl, getConfiguredRemoteUrl, remotesMatch, redactGitCredentials, pullRepoFastForward, DetachedTeamRepoError, pushRepoDirectly, autoPushViaMR, gitBlockTimeoutMs, createGitWithBlockTimeout } from './utils/git.js';
 import { withTimeout } from './utils/async.js';
 import { getProvider, detectProvider, detectProviderForInit, RepoNotFoundError, OrganizationNotFoundError, RepoCreatePermissionError } from './providers/index.js';
 import { parseGenericGitExistingRemote } from './providers/git/repo-url.js';
 import { probeSelfHostedGitLab } from './providers/gitlab/probe.js';
-import { ensureDir, writeFile, writeFileAtomic, pathExists, expandHome, readFileSafe, remove } from './utils/fs.js';
+import { ensureDir, writeFile, writeFileAtomic, pathExists, readFileSafe, remove } from './utils/fs.js';
 import { queueOwner, sameQueueOwner, setAsideQueueOnModeSwitch } from './utils/pending-learnings.js';
 import { dropAllSearchIndexes } from './utils/search-index.js';
 import { reportsBranch } from './utils/reports-branch.js';
 import { learningsBranch } from './utils/learnings-branch.js';
+import { assertHttpEndpoint, validateLocalAgentTokenReplacement } from './local-agent.js';
+
+/**
+ * The member's AI tool, which an answer step, a prompt step and teamai's own AI calls run on: the first of `agents`,
+ * as `--agent` named them, that teamai launches becomes `ai.tool` in this install's config. A tool the install's
+ * config or ~/.teamai/config.yaml already names stays the member's choice.
+ */
+async function adoptAgentTool(localConfig: LocalConfig, agents: readonly string[]): Promise<void> {
+  const { launchTargetOf } = await import('./launch-registry.js');
+  const tool = agents.find((agent) => launchTargetOf(agent) !== undefined);
+
+  if (tool === undefined || localConfig.ai?.tool !== undefined) return;
+  const ownConfig = localConfig.scope === 'user' ? getUserConfigPath() : path.join(getDataHome(localConfig), 'config.yaml');
+  const [own, machine] = await Promise.all([loadMemberSettings(expandHome(ownConfig)), loadMemberSettings()]);
+
+  if (own.ai?.tool !== undefined || machine.ai?.tool !== undefined) return;
+  // Marked as written, so the save keeps it in the install's own file.
+  Object.assign(localConfig, markMemberSettingsWritten(localConfig, { ai: { tool } }));
+  log.info(`AI tool: ${tool}, from --agent (ai.tool in ${expandHome(ownConfig)}).`);
+}
 
 /**
  * A re-init that changes the install's kind or team repository keeps the data
@@ -43,6 +63,28 @@ async function settleModeSwitch(previous: LocalConfig | null, next: LocalConfig,
     );
     process.exit(1);
   }
+}
+
+/**
+ * Whether a re-init may rewrite the existing config: `--force` says yes, and a person at a terminal answers `question`.
+ * With no one to ask, the install stays as it is, which a script that re-runs init relies on, and the warning names --force.
+ */
+async function mayRewriteConfig(force: boolean | undefined, question: string): Promise<boolean> {
+  if (force) return true;
+
+  if (!isInteractive()) {
+    log.warn(
+      'No one is at a terminal to confirm rewriting the existing config, so init changed nothing. Run the same command with --force ' +
+        'to rewrite it: it keeps the settings init does not set.',
+    );
+
+    return false;
+  }
+
+  if (await askConfirmation(question)) return true;
+  log.info('Aborted. Existing config is unchanged.');
+
+  return false;
 }
 
 /** Whether `scope`'s config file holds an install. ~/.teamai/config.yaml may hold only the member's own settings. */
@@ -168,7 +210,7 @@ function settingsReinitKeeps(file: LocalConfig | null, remote: string) {
   return remotesMatch(repo.remote, remote) ? settings : anyTeamSettings;
 }
 
-import { log, spinner } from './utils/logger.js';
+import { log, spinner } from '@teamai/shared/log';
 import {
   CLAUDE_TOOL_ID,
   detectToolRoot,
@@ -177,6 +219,8 @@ import {
   resolveHookScope,
   scopedToolPaths,
   toolRootRejection,
+  toolRootRejectionText,
+  warnSessionsOnlyToolRoot,
   type TeamaiConfig,
   getTeamaiHomeDir,
   REPORTS_BRANCH,
@@ -191,10 +235,11 @@ import {
   getTeamaiHome,
   getConfigPath,
   getDataHome,
+  getUserConfigPath,
   installScopeName,
   selfModeGitignorePath,
 } from './types.js';
-import { getUserHome } from './utils/home.js';
+import { getUserHome, expandHome } from '@teamai/shared/home';
 import { describeRoles, listRoleIds, loadRolesManifest, RolesManifestNotFoundError } from './roles.js';
 import { loadRoleAssignmentsIfPresent, resolveAssignedRoles, ROLE_ASSIGNMENTS_FILE } from './role-assignments.js';
 import { loadProjectsManifest, listProjectIds, type ProjectsManifest } from './projects.js';
@@ -207,44 +252,47 @@ import {
   SELF_MODE_AGENT_CHOICES,
   KNOWN_AGENTS,
 } from './known-agents.js';
-import { TOOLS } from './tools.js';
-import { describeToolHomeChange, recordToolHomes } from './tool-home-record.js';
+import { descriptorOf, TOOL_ORDER } from './tool-registry.js';
+import { reloadToolHomesHistory } from './tool-home.js';
+import { describeToolHomeChange, recordToolHomes, type ToolHomeChange } from './tool-home-record.js';
+import { judgeInstanceHomesAsInit, leftInstanceHookFiles } from './tool-instances.js';
 
-function validAgentIds(teamConfig?: TeamaiConfig | null): string[] {
+function validAgentIds(teamTools: readonly string[]): string[] {
   return [...new Set([
-    ...Object.keys(TOOLS),
+    ...TOOL_ORDER,
     ...KNOWN_AGENTS.map((agent) => agent.id),
-    ...Object.keys(teamConfig?.toolPaths ?? {}),
+    ...teamTools,
   ])].sort();
 }
 
-function unknownAgentIds(agentIds: string[], teamConfig?: TeamaiConfig | null): string[] {
-  const known = new Set(validAgentIds(teamConfig));
+function unknownAgentIds(agentIds: string[], teamTools: readonly string[]): string[] {
+  const known = new Set(validAgentIds(teamTools));
 
   return agentIds.filter((id) => !known.has(id));
 }
 
-function validateGitInitAgentIds(agentIds: string[], teamConfig?: TeamaiConfig | null): boolean {
-  const unknown = unknownAgentIds(agentIds, teamConfig);
+/** Whether every id of `agentIds` is a tool teamai ships or one of `teamTools`, those the team repo adds (`teamToolIds`); logs the others when not. */
+function validateGitInitAgentIds(agentIds: string[], teamTools: readonly string[]): boolean {
+  const unknown = unknownAgentIds(agentIds, teamTools);
 
   if (unknown.length === 0) return true;
 
   const subject = unknown.map((id) => '"' + id + '"').join(', ');
 
   const explanation = unknown.length === 1
-    ? subject + ' is neither a built-in agent nor a key in the team\'s toolPaths in teamai.yaml.'
-    : subject + ' are neither built-in agents nor keys in the team\'s toolPaths in teamai.yaml.';
+    ? subject + ' is neither a tool teamai ships nor one the team repo adds in tools/ or in teamai.yaml\'s toolPaths.'
+    : subject + ' are neither tools teamai ships nor ones the team repo adds in tools/ or in teamai.yaml\'s toolPaths.';
 
   log.error(
     'Unknown --agent id' + (unknown.length === 1 ? '' : 's') + ': ' + explanation +
-    ' Valid ids: ' + validAgentIds(teamConfig).join(', ') + '.',
+    ' Valid ids: ' + validAgentIds(teamTools).join(', ') + '.',
   );
 
   return false;
 }
 
 function warnAboutUncheckedHttpAgentIds(agentIds: string[]): void {
-  const unknown = unknownAgentIds(agentIds);
+  const unknown = unknownAgentIds(agentIds, []);
 
   if (unknown.length === 0) return;
   log.warn(
@@ -281,8 +329,24 @@ function recordToolRoots(localConfig: LocalConfig): void {
     if (!root) continue;
     const rejection = toolRootRejection(root);
 
+    // Session lookups read a root anywhere; the sync addresses only roots in the home directory.
+    if (rejection?.kind === 'outside_home') {
+      const kept = localConfig.toolRoots?.[tool];
+
+      // A recorded root the sync writes to is not given up for one that only holds sessions.
+      if (kept !== undefined && kept !== root && toolRootRejection(kept) === null) {
+        log.warn(`${envVar} (${root}) is outside the home directory, so teamai kept toolRoots.${tool} (${kept}), which it syncs ${label} to. To read ${label} sessions at ${root} instead, remove toolRoots.${tool} from the config and re-run teamai init.`);
+        continue;
+      }
+
+      localConfig.toolRoots = { ...localConfig.toolRoots, [tool]: root };
+      log.info(`Recorded ${envVar} as the ${label} root: ${root}`);
+      warnSessionsOnlyToolRoot(tool, root);
+      continue;
+    }
+
     if (rejection) {
-      log.warn(`${envVar} (${root}) was not recorded: ${rejection}.`);
+      log.warn(`${envVar} (${root}) was not recorded: ${toolRootRejectionText(rejection)}.`);
       continue;
     }
 
@@ -354,6 +418,31 @@ async function releasePreviousToolRoots(
   }
 }
 
+/**
+ * The same for an instance whose own variable this init moved or cleared, a refused one included: the hooks teamai
+ * delivered into a home it left keep firing in a shell that still exports the old value. They go from the previous home
+ * and each earlier one init replaced, as an earlier home's copy does (#1221), except where `leftInstanceHookFiles` says
+ * they are another tool's; the records stay for the pull that delivers to the new home.
+ */
+async function releasePreviousInstanceHomes(changes: readonly ToolHomeChange[], next: LocalConfig, teamConfig: TeamaiConfig | null): Promise<void> {
+  const hookScope = resolveHookScope(next);
+  const history = reloadToolHomesHistory();
+
+  for (const { tool, dir, previous } of changes) {
+    if (previous === undefined) continue;
+
+    for (const { home, file } of leftInstanceHookFiles({ name: tool, homes: [previous, ...history[tool] ?? []], current: dir ?? 'default', toolRoots: next.toolRoots, toolPaths: teamConfig?.toolPaths ?? {} })) {
+      if (await pathExists(file) && await hasTeamaiHooks(file, tool, hookScope.manifestPath)) {
+        await reconcileHooks(file, tool, [], { removeAll: true, keepRecords: true, manifestPath: hookScope.manifestPath, codexTrust: { kind: 'disabled' } });
+      }
+
+      if (!await pathExists(home)) continue;
+      log.warn(`${tool} now syncs to ${dir ?? 'its default home'}; skills, rules, instruction files and MCP servers `
+        + `that teamai wrote under ${home} were left in place.`);
+    }
+  }
+}
+
 /** Resolve + realpath so macOS /var → /private/var (and similar) compare equal. */
 function resolveRealPath(p: string): string {
   const resolved = path.resolve(p);
@@ -387,7 +476,7 @@ function parseRoleSelection(answer: string, max: number): number[] {
 }
 
 /**
- * The person did not pick a role at the prompt. Single-repo `init` treats this
+ * The person did not pick a role at the prompt. Self-mode `init` treats this
  * like a repo with no manifest — the role can be set later with `teamai roles
  * set` — while every other caller lets it abort, as it always has.
  */
@@ -846,9 +935,20 @@ async function isInsideGitRepo(dir: string): Promise<boolean> {
  */
 export async function initHttp(
   url: string,
-  options: GlobalOptions & { scope?: string; role?: string; project?: string; agent?: string | string[]; force?: boolean; token?: string; inheritUserScope?: boolean },
+  options: GlobalOptions & { scope?: string; role?: string; project?: string; agent?: string | string[]; force?: boolean; token?: string; replaceToken?: boolean; inheritUserScope?: boolean },
 ): Promise<void> {
   const { resolveApiKey, saveApiKey, getApiKeyPath } = await import('./api-key.js');
+
+  // Before any write: a bad endpoint would otherwise be stored as the team
+  // remote and reported as a finished init.
+  try {
+    assertHttpEndpoint(url);
+  } catch (e) {
+    log.error((e instanceof Error ? e.message : String(e)));
+    process.exitCode = 1;
+
+    return;
+  }
 
   log.info('Initializing teamai (HTTP read-only consumer)...');
   const requestedAgents = normalizeAgentList(options.agent);
@@ -857,7 +957,9 @@ export async function initHttp(
   // Step 6 below points the local agent at this endpoint; refuse a replacement
   // now, before anything is written (resolving the scope may migrate a config),
   // and only here: by Step 6 the local agent may read back the config this init saved.
-  const { assertNoLocalAgentReplacement, initLocalAgentHttp } = await import('./local-agent.js');
+  const { assertNoLocalAgentReplacement, initLocalAgentHttp, prepareLocalAgentHttpEndpointReplacement } = await import('./local-agent.js');
+
+  validateLocalAgentTokenReplacement({ token: options.token, replaceToken: options.replaceToken });
 
   if (!options.force) {
     await assertNoLocalAgentReplacement({ endpoint: url, token: options.token, filterAgents: requestedAgents });
@@ -911,17 +1013,17 @@ export async function initHttp(
   // Re-init guard
   const existingConfigPath = path.join(teamaiHome, 'config.yaml');
 
-  if (await holdsInstallFor(scope, existingConfigPath) && !options.force) {
-    const confirmed = await askConfirmation(`teamai already initialized at ${existingConfigPath}. Overwrite? [y/N] `);
-
-    if (!confirmed) {
-      log.info('Aborted. Existing config is unchanged.');
-
-      return;
-    }
+  if (await holdsInstallFor(scope, existingConfigPath) && !await mayRewriteConfig(options.force, `teamai already initialized at ${existingConfigPath}. Overwrite? [y/N] `)) {
+    return;
   }
 
   const replacedFile = existingLocalConfig && await readConfigFile(existingConfigPath);
+
+  if (!options.dryRun && (options.token?.trim() || resolveApiKey())) {
+    await prepareLocalAgentHttpEndpointReplacement({
+      endpoint: url, token: options.token, force: options.force, replaceToken: options.replaceToken, filterAgents: requestedAgents,
+    });
+  }
 
   // Step 1: API key. Persist --token when given (one command sets endpoint+key),
   // otherwise fall back to TEAMAI_API_TOKEN / an existing ~/.teamai/apikey.
@@ -948,7 +1050,7 @@ export async function initHttp(
     await writeFile(stubPath, YAML.stringify({ team: 'http-reporting', repo: url, sharing: {} }));
   }
 
-  const teamConfig = await loadTeamConfig(localPath);
+  const teamConfig = await loadTeamConfig(localPath, null);
 
   if (!teamConfig) {
     log.error('Failed to write a valid teamai.yaml stub. Check filesystem permissions.');
@@ -1015,10 +1117,14 @@ export async function initHttp(
   if (carriedToolRoots) localConfig.toolRoots = { ...carriedToolRoots };
   recordToolRoots(localConfig);
 
-  for (const change of await recordToolHomes('init')) log.info(describeToolHomeChange(change));
+  const homeChanges = await recordToolHomes('init');
+
+  for (const change of homeChanges) log.info(describeToolHomeChange(change));
+  await releasePreviousInstanceHomes(homeChanges, localConfig, teamConfig);
   await releasePreviousToolRoots(teamConfig, existingLocalConfig, localConfig);
 
   await ensureDir(teamaiHome);
+  await adoptAgentTool(localConfig, requestedAgents);
   await settleModeSwitch(existingLocalConfig, localConfig, async () => {
     if (scope === 'project') {
       await saveLocalConfigForScope(localConfig, scope, projectRoot);
@@ -1060,7 +1166,7 @@ export async function initHttp(
   let localAgentFailed = false;
 
   try {
-    await initLocalAgentHttp({ endpoint: url, token: options.token, force: options.force, filterAgents });
+    await initLocalAgentHttp({ endpoint: url, token: options.token, force: options.force, replaceToken: options.replaceToken, filterAgents });
   } catch (e) {
     // Not debug: a refusal here (an access token with no single --agent) leaves
     // the credentials this machine already has, so this init did not finish.
@@ -1148,7 +1254,7 @@ async function runInitScript(
 }
 
 /**
- * Build the .teamai/.gitignore for single-repo mode. Unlike the standalone
+ * Build the .teamai/.gitignore for self mode. Unlike the standalone
  * project-scope gitignore, knowledge (skills/rules/docs/learnings) is COMMITTED
  * to main here, so it must NOT be ignored.
  *
@@ -1161,12 +1267,12 @@ async function runInitScript(
  *  - should any A1 path ever fail to route to the partition, the ignore keeps it
  *    out of a commit rather than leaking (esp. plaintext env.local/token).
  * `workspaces/` is NEW here — before P2 the user-scope managed-mcp.json and the
- * per-worktree `workspaces/<id>/` tree were NOT ignored, so a self repo that ran
+ * per-worktree `workspaces/<id>/` tree were NOT ignored, so a repo in self mode that ran
  * MCP reconcile or the local agent would leak them into `git status`.
  */
 export function buildSelfModeGitignore(): string {
   return [
-    '# teamai single-repo mode — machine-local state (never commit).',
+    '# teamai self mode — machine-local state (never commit).',
     '# As of P2 this data lives in ~/.teamai/projects/<slug>/; these entries guard',
     '# pre-P2 installs (pre-migration) and any un-relocated path.',
     'config.yaml',
@@ -1180,7 +1286,7 @@ export function buildSelfModeGitignore(): string {
     '.learnings-lock',
     '.bootstrap-lock',
     '.sync-lock',
-    // NB: env/ is intentionally NOT ignored in single-repo mode — team env vars
+    // NB: env/ is intentionally NOT ignored in self mode — team env vars
     // (.teamai/env/env.yaml) are committed to main so `teamai push` can carry them
     // and teammates get them on clone. env.yaml holds plaintext key/value pairs, so
     // only put non-secret config there; keep real secrets out of the repo.
@@ -1201,7 +1307,7 @@ export function buildSelfModeGitignore(): string {
     // The hook index, which releases before #993 wrote here.
     'managed-hooks.json',
     // Per-worktree machine data (managed-mcp.json + the local-agent resource
-    // cache). Not ignored before P2 — a real leak source in self repos.
+    // cache). Not ignored before P2 — a real leak source in repos in self mode.
     'workspaces/',
     'dashboard/',
     '# git worktrees for the reports and learnings orphan branches, and knowledge PRs',
@@ -1216,6 +1322,7 @@ export function buildSelfModeGitignore(): string {
     'votes/',
     'stats/',
     'pending-review.jsonl',
+    'pending-review.jsonl.*',
     '',
     '# Knowledge (skills/, rules/, docs/, learnings/) is intentionally committed to main.',
     '',
@@ -1250,7 +1357,7 @@ export function buildProjectScopeGitignore(): string {
 }
 
 /**
- * Migrate an existing single-repo `.teamai/.gitignore` written by an older teamai.
+ * Migrate an existing self-mode `.teamai/.gitignore` written by an older teamai.
  * Early versions ignored `env`, which hid `.teamai/env/env.yaml` from push and
  * kept it off main; later versions also predate the machine-local package lock.
  * Pure (no I/O) so it can be unit-tested.
@@ -1298,6 +1405,7 @@ export function migrateSelfModeGitignoreContent(content: string) {
   // The usage lock, rewrite temps and pending events arrived with the usage cap (#788).
   ensure('usage.jsonl.*', 'usage.jsonl');
   ensure('usage.pending-*.jsonl', 'usage.jsonl.*');
+  ensure('pending-review.jsonl.*', 'pending-review.jsonl');
   // config.yaml has been saved atomically, through a temp copy, since #831.
   ensure('config.yaml.*.tmp', 'config.yaml');
   // The hook index moved to the data home (#993); older releases wrote it here.
@@ -1307,7 +1415,7 @@ export function migrateSelfModeGitignoreContent(content: string) {
 }
 
 /**
- * Self-heal an older single-repo `.teamai/.gitignore` in place (see
+ * Self-heal an older self-mode `.teamai/.gitignore` in place (see
  * migrateSelfModeGitignoreContent). Best-effort: rewrites the ACTIVE tree's file
  * and logs a one-line hint to commit it — teamai never commits it for the user
  * here (the file is on main; the user owns that commit). No-op for non-self mode,
@@ -1370,7 +1478,7 @@ export function resolveSelfModeSelection(indices: number[], detected: string[]):
 }
 
 /**
- * Decide which AI tools single-repo init should set up (seed skills dir, inject
+ * Decide which AI tools self-mode init should set up (seed skills dir, inject
  * hooks, commit their settings). Priority:
  *   1. `--agent` given → use exactly that (explicit wins, no prompt).
  *   2. Non-interactive (no TTY / --silent / --force) → mirror the tools already
@@ -1402,7 +1510,7 @@ export async function promptForSelfModeAgents(options: {
   const tools = SELF_MODE_AGENT_CHOICES.map((id) => {
     const meta = KNOWN_AGENTS.find((a) => a.id === id);
 
-    return { id, label: meta?.displayName ?? id, root: TOOLS[id].home.dir };
+    return { id, label: meta?.displayName ?? id, root: descriptorOf(id).home.dir };
   });
 
   const detectedLabels = detected
@@ -1449,12 +1557,12 @@ export async function promptForSelfModeAgents(options: {
 }
 
 /**
- * Single-repo mode init (`teamai init .` / `--self`). The current git repo IS
+ * Self mode init (`teamai init .` / `--self`). The current git repo IS
  * the team repo. No clone: knowledge lives on main under <repo>/.teamai/, and
  * report data (members/sessions/votes/stats) goes to the `teamai-reports` orphan
  * branch via an isolated worktree so the user's active tree is never touched.
  */
-export async function initSelfRepo(options: GlobalOptions & {
+export async function initSelfMode(options: GlobalOptions & {
   repo?: string;
   repoPositional?: string;
   provider?: ProviderName;
@@ -1473,12 +1581,12 @@ export async function initSelfRepo(options: GlobalOptions & {
     return;
   }
 
-  // Single-repo mode always installs at project scope. Ignoring an explicit
+  // Self mode always installs at project scope. Ignoring an explicit
   // --scope user would hand back a config the member did not ask for, so refuse
   // before touching the repo (#1454).
   if (options.scope === 'user') {
     log.error(
-      '--scope user is not supported in single-repo mode (`teamai init --self` / `teamai init .`): '
+      '--scope user is not supported in self mode (`teamai init --self` / `teamai init .`): '
       + 'it installs at workspace scope. Run it again without --scope user. '
       + 'For a user-scope install of this repo, write ~/.teamai/config.yaml by hand with '
       + 'scope: user, username: <you>, repo.kind: self, repo.remote: <origin URL>, '
@@ -1489,13 +1597,13 @@ export async function initSelfRepo(options: GlobalOptions & {
     return;
   }
 
-  log.info('Initializing teamai (single-repo mode)...');
+  log.info('Initializing teamai (self mode)...');
 
   const cwd = process.cwd();
 
-  // Step 0: single-repo mode is always project scope, rooted at the business repo.
+  // Step 0: self mode is always project scope, rooted at the business repo.
   if (!(await isInsideGitRepo(cwd))) {
-    log.error('Single-repo mode requires a git repository. Run `teamai init .` inside your project repo.');
+    log.error('Self mode requires a git repository. Run `teamai init .` inside your project repo.');
     process.exit(1);
 
     return;
@@ -1544,17 +1652,9 @@ export async function initSelfRepo(options: GlobalOptions & {
   if ((await pathExists(existingConfigPath)) || (await pathExists(legacyConfigPath))) {
     log.warn(`teamai is already initialized (workspace scope) at ${existingConfigPath}`);
 
-    if (options.force) {
-      log.info('Overwriting existing config (--force)');
-    } else {
-      const confirmed = await askConfirmation('Overwrite existing config? [y/N] ');
+    if (options.force) log.info('Overwriting existing config (--force)');
 
-      if (!confirmed) {
-        log.info('Aborted. Existing config is unchanged.');
-
-        return;
-      }
-    }
+    if (!await mayRewriteConfig(options.force, 'Overwrite existing config? [y/N] ')) return;
   }
 
   // Step 1: derive provider + remote from the business repo's origin.
@@ -1611,7 +1711,7 @@ export async function initSelfRepo(options: GlobalOptions & {
   }
 
   // Step 3: build the .teamai/ knowledge skeleton on the active tree (committed to main).
-  // Includes hooks/ and mcp/ too: in single-repo mode those are contributed by
+  // Includes hooks/ and mcp/ too: in self mode those are contributed by
   // editing .teamai/{hooks/hooks.yaml,mcp/mcp.yaml} directly and committing (they
   // don't go through `teamai push`), so seeding the dirs makes that path obvious.
   await ensureDir(localPath);
@@ -1643,7 +1743,7 @@ export async function initSelfRepo(options: GlobalOptions & {
     const defaultConfig = YAML.stringify({
       team: repoInfo.repo,
       mode: 'self',
-      description: 'TeamAI single-repo (knowledge on main, reports on teamai-reports)',
+      description: 'TeamAI self mode (knowledge on main, reports on teamai-reports)',
       repo: repoInfo.httpsUrl,
       provider: teamProvider,
       sharing: {
@@ -1659,7 +1759,7 @@ export async function initSelfRepo(options: GlobalOptions & {
     log.success('Created .teamai/teamai.yaml (mode: self)');
   }
 
-  const teamConfig = await loadTeamConfig(localPath);
+  const teamConfig = await loadTeamConfig(localPath, null);
 
   if (!teamConfig) {
     log.error('Failed to write a valid .teamai/teamai.yaml. Check filesystem permissions.');
@@ -1668,7 +1768,7 @@ export async function initSelfRepo(options: GlobalOptions & {
     return;
   }
 
-  if (!validateGitInitAgentIds(normalizeAgentList(options.agent), teamConfig)) {
+  if (!validateGitInitAgentIds(normalizeAgentList(options.agent), await teamToolIds(localPath, teamConfig))) {
     process.exit(1);
 
     return;
@@ -1738,14 +1838,18 @@ export async function initSelfRepo(options: GlobalOptions & {
   if (preInitConfig?.toolRoots) localConfig.toolRoots = { ...preInitConfig.toolRoots };
   recordToolRoots(localConfig);
 
-  for (const change of await recordToolHomes('init')) log.info(describeToolHomeChange(change));
+  const homeChanges = await recordToolHomes('init');
 
-  // Step 5: write local config (into the partition via dataHome) + single-repo
+  for (const change of homeChanges) log.info(describeToolHomeChange(change));
+  await releasePreviousInstanceHomes(homeChanges, localConfig, teamConfig);
+
+  // Step 5: write local config (into the partition via dataHome) + self-mode
   // gitignore. ensureDir both the knowledge dir (class B, in the repo) and the
   // partition (class A1 machine data). saveLocalConfigForScope writes through
   // getDataHome, which now resolves to the partition.
   await ensureDir(teamaiHome);
   await ensureDir(partitionHome);
+  await adoptAgentTool(localConfig, normalizeAgentList(options.agent));
   await settleModeSwitch(preInitConfig, localConfig, () =>
     saveLocalConfigForScope(localConfig, 'project', businessRepoRoot));
   log.success(`Local config saved to ${partitionHome}/config.yaml`);
@@ -1755,10 +1859,10 @@ export async function initSelfRepo(options: GlobalOptions & {
 
   const gitignorePath = path.join(teamaiHome, '.gitignore');
   await writeFile(gitignorePath, buildSelfModeGitignore());
-  log.debug('Generated single-repo .teamai/.gitignore');
+  log.debug('Generated self-mode .teamai/.gitignore');
 
   // Step 5.3: seed the selected tools' skills dir so first-run hook + skill
-  // injection lands. Single-repo mode must inject into the project even on a
+  // injection lands. Self mode must inject into the project even on a
   // brand-new clone where no <repo>/.claude exists yet (isToolInstalled would
   // otherwise skip everything).
   const filterAgents = selectedAgents.length > 0 ? selectedAgents : undefined;
@@ -1780,7 +1884,7 @@ export async function initSelfRepo(options: GlobalOptions & {
   await reconcileHooksForInit(teamConfig, localConfig, filterAgents);
 
   // Step 5.5: commit the .teamai/ knowledge skeleton + selected tools' hook
-  // settings to the current branch. Single-repo mode keeps knowledge on main, and
+  // settings to the current branch. Self mode keeps knowledge on main, and
   // knowledge PRs branch off a base commit — a freshly `git init`'d repo has none,
   // so `teamai push` would fail. Committing here (a) seeds that base commit,
   // (b) makes `mode: self` + hooks travel with `git clone` so teammates
@@ -1813,7 +1917,7 @@ export async function initSelfRepo(options: GlobalOptions & {
 
       const committed = await commitPaths(
         businessRepoRoot,
-        '[teamai] Initialize single-repo mode (skills/rules/docs/learnings skeleton)',
+        '[teamai] Initialize self mode (skills/rules/docs/learnings skeleton)',
         skeletonPaths,
       );
 
@@ -1914,7 +2018,7 @@ export async function initSelfRepo(options: GlobalOptions & {
   // reconciled here when the script ran.
   await runInitScript(localConfig, 'postInit', options.dryRun, true);
 
-  log.success('teamai initialized (single-repo mode)!');
+  log.success('teamai initialized (self mode)!');
   log.info('Next steps:');
   log.info('  1. Add team resources by dropping them into .teamai/ (or author them in your AI tool as usual):');
   log.info('       .teamai/skills/    team skills');
@@ -1924,8 +2028,8 @@ export async function initSelfRepo(options: GlobalOptions & {
   log.info('  2. Run `teamai push` for the above — it scans .teamai/{skills,rules,agents,env} plus your AI tool dirs and opens a PR against your repo, without touching your working tree.');
   log.info('  3. docs / hooks / mcp are edited directly and shipped with a normal commit — no push needed:');
   log.info('       .teamai/docs/          team docs');
-  log.info('       .teamai/hooks/hooks.yaml   team hooks');
-  log.info('       .teamai/mcp/mcp.yaml       shared MCP servers');
+  log.info('       .teamai/hooks/         team hooks: hooks.yaml, or a folder <id>/HOOK.yaml beside its script');
+  log.info('       .teamai/mcp/           shared MCP servers: mcp.yaml, or a folder <name>/MCP.yaml beside its files');
   log.info('  4. Push your business repo (e.g. `git push -u origin HEAD`) so teammates get the .teamai/ knowledge and are auto-initialized on clone.');
   closePrompt();
 }
@@ -1953,12 +2057,12 @@ function guideWebCreation(kind: string, name: string, url: string | null): void 
 }
 
 /**
- * Detect whether `repoDir` is a single-repo team repository (`.teamai/teamai.yaml`
+ * Detect whether `repoDir` is a team repository in self mode (`.teamai/teamai.yaml`
  * with `mode: self` on its default branch and no root `teamai.yaml`). Initializing
  * against its remote URL as a standalone team repo would push a default skeleton
  * to the business repo's main branch (#1500).
  */
-export async function isSingleRepoTeam(repoDir: string): Promise<boolean> {
+export async function isSelfModeTeam(repoDir: string): Promise<boolean> {
   if (await pathExists(path.join(repoDir, 'teamai.yaml'))) {
     return false;
   }
@@ -1976,14 +2080,21 @@ export async function init(options: GlobalOptions & {
   force?: boolean;
   http?: string;
   token?: string;
+  replaceToken?: boolean;
   inheritUserScope?: boolean;
   self?: boolean;
   provider?: string;
 }): Promise<void> {
   let forcedProvider: ProviderName | undefined;
 
+  judgeInstanceHomesAsInit();
+
   try {
     forcedProvider = resolveInitProvider(options.provider);
+
+    if (options.replaceToken && !options.http) {
+      throw new Error('--replace-token requires --http.');
+    }
 
     if (forcedProvider && options.http) {
       throw new Error('--provider cannot be combined with --http: an HTTP team repo has no git provider.');
@@ -1999,13 +2110,13 @@ export async function init(options: GlobalOptions & {
     return initHttp(options.http, options);
   }
 
-  // Single-repo mode: `teamai init .` or `teamai init --self`. The current git
+  // Self mode: `teamai init .` or `teamai init --self`. The current git
   // repo IS the team repo; knowledge lives on main under .teamai/, reports go to
   // the teamai-reports orphan branch. No separate team repo is cloned.
   const repoArg = (options.repoPositional ?? options.repo ?? '').trim();
 
   if (options.self || repoArg === '.') {
-    return initSelfRepo({ ...options, provider: forcedProvider });
+    return initSelfMode({ ...options, provider: forcedProvider });
   }
 
   const requestedAgents = normalizeAgentList(options.agent);
@@ -2069,17 +2180,9 @@ export async function init(options: GlobalOptions & {
   if (await holdsInstallFor(scope, existingConfigPath)) {
     log.warn(`teamai is already initialized for ${installScopeName(scope)} scope at ${existingConfigPath}`);
 
-    if (options.force) {
-      log.info('Overwriting existing config (--force)');
-    } else {
-      const confirmed = await askConfirmation('Overwrite existing config? [y/N] ');
+    if (options.force) log.info('Overwriting existing config (--force)');
 
-      if (!confirmed) {
-        log.info('Aborted. Existing config is unchanged.');
-
-        return;
-      }
-    }
+    if (!await mayRewriteConfig(options.force, 'Overwrite existing config? [y/N] ')) return;
   }
 
   // Step 1: Get repo input (positional or --repo alias; prompt if neither)
@@ -2466,14 +2569,14 @@ export async function init(options: GlobalOptions & {
     }
   }
 
-  // Refuse to initialize a single-repo team as a standalone team repo (#1500).
-  if (await isSingleRepoTeam(localPath)) {
+  // Refuse to initialize a team in self mode as a standalone team repo (#1500).
+  if (await isSelfModeTeam(localPath)) {
     if (clonedThisRun) {
       await remove(localPath);
     }
 
     log.error(
-      `${repoInput} is a single-repo team: its config is .teamai/teamai.yaml. ` +
+      `${repoInput} is a repo in self mode: its config is .teamai/teamai.yaml. ` +
         'Clone the repository and run `teamai init --self` in it.',
     );
     process.exit(1);
@@ -2488,9 +2591,9 @@ export async function init(options: GlobalOptions & {
   // Step 4: Load team config
   // Remote teamai.yaml.scope (if present) is ignored — local install location
   // is decided only by --scope / default (issue #250).
-  const teamConfig = await loadTeamConfig(localPath);
+  const teamConfig = await loadTeamConfig(localPath, null);
 
-  if (!validateGitInitAgentIds(requestedAgents, teamConfig)) {
+  if (!validateGitInitAgentIds(requestedAgents, await teamToolIds(localPath, teamConfig))) {
     process.exit(1);
 
     return;
@@ -2682,7 +2785,7 @@ export async function init(options: GlobalOptions & {
 
   // Step 5.5: Configure default MR reviewers (only for fresh setup with no reviewers yet).
   // --force implies non-interactive: skip reviewer prompts entirely (can be configured later).
-  const currentConfig = await loadTeamConfig(localPath);
+  const currentConfig = await loadTeamConfig(localPath, null);
   const hasReviewers = currentConfig?.reviewers && currentConfig.reviewers.length > 0;
 
   if (isNewMember && !hasReviewers && !options.force) {
@@ -2716,7 +2819,7 @@ export async function init(options: GlobalOptions & {
               // createGitWithBlockTimeout (spawn-level timeout); the provider's
               // pr-create spawnSync also carries the init-push timeout so a
               // stalled gh/gf process cannot block the event loop past it.
-              const mrTeamConfig = await loadTeamConfig(localPath);
+              const mrTeamConfig = await loadTeamConfig(localPath, null);
 
               const mrLocalConfig: Pick<LocalConfig, 'repo' | 'username' | 'provider'> = {
                 repo: { remote: repoInfo.httpsUrl, localPath },
@@ -2726,7 +2829,7 @@ export async function init(options: GlobalOptions & {
               if (forcedProvider) mrLocalConfig.provider = forcedProvider;
 
               if (mrTeamConfig) {
-                const prUrl = await withTimeout(
+                const mrPush = await withTimeout(
                   autoPushViaMR(
                     localPath,
                     `[teamai] Configure reviewers: ${reviewers.join(', ')}`,
@@ -2739,8 +2842,8 @@ export async function init(options: GlobalOptions & {
                   'Reviewer config push',
                 );
 
-                if (prUrl) {
-                  log.success(`Reviewer config pushed via MR: ${prUrl}`);
+                if (mrPush.pushed && mrPush.prUrl) {
+                  log.success(`Reviewer config pushed via MR: ${mrPush.prUrl}`);
                 } else {
                   log.warn('Reviewer config MR could not be created (you can push manually later)');
                 }
@@ -2834,12 +2937,16 @@ export async function init(options: GlobalOptions & {
   if (carriedToolRoots) localConfig.toolRoots = { ...carriedToolRoots };
   recordToolRoots(localConfig);
 
-  for (const change of await recordToolHomes('init')) log.info(describeToolHomeChange(change));
+  const homeChanges = await recordToolHomes('init');
+
+  for (const change of homeChanges) log.info(describeToolHomeChange(change));
+  await releasePreviousInstanceHomes(homeChanges, localConfig, currentConfig);
   await releasePreviousToolRoots(currentConfig, carriedConfig, localConfig);
 
   await ensureDir(teamaiHome);
 
   if (scope !== 'project') await ensureDir(getTeamaiHomeDir());
+  await adoptAgentTool(localConfig, normalizeAgentList(options.agent));
   await settleModeSwitch(existingLocalConfig ?? sameTeamSalvage, localConfig, () =>
     scope === 'project' ? saveLocalConfigForScope(localConfig, scope, projectRoot) : saveLocalConfig(localConfig));
 
@@ -2879,7 +2986,7 @@ export async function init(options: GlobalOptions & {
   }
 
   // Step 7: Inject built-in + team hooks into AI tools
-  const reloadedTeamConfig = await loadTeamConfig(localPath);
+  const reloadedTeamConfig = await loadTeamConfig(localPath, localConfig);
   // Only a stub that actually landed is announced as ready in the IDE.
   let stubDeployed = 0;
 

@@ -3,17 +3,21 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import matter from 'gray-matter';
 import { z } from 'zod';
+import { FOLDER_MARKERS, holdsMarker } from '../folder-markers.js';
+import { AgentFolders } from './agent-folders.js';
+import { folderFilesNote } from './resolver.js';
 import { ResourceHandler, type PlacementRecords, type ScanForPushOptions } from './base.js';
-import { JsonValueSchema, type JsonValue, JsonObjectSchema } from '../types.js';
+import { JsonValueSchema, type JsonValue, JsonObjectSchema } from '@teamai/shared/json';
 import type { CopyOrigin, ResourceItem, ResourceItemStatus, DeliveryTarget, TeamaiConfig, LocalConfig, AgentModelRecords, RecordedAgentModel, Scope } from '../types.js';
-import { listFiles, listDirs, pathExists, copyFile, ensureDir, remove, fileContentEqual, getFileMtime, writeFile, readFileSafe, fileHash } from '../utils/fs.js';
-import { log } from '../utils/logger.js';
+import { listFiles, listDirs, pathExists, copyFile, ensureDir, remove, fileContentEqual, fileContentEqualToBuffer, getFileMtime, writeFile, readFileSafe, fileHash } from '../utils/fs.js';
+import { log } from '@teamai/shared/log';
 import { installScopeName, isAgentExcluded, isSelfMode } from '../types.js';
-import { BUILTIN_AGENT_NAMES } from '../builtin-agents.js';
-import { isAgentToolId, isToolId, TOOLS } from '../tools.js';
-import { cleanupOf, installOf, locate, ownOf, writable, type SidecarFile } from '../locate.js';
+import { BUILTIN_AGENT_NAMES, builtinAgentsReplacedByTeam, shippedAgentRender } from '../builtin-agents.js';
+import { agentFormatOf, descriptorOf } from '../tool-registry.js';
+import { cleanupOf, deliveryPlaceOf, installOf, locate, ownOf, writable, type DeliveryPlace, type SidecarFile } from '../locate.js';
 import { resolveResourceNamespaces } from '../resource-namespaces.js';
-import { isSafeNamespaceSegment } from '../manifest-schema.js';
+import { declaredDirectories, isActiveNamespace } from '../namespace-resolver.js';
+import { caseFoldKey, isSafeNamespaceSegment } from '../manifest-schema.js';
 import { assertWithinRoot } from '../utils/path-safety.js';
 import { loadStateForScope } from '../config.js';
 import { placedResourcePath } from '../push-namespaces.js';
@@ -43,7 +47,7 @@ import {
   ParsedFieldsSchema,
 } from './agent-format.js';
 import type { ParsedValue, ParsedFields, AgentSpec, ToolName, ParseResult, MergeConflict, MergeResult, RenderResult } from './agent-format.js';
-import { parseYaml } from '../utils/yaml.js';
+import { parseYaml } from '@teamai/shared/yaml';
 
 /**
  * Extended ResourceItem for agents — carries merged spec or skip reason
@@ -98,6 +102,25 @@ export interface AgentResourceItem extends ResourceItem {
  * Tools without an `agents` path in toolPaths are silently skipped.
  */
 /**
+ * The agent directories each active declaration owns, resolved from the whole
+ * `agents/` listing — the exact spelling first, one directory per declaration.
+ *
+ * Pull and push both need this, and both need it from the listing rather than
+ * per stem: a declaration owns its exact directory even when that directory
+ * holds a different agent, and the folded sibling is then nobody's.
+ */
+export async function ownedAgentDirectories(
+  localConfig: LocalConfig,
+  active: readonly string[] | null,
+): Promise<Set<string> | undefined> {
+  if (active === null) return undefined;
+
+  const dirs = await listTeamAgentDirs(path.join(localConfig.repo.localPath, 'agents'));
+
+  return declaredDirectories(active, dirs.flatMap(({ namespace }) => (namespace ? [namespace] : [])));
+}
+
+/**
  * The agents this directory should hold: the ones in an active namespace, plus
  * any this machine published into a namespace it does not activate — push lets
  * the author keep editing those through the placement record, so pull has to
@@ -107,6 +130,10 @@ export interface AgentResourceItem extends ResourceItem {
  * flattened, so two would collide on one filename, and the active one is the
  * agent deployed here. A root agent of the stem does not claim it: the
  * recorded agent replaces it, as an active namespace agent would (#707).
+ *
+ * `owned` is the set `ownedAgentDirectories` returns. Without it the namespace
+ * test falls back to folding alone, which lets a folded sibling claim a name the
+ * exact directory owns — so every caller that has a listing passes it.
  *
  * This is the candidate set, root agents included; `resolveAgentsForDirectory`
  * applies the namespace rule to it. Delivery and revocation both resolve
@@ -118,11 +145,16 @@ export function selectAgentsForDirectory(
   agents: ResourceItem[],
   activeNamespaces: string[] | null,
   placedAgents?: Record<string, string>,
+  owned?: ReadonlySet<string>,
 ): ResourceItem[] {
   if (activeNamespaces === null) return agents;
 
+  const inActive = (namespace: string): boolean => (
+    owned === undefined ? isActiveNamespace(activeNamespaces, namespace) : owned.has(namespace)
+  );
+
   const active = agents.filter(
-    (agent) => !agent.namespace || activeNamespaces.includes(agent.namespace),
+    (agent) => !agent.namespace || inActive(agent.namespace),
   );
 
   if (!placedAgents) return active;
@@ -151,11 +183,16 @@ export function resolveAgentsForDirectory(
   agents: ResourceItem[],
   activeNamespaces: string[],
   placedAgents?: Record<string, string>,
+  owned?: ReadonlySet<string>,
 ): NamespaceResolution<ResourceItem> {
-  const selected = selectAgentsForDirectory(agents, activeNamespaces, placedAgents);
+  const selected = selectAgentsForDirectory(agents, activeNamespaces, placedAgents, owned);
+
+  const inActive = (namespace: string): boolean => (
+    owned === undefined ? isActiveNamespace(activeNamespaces, namespace) : owned.has(namespace)
+  );
 
   const recorded = selected.flatMap((agent) => (
-    agent.namespace && !activeNamespaces.includes(agent.namespace) ? [agent.namespace] : []
+    agent.namespace && !inActive(agent.namespace) ? [agent.namespace] : []
   ));
 
   return resolveNamespacedItems(selected.map(itemCandidate), [...new Set([...activeNamespaces, ...recorded])]);
@@ -194,10 +231,13 @@ export class AgentsHandler extends ResourceHandler {
       placedResourcePath(placedAgents, 'agents', stem) ?? placedResourcePath(retiredPlacedAgents, 'agents', stem)
     )?.split('/')[1];
 
+    const owned = await ownedAgentDirectories(localConfig, activeNamespaces);
+
     const desired = new Set(selectAgentsForDirectory(
       await this.scanTeamForPull(teamConfig, localConfig),
       activeNamespaces,
       placedAgents,
+      owned,
     ).map((agent) => agent.name));
 
     for (const tombstone of tombstones) {
@@ -207,7 +247,24 @@ export class AgentsHandler extends ResourceHandler {
       // SAFETY: segments.length === 2 was checked just above, so both entries exist.
       const [namespace, stem] = segments as [string, string];
 
-      const deliveredHere = activeNamespaces === null || activeNamespaces.includes(namespace)
+      // A tombstone names a namespace whose directory may be gone: deleting its
+      // last file makes git drop the empty directory, so neither the declared
+      // spelling nor the owned set can answer. Four cases, in order:
+      //   - nothing is filtered here, or
+      //   - the namespace is the declaration's own spelling (its directory may be
+      //     gone), or
+      //   - a directory that exists and is owned, or
+      //   - it folds to a declaration no directory answers any more: a member
+      //     delivered `agents/frontend/` under a `Frontend` declaration lost the
+      //     whole directory, and its tombstone must still count.
+      // A folded sibling that DOES sit beside an owned directory is the excluded
+      // one: its tombstone must not hide a new agent in the owning directory.
+      const ownedFoldKeys = new Set([...(owned ?? [])].map((directory) => caseFoldKey(directory)));
+
+      const deliveredHere = activeNamespaces === null
+        || activeNamespaces.includes(namespace)
+        || (owned !== undefined && owned.has(namespace))
+        || (isActiveNamespace(activeNamespaces, namespace) && !ownedFoldKeys.has(caseFoldKey(namespace)))
         || placedIn(stem) === namespace;
 
       if (deliveredHere && !desired.has(stem)) removed.add(stem);
@@ -230,8 +287,9 @@ export class AgentsHandler extends ResourceHandler {
   ): Promise<AgentResourceItem[]> {
     const requestedNamespace = options?.namespace;
     const teamAgentsDir = path.join(localConfig.repo.localPath, 'agents');
+    const rawTombstones = await this.readTombstones(localConfig);
     const tombstones = await this.removedStems(teamConfig, localConfig);
-    // Single-repo mode: users drop canonical agent files straight into the repo's
+    // Self mode: users drop canonical agent files straight into the repo's
     // own .teamai/agents/ (<name>.yaml, or legacy <name>.md) rather than authoring
     // them in a tool's agents dir. Those are ALREADY in team-repo format, so we
     // pick them up directly (no reverse/merge) — diffed against the worktree's
@@ -288,9 +346,7 @@ export class AgentsHandler extends ResourceHandler {
             if (!isYaml && !isMd) continue;
             const stem = file.replace(/\.(yaml|md)$/, '');
 
-            if (tombstones.has(stem)) continue;
-
-            if (BUILTIN_AGENT_NAMES.has(stem)) continue;
+            if (namespace ? rawTombstones.has(stem) || rawTombstones.has(`${namespace}/${stem}`) : tombstones.has(stem)) continue;
 
             if (!namespace && retiredCopy(stem)) {
               directStems.add(stem);
@@ -374,6 +430,28 @@ export class AgentsHandler extends ResourceHandler {
     const grouped = new Map<string, Map<string, string>>(); // stem → (tool → filePath)
 
     const install = installOf(teamConfig, localConfig);
+    const replacedBuiltins = await builtinAgentsReplacedByTeam(teamConfig, localConfig);
+    const { recordedAgentModels, deliveredHashes } = await import('../pull.js');
+    // A copy still holding the bytes teamai last wrote there is not an edit,
+    // even when this CLI would render it differently (#830).
+    const delivered = await deliveredHashes(localConfig, state);
+    const resolved = await resolveResourceNamespaces(localConfig);
+    const activeNamespaces = resolved?.activeNamespaces.agents ?? null;
+
+    // One directory per declaration, resolved from the whole agents listing —
+    // not from the sources of the stem being pushed. A declaration owns its
+    // exact directory even when that directory holds a different agent, and the
+    // folded sibling is then nobody's: it must neither stand for this name nor
+    // claim it.
+    const ownedAgentDirs = activeNamespaces === null
+      ? null
+      : declaredDirectories(activeNamespaces, (await listTeamAgentDirs(teamAgentsDir))
+        .flatMap(({ namespace }) => (namespace ? [namespace] : [])));
+
+    // Only a folder pull delivers here stands for this name: one in an inactive namespace leaves a root file's copy editable.
+    const folderStems = new Set((await listTeamAgentFolders(teamAgentsDir))
+      .filter(({ namespace }) => ownedAgentDirs === null || namespace === undefined || ownedAgentDirs.has(namespace))
+      .map(({ name }) => name));
 
     for (const tool of Object.keys(install.toolPaths)) {
       // An excluded tool is neither written nor cleaned by teamai, so what it
@@ -394,11 +472,25 @@ export class AgentsHandler extends ResourceHandler {
 
         if (tombstones.has(stem)) continue;
 
-        if (BUILTIN_AGENT_NAMES.has(stem)) continue;
+        // A built-in's copy is teamai's: only one pull delivered from a team
+        // agent that replaces it here, on record, can be the team's.
+        if (BUILTIN_AGENT_NAMES.has(stem)) {
+          const copy = path.join(agentsDir, file);
+
+          if (!replacedBuiltins.get(stem)?.has(copy) || delivered?.[copy] === undefined) continue;
+          const format = agentFormatOf(tool);
+          const shipped = format === undefined ? undefined : shippedAgentRender(stem, format, localConfig.scope);
+
+          // The built-in written while the team's copy was missing, over its record.
+          if (shipped && await fileContentEqualToBuffer(copy, Buffer.from(shipped.content))) continue;
+        }
 
         if (directStems.has(stem)) continue; // canonical direct-pickup wins (self mode)
 
         const filePath = path.join(agentsDir, file);
+
+        // A copy pull delivered of an agent folder, the team's or one it dropped since: the folder is edited in the team repo.
+        if (folderStems.has(stem) || (delivered?.[filePath] !== undefined && await AgentFolders.isDelivered(localConfig, stem))) continue;
         let toolGroup = grouped.get(stem);
 
         if (!toolGroup) {
@@ -417,16 +509,10 @@ export class AgentsHandler extends ResourceHandler {
     // items for other stems are appended below.
     const items: AgentResourceItem[] = [...directItems];
 
-    const resolved = await resolveResourceNamespaces(localConfig);
-    const activeNamespaces = resolved?.activeNamespaces.agents ?? null;
     const aliases = await loadModelAliases(localConfig);
     // What each copy received at the last pull: a copy written with it is
     // unedited even after the alias has changed since (#830).
-    const { recordedAgentModels, deliveredHashes } = await import('../pull.js');
     const modelRecords = await recordedAgentModels(localConfig, state);
-    // A copy still holding the bytes teamai last wrote there is not an edit,
-    // even when this CLI would render it differently (#830).
-    const delivered = await deliveredHashes(localConfig, state);
 
     for (const [stem, toolFiles] of grouped) {
       // Determine if this agent is already in the team repo (root or agents/<ns>/).
@@ -445,9 +531,13 @@ export class AgentsHandler extends ResourceHandler {
       // that must not block it (#649 review). Letting the flag win outright
       // compared an active agent's rendering with the requested namespace's
       // file and overwrote it without an edit.
+      // Pull delivers one directory per declaration, so push reads the same
+      // directory — the one resolved from the whole listing above, not one
+      // derived from this stem's own sources. A declaration whose exact
+      // directory exists but holds another agent still owns it, and the local
+      // file must not resolve to the folded sibling pull never delivered.
       const active = sources.filter(
-        (file) => activeNamespaces === null || !file.namespace
-          || activeNamespaces.includes(file.namespace),
+        (file) => ownedAgentDirs === null || !file.namespace || ownedAgentDirs.has(file.namespace),
       );
 
       const activeInNamespace = active.filter((file) => file.namespace);
@@ -530,13 +620,14 @@ export class AgentsHandler extends ResourceHandler {
         let unresolved: string | undefined;
 
         for (const [tool, filePath] of toolFiles) {
-          if (!isAgentToolId(tool)
-            || (canonicalSpec.targets && !canonicalSpec.targets.includes(tool))) {
+          const format = agentFormatOf(tool);
+
+          if (format === undefined || !targetsTool(canonicalSpec, { tool, format })) {
             toolFiles.delete(tool);
             continue;
           }
 
-          const expected = renderResolved(canonicalSpec, tool, aliases, localConfig.scope);
+          const expected = renderResolved(canonicalSpec, { tool, format }, aliases, deliveryPlaceOf(teamConfig, localConfig));
 
           if (!expected.ok) {
             unresolved = expected.reason;
@@ -547,7 +638,7 @@ export class AgentsHandler extends ResourceHandler {
           const recordedModel = modelRecords[stem]?.[tool];
 
           if (content === expected.render.content
-            || (recordedModel !== undefined && content === renderWithModel(canonicalSpec, tool, recordedModel, localConfig.scope).content)
+            || (recordedModel !== undefined && content === renderWithModel(canonicalSpec, format, recordedModel, localConfig.scope).content)
             || (delivered?.[filePath] !== undefined && delivered[filePath] === await fileHash(filePath))) {
             toolFiles.delete(tool);
           }
@@ -619,11 +710,13 @@ export class AgentsHandler extends ResourceHandler {
       }
 
       // Attempt reverse + merge for new YAML format push
-      const perToolSpecs: Partial<Record<ToolName, AgentSpec>> = {};
+      const edits: (AgentTool & { spec: AgentSpec })[] = [];
       let skipReason: string | undefined;
 
       for (const [tool, filePath] of toolFiles) {
-        if (!isAgentToolId(tool)) continue;
+        const format = agentFormatOf(tool);
+
+        if (format === undefined) continue;
         const content = await readFileSafe(filePath);
 
         if (!content) {
@@ -631,24 +724,24 @@ export class AgentsHandler extends ResourceHandler {
           continue;
         }
 
-        const result = reverseByTool(tool, filePath, content);
+        const result = reverseByTool(format, filePath, content);
 
         if (result.ok) {
-          perToolSpecs[tool] = result.spec;
+          edits.push({ tool, format, spec: result.spec });
         } else {
           if (canonicalSpec) skipReason = `cannot parse edited agent file for ${tool}: ${result.reason}`;
           log.debug(`Reverse failed for ${stem} from ${tool}: ${result.reason}`);
         }
       }
 
-      if (!skipReason && Object.keys(perToolSpecs).length === 0) {
+      if (!skipReason && edits.length === 0) {
         skipReason = `could not reverse-parse any tool's agent file for ${stem}`;
       } else if (!skipReason) {
         const relPath = `${teamDir}/${stem}.yaml`;
 
         const { merge: mergeResult, drift } = canonicalSpec
-          ? mergeCanonicalEdits(canonicalSpec, perToolSpecs, { aliases, scope: localConfig.scope, recorded: modelRecords[stem], files: toolFiles, relPath })
-          : { merge: mergeReverseResults(perToolSpecs), drift: [] };
+          ? mergeCanonicalEdits(canonicalSpec, edits, { aliases, place: deliveryPlaceOf(teamConfig, localConfig), recorded: modelRecords[stem], files: toolFiles, relPath })
+          : { merge: mergeReverseResults(Object.fromEntries(edits.map(({ tool, spec }) => [tool, spec]))), drift: [] };
 
         if (!mergeResult.ok) {
           const conflictSummary = mergeResult.conflicts
@@ -747,6 +840,21 @@ export class AgentsHandler extends ResourceHandler {
 
     for (const { dir, namespace } of await listTeamAgentDirs(agentsDir)) {
       await scanDir(dir, namespace);
+    }
+
+    // `AGENT.md` is delivered as a legacy `.md` is, with `${TEAMAI_AGENT_DIR}` rendered (`AgentFolders`).
+    for (const { dir, name, namespace } of await listTeamAgentFolders(agentsDir)) {
+      const folder: AgentResourceItem = {
+        name,
+        type: 'agents',
+        sourcePath: path.join(dir, AGENT_MARKER),
+        relativePath: `${namespace ? `agents/${namespace}` : 'agents'}/${name}/${AGENT_MARKER}`,
+        legacy: true,
+        folder: true,
+      };
+
+      if (namespace) folder.namespace = namespace;
+      items.push(folder);
     }
 
     return items;
@@ -873,10 +981,10 @@ export class AgentsHandler extends ResourceHandler {
     // A dropped aliases entry concerns this member only where an agent they
     // receive reads it; each is said once per pull, however many agents do.
     if (spec) {
-      for (const { tool } of renders) {
-        for (const warning of aliasWarningsFor(aliases, spec, tool)) warnOnce(`[agents] ${warning}`);
+      for (const { tool, format } of renders) {
+        for (const warning of aliasWarningsFor(aliases, spec, tool, deliveryPlaceOf(teamConfig, localConfig))) warnOnce(`[agents] ${warning}`);
 
-        if (tool === 'muse') {
+        if (format === 'muse') {
           const drops = museAgentDrops(spec);
 
           for (const name of drops.tools) {
@@ -894,6 +1002,22 @@ export class AgentsHandler extends ResourceHandler {
     for (const { tool, reason } of await this.rejectedTools(teamConfig, localConfig, item)) {
       log.warn(`[agents] Skipped ${item.name} for ${tool}: ${reason}`);
       ledger?.toolsMissingAgents.add(tool);
+    }
+
+    if (AgentFolders.isFolder(item) && renders.length > 0) {
+      try {
+        await AgentFolders.deliver({ localConfig, agent: item, tools: renders.map(({ tool }) => tool), ledger });
+      } catch (e) {
+        ledger?.recorder?.failed('agents');
+        log.warn(`[agents] Kept the installed copies of ${item.name}: its folder was not delivered (${e instanceof Error ? e.message : String(e)}).`);
+
+        for (const { tool } of renders) {
+          ledger?.failed.push({ name: item.name, tool });
+          ledger?.toolsMissingAgents.add(tool);
+        }
+
+        return;
+      }
     }
 
     for (const { tool, dest, render, origin, sidecar } of renders) {
@@ -946,8 +1070,8 @@ export class AgentsHandler extends ResourceHandler {
   private async reportHeldCopies(
     item: AgentResourceItem, teamConfig: TeamaiConfig, localConfig: LocalConfig, aliases: ModelAliases, ledger: DeliveryLedger,
   ): Promise<void> {
-    for (const { tool, dir } of await this.agentToolDirs(teamConfig, localConfig)) {
-      if (!await this.heldForTool(item, tool, aliases)) continue;
+    for (const { tool, format, dir } of await this.agentToolDirs(teamConfig, localConfig)) {
+      if (!await this.heldForTool(item, { tool, format }, aliases, deliveryPlaceOf(teamConfig, localConfig))) continue;
 
       for (const file of await listFiles(dir)) {
         const copy = path.join(dir, file);
@@ -1003,12 +1127,16 @@ export class AgentsHandler extends ResourceHandler {
     // naming a namespace leaves the same stem in other namespaces alone.
     const located = await findTeamAgentFiles(teamAgentsDir, name);
 
+    // Agent folders the same way: a bare stem in every namespace, `<ns>/<stem>` in that one only.
+    const folders = (await listTeamAgentFolders(teamAgentsDir))
+      .filter((folder) => (stem === name ? folder.name === name : `${folder.namespace}/${folder.name}` === name));
+
     // The team file a kept copy is named against, before it goes.
     const resource = located.length > 0
       ? path.relative(localConfig.repo.localPath, located[0].path).split(path.sep).join('/')
-      : `agents/${name}.yaml`;
+      : folders.length > 0 ? `${path.relative(localConfig.repo.localPath, folders[0].dir).split(path.sep).join('/')}/` : `agents/${name}.yaml`;
 
-    for (const { path: teamFile } of located) {
+    for (const teamFile of [...located.map((file) => file.path), ...folders.map((folder) => folder.dir)]) {
       // oxlint-disable-next-line teamai/remove-delivered -- the team repo's source, which pull never records
       await remove(teamFile);
       removed.push(teamFile);
@@ -1035,24 +1163,35 @@ export class AgentsHandler extends ResourceHandler {
       }
     }
 
-    // Single-repo mode: the canonical source lives in the repo's own
+    // Self mode: the canonical source lives in the repo's own
     // .teamai/agents/, and the scan picks it up directly. Leaving it behind
     // republishes the agent on the next push, and a bare-stem tombstone cannot
     // stop that without suppressing the same stem in every other namespace,
     // because agents deploy flattened (#649 review).
     if (isSelfMode(localConfig) && localConfig.projectRoot) {
       const activeAgentsDir = path.join(localConfig.projectRoot, '.teamai', 'agents');
+      const activeFiles = await findTeamAgentFiles(activeAgentsDir, name);
+
+      const activeFolders = (await listTeamAgentFolders(activeAgentsDir))
+        .filter((folder) => (stem === name ? folder.name === name : `${folder.namespace}/${folder.name}` === name));
+
+      const activeTargets = new Set([
+        ...activeFiles.map((file) => file.path),
+        ...activeFolders.map((folder) => folder.dir),
+      ]);
 
       for (const localName of localNames) {
         for (const ext of ['.yaml', '.md'] as const) {
           const filePath = path.join(activeAgentsDir, `${localName}${ext}`);
 
-          if (await pathExists(filePath)) {
-            // oxlint-disable-next-line teamai/remove-delivered -- the author's source in .teamai/agents, which pull never records
-            await remove(filePath);
-            removed.push(filePath);
-          }
+          if (await pathExists(filePath)) activeTargets.add(filePath);
         }
+      }
+
+      for (const target of activeTargets) {
+        // oxlint-disable-next-line teamai/remove-delivered -- the author's source in .teamai/agents, which pull never records
+        await remove(target);
+        removed.push(target);
       }
     }
 
@@ -1062,11 +1201,17 @@ export class AgentsHandler extends ResourceHandler {
     const { previous } = record.ledger;
     const install = installOf(teamConfig, localConfig);
 
+    // Every tool's agents directory, an excluded tool's too: a copy left in one keeps the folder it names.
+    const copyDirs: string[] = [];
+
     for (const tool of Object.keys(install.toolPaths)) {
+      const location = await locate(tool, 'agents', install);
+
+      copyDirs.push(...cleanupOf(location).map(({ path: agentsDir }) => agentsDir));
+
       // A tool the member excluded is not ours to write to, so it is not ours
       // to delete from either. This is the gate pull's tombstone pass applies.
       if (isAgentExcluded(localConfig, tool)) continue;
-      const location = await locate(tool, 'agents', install);
       const sidecar = location.channel === 'files' && 'sidecar' in location ? location.sidecar : null;
 
       for (const { path: agentsDir } of cleanupOf(location)) {
@@ -1080,7 +1225,7 @@ export class AgentsHandler extends ResourceHandler {
 
             // The author's root copy is this agent's by the placement record, which proves it here.
             if (localName === name && await pathExists(filePath)
-              && !await ownsAgentCopy(localConfig, filePath, stem, tool, previous)) {
+              && !await ownsAgentCopy(teamConfig, localConfig, filePath, stem, tool, previous)) {
               log.warn(describeMembersDirLeft(filePath, resource, 'remove'));
               continue;
             }
@@ -1095,6 +1240,16 @@ export class AgentsHandler extends ResourceHandler {
           }
         }
       }
+    }
+
+    const named = new Set(await AgentFolders.namedBy(localConfig, copyDirs));
+
+    for (const folder of folders) {
+      const delivered = AgentFolders.pathOf(localConfig, folder);
+
+      if (named.has(delivered) || !await pathExists(delivered)) continue;
+      await removeDelivered(record.ledger, delivered);
+      removed.push(delivered);
     }
 
     await record.save();
@@ -1214,7 +1369,13 @@ export class AgentsHandler extends ResourceHandler {
     // revoking an agent this machine published would delete the copy pull had
     // just written, and a root agent a namespace replaces is not delivered.
     const { placedAgents } = await loadStateForScope(localConfig);
-    const resolution = resolveAgentsForDirectory(items, activeNamespaces, placedAgents);
+    // The OWNED set too, not only the declarations: delivery reads a stem's
+    // claiming folder from the directory each declaration owns, so the undo pass
+    // must ask the same question. Without it a folded sibling counts as claiming
+    // the stem here only, and the copy pull just wrote is revoked again in the
+    // same run — a write-then-delete churn on every pull.
+    const owned = await ownedAgentDirectories(localConfig, activeNamespaces);
+    const resolution = resolveAgentsForDirectory(items, activeNamespaces, placedAgents, owned);
 
     // `pull` stops the scope on a collision before it gets here; with nothing
     // settled about what is delivered, nothing is revoked either.
@@ -1239,24 +1400,25 @@ export class AgentsHandler extends ResourceHandler {
     const { recordedAgentModels } = await import('../pull.js');
     const records = await recordedAgentModels(localConfig);
 
-    for (const { tool, dir: destDir, sidecar } of await this.agentToolDirs(teamConfig, localConfig)) {
+    for (const { tool, format, dir: destDir, sidecar } of await this.agentToolDirs(teamConfig, localConfig)) {
+      const target = { tool, format };
       const activeDestinations = new Set<string>();
       // Held while its model cannot be resolved: the copy on disk may be its
       // own, and a root agent it replaces stays until it can be delivered.
       const held = new Set<string>();
 
       for (const item of active) {
-        const rendered = await this.renderedForTool(item, tool, aliases, localConfig.scope);
+        const rendered = await this.renderedForTool(item, target, aliases, teamConfig, localConfig);
 
         if (rendered) activeDestinations.add(`${item.name}${rendered.ext}`);
-        else if (await this.heldForTool(item, tool, aliases)) held.add(item.name);
+        else if (await this.heldForTool(item, target, aliases, deliveryPlaceOf(teamConfig, localConfig))) held.add(item.name);
       }
 
       for (const item of inactive) {
         if (item.namespace === undefined && unusable.has(item.name)) continue;
 
         if (held.has(item.name)) continue;
-        const expected = await this.renderedForTool(item, tool, aliases, localConfig.scope);
+        const expected = await this.renderedForTool(item, target, aliases, teamConfig, localConfig);
 
         if (!expected || activeDestinations.has(`${item.name}${expected.ext}`)) continue;
         const deployed = path.join(destDir, `${item.name}${expected.ext}`);
@@ -1267,7 +1429,7 @@ export class AgentsHandler extends ResourceHandler {
 
         if (current === null) continue;
         const recorded = records[item.name]?.[tool];
-        const recordedRender = recorded ? await this.renderedForTool(item, tool, aliases, localConfig.scope, recorded) : null;
+        const recordedRender = recorded ? await this.renderedForTool(item, target, aliases, teamConfig, localConfig, recorded) : null;
 
         if (current !== expected.content && current !== recordedRender?.content) {
           log.warn(`[${installScopeName(localConfig.scope)}] Kept agent "${item.name}" (${tool}): it differs from the team source ${item.relativePath}. Back it up, then delete it manually.`);
@@ -1279,6 +1441,50 @@ export class AgentsHandler extends ResourceHandler {
 
         if (sidecar !== null) await updateJoycodeAgentIndex(joycodeIndexSidecar(sidecar, destDir), { kind: 'remove', file: path.basename(deployed) }, ledger);
         log.debug(`[${installScopeName(localConfig.scope)}] Removed inactive role-scoped agent ${item.name} from ${tool}`);
+      }
+    }
+  }
+
+  /**
+   * Remove the copies the last pull delivered of the agents a namespace held
+   * before it gained an `AGENT.md`: `agents/<ns>/` is one agent folder now, and
+   * those agents are its files (`nowFolderFiles`). The first removal says why,
+   * once; a folder that was always one is no news. The agents this pull
+   * delivers (`delivered`) keep their copies, and a copy the member changed
+   * stays, named.
+   */
+  async removeNowFolderCopies(
+    teamConfig: TeamaiConfig,
+    localConfig: LocalConfig,
+    delivered: readonly ResourceItem[],
+    ledger: DeliveryLedger,
+  ): Promise<void> {
+    const folders = await nowFolderFiles(path.join(localConfig.repo.localPath, 'agents'));
+
+    if (folders.length === 0 || ledger.previous === undefined) return;
+    const live = new Set(delivered.map(({ name }) => name));
+
+    for (const { tool, dir, sidecar } of await this.agentToolDirs(teamConfig, localConfig)) {
+      for (const folder of folders) {
+        for (const stem of folder.stems.filter((name) => !live.has(name))) {
+          for (const ext of AGENT_FILE_EXTENSIONS) {
+            const copy = path.join(dir, `${stem}${ext}`);
+
+            if (ledger.previous[copy] === undefined || !await pathExists(copy)) continue;
+
+            if (!await recordedUnchanged(ledger.previous, copy)) {
+              log.warn(`[${installScopeName(localConfig.scope)}] Kept ${copy}: teamai no longer delivers ${stem} here, but you changed this copy. Delete it when you no longer need it.`);
+              continue;
+            }
+
+            if (await keepsTrackedCopy(copy)) continue;
+            await removeDelivered(ledger, copy);
+            warnOnce(folder.message);
+
+            if (sidecar !== null) await updateJoycodeAgentIndex(joycodeIndexSidecar(sidecar, dir), { kind: 'remove', file: path.basename(copy) }, ledger);
+            log.debug(`[${installScopeName(localConfig.scope)}] Removed ${stem} from ${tool}: ${folder.message}`);
+          }
+        }
       }
     }
   }
@@ -1298,22 +1504,22 @@ export class AgentsHandler extends ResourceHandler {
     item: ResourceItem,
     aliases?: ModelAliases,
     recorded?: Readonly<Record<string, RecordedAgentModel>>,
-  ): Promise<{ tool: ToolName; dest: string; render: AgentRender; origin: CopyOrigin; sidecar: SidecarFile | null }[]> {
+  ): Promise<(AgentTool & { dest: string; render: AgentRender; origin: CopyOrigin; sidecar: SidecarFile | null })[]> {
     const agentItem: AgentResourceItem = item;
-    const renders: { tool: ToolName; dest: string; render: AgentRender; origin: CopyOrigin; sidecar: SidecarFile | null }[] = [];
+    const renders: (AgentTool & { dest: string; render: AgentRender; origin: CopyOrigin; sidecar: SidecarFile | null })[] = [];
     const modelAliases = aliases ?? await loadModelAliases(localConfig);
     const spec = await this.parsedSpec(agentItem);
 
-    for (const { tool, dir } of await this.agentToolDirs(teamConfig, localConfig)) {
-      if (spec && agentRejection({ tool, name: spec.name, spec, scope: localConfig.scope }) !== null) continue;
-      const render = await this.renderedForTool(agentItem, tool, modelAliases, localConfig.scope, recorded?.[tool]);
+    for (const { tool, format, dir } of await this.agentToolDirs(teamConfig, localConfig)) {
+      if (spec && agentRejection({ tool: format, name: spec.name, spec, scope: localConfig.scope }) !== null) continue;
+      const render = await this.renderedForTool(agentItem, { tool, format }, modelAliases, teamConfig, localConfig, recorded?.[tool]);
 
       if (!render) continue;
 
-      const origin = agentOrigin(localConfig.repo.localPath, item.name, tool, modelAliases, localConfig.scope);
+      const origin = agentOrigin(teamConfig, localConfig, item.name, { tool, format }, modelAliases);
       const location = await locate(tool, 'agents', installOf(teamConfig, localConfig));
       const sidecar = location.channel === 'files' && 'sidecar' in location ? location.sidecar : null;
-      renders.push({ tool, dest: path.join(dir, `${item.name}${render.ext}`), render, origin, sidecar });
+      renders.push({ tool, format, dest: path.join(dir, `${item.name}${render.ext}`), render, origin, sidecar });
     }
 
     return renders;
@@ -1331,12 +1537,14 @@ export class AgentsHandler extends ResourceHandler {
   async agentToolDirs(
     teamConfig: TeamaiConfig,
     localConfig: LocalConfig,
-  ): Promise<{ tool: ToolName; dir: string; sidecar: SidecarFile | null }[]> {
-    const dirs: { tool: ToolName; dir: string; sidecar: SidecarFile | null }[] = [];
+  ): Promise<(AgentTool & { dir: string; sidecar: SidecarFile | null })[]> {
+    const dirs: (AgentTool & { dir: string; sidecar: SidecarFile | null })[] = [];
     const install = installOf(teamConfig, localConfig);
 
     for (const tool of Object.keys(install.toolPaths)) {
-      if (!isAgentToolId(tool)) continue;
+      const format = agentFormatOf(tool);
+
+      if (format === undefined) continue;
       const where = await locate(tool, 'agents', install);
       const dir = writable(where)?.path ?? null;
 
@@ -1346,7 +1554,7 @@ export class AgentsHandler extends ResourceHandler {
       }
 
       const sidecar = where.channel === 'files' && 'sidecar' in where ? where.sidecar : null;
-      dirs.push({ tool, dir, sidecar });
+      dirs.push({ tool, format, dir, sidecar });
     }
 
     return dirs;
@@ -1382,15 +1590,15 @@ export class AgentsHandler extends ResourceHandler {
    * The installed tools `item` targets that would not load it as teamai
    * renders it, and why (`agentRejection`). They get no copy.
    */
-  async rejectedTools(teamConfig: TeamaiConfig, localConfig: LocalConfig, item: ResourceItem): Promise<{ tool: ToolName; reason: string }[]> {
+  async rejectedTools(teamConfig: TeamaiConfig, localConfig: LocalConfig, item: ResourceItem): Promise<{ tool: string; reason: string }[]> {
     const spec = await this.parsedSpec(item);
 
     if (!spec) return [];
-    const rejected: { tool: ToolName; reason: string }[] = [];
+    const rejected: { tool: string; reason: string }[] = [];
 
-    for (const { tool } of await this.agentToolDirs(teamConfig, localConfig)) {
-      if (spec.targets && !spec.targets.includes(tool)) continue;
-      const reason = agentRejection({ tool, name: spec.name, spec, scope: localConfig.scope });
+    for (const { tool, format } of await this.agentToolDirs(teamConfig, localConfig)) {
+      if (!targetsTool(spec, { tool, format })) continue;
+      const reason = agentRejection({ tool: format, name: spec.name, spec, scope: localConfig.scope });
 
       if (reason !== null) rejected.push({ tool, reason });
     }
@@ -1399,6 +1607,40 @@ export class AgentsHandler extends ResourceHandler {
   }
 
   /** `item`'s spec, or undefined for a legacy `.md` or a team file that cannot be read or parsed. */
+  /**
+   * Where pull writes team agent `item` in this directory, one destination per
+   * tool that receives it (`resolveRenders`: targets, a tool that rejects it,
+   * a model that resolves), or why it writes it nowhere: the file cannot be
+   * read, or does not parse. A copy held for its model counts where it still
+   * is, at the destination the model recorded for it renders.
+   */
+  async deliveryDestinations(
+    teamConfig: TeamaiConfig,
+    localConfig: LocalConfig,
+    item: AgentResourceItem,
+  ): Promise<{ ok: true; dests: string[] } | { ok: false; reason: string }> {
+    const content = await readFileSafe(item.sourcePath);
+
+    if (content === null) return { ok: false, reason: `cannot read ${item.relativePath}` };
+
+    if (!isLegacyAgent(item)) {
+      const parsed = parseAgentYaml(content, `${item.name}.yaml`);
+
+      if (!parsed.ok) return { ok: false, reason: parsed.reason };
+    }
+
+    const { recordedAgentModels } = await import('../pull.js');
+    const recorded = (await recordedAgentModels(localConfig))[item.name];
+    const delivered = (await this.resolveRenders(teamConfig, localConfig, item)).map((render) => render.dest);
+    const held: string[] = [];
+
+    for (const { dest } of recorded ? await this.resolveRenders(teamConfig, localConfig, item, undefined, recorded) : []) {
+      if (!delivered.includes(dest) && await pathExists(dest)) held.push(dest);
+    }
+
+    return { ok: true, dests: [...delivered, ...held] };
+  }
+
   private async parsedSpec(item: AgentResourceItem): Promise<AgentSpec | undefined> {
     if (isLegacyAgent(item)) return undefined;
     const content = await readFileSafe(item.sourcePath);
@@ -1427,27 +1669,31 @@ export class AgentsHandler extends ResourceHandler {
    */
   private async renderedForTool(
     item: AgentResourceItem,
-    tool: ToolName,
+    target: AgentTool,
     aliases: ModelAliases,
-    scope: Scope,
+    teamConfig: Pick<TeamaiConfig, 'toolPaths'>,
+    localConfig: LocalConfig,
     recorded?: RecordedAgentModel,
   ): Promise<AgentRender | null> {
+    const { scope } = localConfig;
     const content = await readFileSafe(item.sourcePath);
 
     if (content === null) return null;
 
     if (isLegacyAgent(item)) {
-      return isToolId(tool) && TOOLS[tool].legacyAgentMd ? { ext: '.md', content } : null;
+      if (!descriptorOf(target.format).legacyAgentMd) return null;
+
+      return { ext: '.md', content: AgentFolders.isFolder(item) ? AgentFolders.render(content, { localConfig, agent: item, tool: target.tool }) : content };
     }
 
     const parsed = parseAgentYaml(content, `${item.name}.yaml`);
 
     if (!parsed.ok) return null;
 
-    if (parsed.spec.targets && !parsed.spec.targets.includes(tool)) return null;
+    if (!targetsTool(parsed.spec, target)) return null;
 
-    if (recorded) return renderWithModel(parsed.spec, tool, recorded, scope);
-    const resolved = renderResolved(parsed.spec, tool, aliases, scope);
+    if (recorded) return renderWithModel(parsed.spec, target.format, recorded, scope);
+    const resolved = renderResolved(parsed.spec, target, aliases, deliveryPlaceOf(teamConfig, localConfig));
 
     return resolved.ok ? resolved.render : null;
   }
@@ -1464,13 +1710,13 @@ export class AgentsHandler extends ResourceHandler {
     localConfig: LocalConfig,
     aliases: ModelAliases,
   ): Promise<DeliveryLedger['held']> {
-    const heldTools = new Map<string, ToolName[]>();
+    const heldTools = new Map<string, string[]>();
     let targeted = 0;
 
-    for (const { tool } of await this.agentToolDirs(teamConfig, localConfig)) {
-      if (spec.targets && !spec.targets.includes(tool)) continue;
+    for (const { tool, format } of await this.agentToolDirs(teamConfig, localConfig)) {
+      if (!targetsTool(spec, { tool, format })) continue;
       targeted += 1;
-      const resolution = resolveAgentModel(aliases, spec, tool);
+      const resolution = resolveAgentModel(aliases, spec, tool, deliveryPlaceOf(teamConfig, localConfig));
 
       if (!resolution.ok) heldTools.set(resolution.reason, [...heldTools.get(resolution.reason) ?? [], tool]);
     }
@@ -1493,14 +1739,14 @@ export class AgentsHandler extends ResourceHandler {
   }
 
   /** Whether `tool` would receive `item` but for a model that cannot be resolved. */
-  private async heldForTool(item: AgentResourceItem, tool: ToolName, aliases: ModelAliases): Promise<boolean> {
+  private async heldForTool(item: AgentResourceItem, target: AgentTool, aliases: ModelAliases, place: DeliveryPlace): Promise<boolean> {
     if (isLegacyAgent(item)) return false;
     const content = await readFileSafe(item.sourcePath);
     const parsed = content === null ? null : parseAgentYaml(content, `${item.name}.yaml`);
 
-    if (!parsed?.ok || (parsed.spec.targets && !parsed.spec.targets.includes(tool))) return false;
+    if (!parsed?.ok || !targetsTool(parsed.spec, target)) return false;
 
-    return !resolveAgentModel(aliases, parsed.spec, tool).ok;
+    return !resolveAgentModel(aliases, parsed.spec, target.tool, place).ok;
   }
 
   // ─── Private helpers ──────────────────────────────────────────────────────
@@ -1731,19 +1977,74 @@ export async function updateJoycodeAgentIndex(
 
 type TeamAgentDir = { dir: string; namespace?: string };
 
+const AGENT_MARKER = FOLDER_MARKERS.agents.marker;
+
 /**
- * The directories that hold team agents: the root plus one level of
- * namespace subdirectories (`agents/<namespace>/`). Unsafe segment names are
- * skipped so a namespace can never become a path traversal.
+ * The directories that hold team agent files: the root plus one level of
+ * namespace subdirectories (`agents/<namespace>/`). An agent folder is never
+ * one (`listTeamAgentFolders`). Unsafe segment names are skipped so a
+ * namespace can never become a path traversal.
  */
 export async function listTeamAgentDirs(teamAgentsDir: string): Promise<TeamAgentDir[]> {
   const dirs: TeamAgentDir[] = [{ dir: teamAgentsDir }];
 
   for (const namespace of await listDirs(teamAgentsDir)) {
-    if (isSafeNamespaceSegment(namespace)) dirs.push({ dir: path.join(teamAgentsDir, namespace), namespace });
+    const dir = path.join(teamAgentsDir, namespace);
+
+    if (isSafeNamespaceSegment(namespace) && !await holdsMarker(dir, AGENT_MARKER)) dirs.push({ dir, namespace });
   }
 
   return dirs;
+}
+
+/** A team agent kept as a folder, `agents/[<namespace>/]<name>/AGENT.md`, named by its directory. */
+type TeamAgentFolder = { dir: string; name: string; namespace?: string };
+
+/** The agent folders at the root and in each namespace of `teamAgentsDir`, as deep as agent files are read. */
+export async function listTeamAgentFolders(teamAgentsDir: string): Promise<TeamAgentFolder[]> {
+  const folders: TeamAgentFolder[] = [];
+
+  for (const { dir: parent, namespace } of await listTeamAgentDirs(teamAgentsDir)) {
+    for (const name of await listDirs(parent)) {
+      const dir = path.join(parent, name);
+
+      if (!isSafeNamespaceSegment(name) || !await holdsMarker(dir, AGENT_MARKER)) continue;
+      folders.push(namespace ? { dir, name, namespace } : { dir, name });
+    }
+  }
+
+  return folders;
+}
+
+/**
+ * The agent folders at the root of `teamAgentsDir` that hold what a namespace
+ * reads as agents (`listTeamAgentDirs`): agent files, and agent folders a level
+ * down. Without their `AGENT.md` they would be a namespace, so each names the
+ * stems a pull may have delivered from it, and the note pull gives when it
+ * removes their copies.
+ */
+async function nowFolderFiles(teamAgentsDir: string): Promise<Array<{ stems: string[]; message: string }>> {
+  const found: Array<{ stems: string[]; message: string }> = [];
+
+  for (const { dir, name, namespace } of await listTeamAgentFolders(teamAgentsDir)) {
+    if (namespace !== undefined) continue;
+    const files = (await listFiles(dir)).filter((file) => file !== AGENT_MARKER && /\.(md|yaml)$/.test(file)).map((file) => ({ file, stem: file.replace(/\.(md|yaml)$/, '') }));
+
+    for (const sub of await listDirs(dir)) {
+      if (isSafeNamespaceSegment(sub) && await holdsMarker(path.join(dir, sub), AGENT_MARKER)) files.push({ file: `${sub}/${AGENT_MARKER}`, stem: sub });
+    }
+
+    if (files.length === 0) continue;
+    const read = files.map(({ file }) => file).sort();
+    const folderPath = `agents/${name}/`;
+
+    found.push({
+      stems: [...new Set(files.map(({ stem }) => stem))],
+      message: folderFilesNote(folderPath, AGENT_MARKER, read),
+    });
+  }
+
+  return found;
 }
 
 type TeamAgentFile = { path: string; ext: '.yaml' | '.md'; namespace?: string };
@@ -1843,8 +2144,8 @@ function copyRootField(target: AgentSpec, source: AgentSpec, field: (typeof ROOT
 /** What push needs to tell a deployed alias model from a member's edit. */
 interface PushModelContext {
   aliases: ModelAliases;
-  /** The scope the copies were pulled into, which Trae's render depends on. */
-  scope: Scope;
+  /** Where the copies were pulled to: the scope, which Trae's render depends on, and the team's tool paths. */
+  place: DeliveryPlace;
   /** What the last pull recorded for this agent's copies, by tool. */
   recorded: Readonly<Record<string, RecordedAgentModel>> | undefined;
   /** Each edited tool's deployed file. */
@@ -1871,10 +2172,11 @@ interface CanonicalMerge {
 
 function mergeCanonicalEdits(
   canonical: AgentSpec,
-  perTool: Partial<Record<ToolName, AgentSpec>>,
+  perTool: readonly (AgentTool & { spec: AgentSpec })[],
   context: PushModelContext,
 ): CanonicalMerge {
-  const { aliases, scope } = context;
+  const { aliases, place } = context;
+  const { scope } = place;
   const canonicalAlias = canonical.model !== undefined && isModelAlias(aliases, canonical.model);
   const drift: string[] = [];
   const merged = { ...canonical };
@@ -1892,21 +2194,21 @@ function mergeCanonicalEdits(
     }
   };
 
-  // SAFETY: perTool is keyed by ToolName, and push sets a key only to a reversed spec, so each entry is a [ToolName, AgentSpec] pair.
-  for (const [tool, edited] of Object.entries(perTool) as Array<[ToolName, AgentSpec]>) {
+  // A copy is read in its format, and its edits land in that format's extras: an instance's in those of the tool it extends.
+  for (const { tool, format, spec: edited } of perTool) {
     // The baseline is what pull deployed, so a resolved alias is not an edit.
-    const resolved = renderResolved(canonical, tool, aliases, scope);
+    const resolved = renderResolved(canonical, { tool, format }, aliases, place);
 
     if (!resolved.ok) return { merge: { ok: false, conflicts: [{ field: tool, values: { error: resolved.reason } }] }, drift };
     const rendered = resolved.render;
-    const baseline = reverseByTool(tool, `${canonical.name}${rendered.ext}`, rendered.content);
+    const baseline = reverseByTool(format, `${canonical.name}${rendered.ext}`, rendered.content);
 
     if (!baseline.ok) return { merge: { ok: false, conflicts: [{ field: tool, values: { error: baseline.reason } }] }, drift };
     const before: ParsedFields = { ...Object.values(baseline.spec.tool_extras ?? {})[0] };
     const after: ParsedFields = { ...Object.values(edited.tool_extras ?? {})[0] };
     // tclaude and tcodex also render what `claude` and `codex` carry, and a
     // project's Trae copy what the other edition carries.
-    const inheritance = inheritedExtras(canonical, tool, scope);
+    const inheritance = inheritedExtras(canonical, format, scope);
     const base = inheritance?.from;
     const inherited: ParsedFields = inheritance?.extras ?? {};
     // A model pin, the tool's own or inherited, reaches the copy as its native
@@ -1915,7 +2217,7 @@ function mergeCanonicalEdits(
     // base tool's pin are kept. A pin the copy does not carry (a Trae
     // project file) is not compared, so it is kept.
     const baselineModel = baseline.spec.model;
-    const modelPin = !canonicalAlias && toolExtrasFor(canonical, tool)?.['model'] !== undefined && baselineModel !== undefined;
+    const modelPin = !canonicalAlias && toolExtrasFor(canonical, format)?.['model'] !== undefined && baselineModel !== undefined;
 
     if (modelPin) {
       before['model'] = baselineModel;
@@ -1930,7 +2232,7 @@ function mergeCanonicalEdits(
 
     if (!canonicalAlias && recorded !== undefined && !KEEPS_SPEC_MODEL.has(recorded.step)) {
       aliasWroteModel = edited.model === recorded.model;
-      const field = agentEffortField(tool);
+      const field = agentEffortField(format);
 
       if (field !== undefined && recorded.effort !== undefined && after[field] === recorded.effort) {
         if (field in before) after[field] = before[field];
@@ -1942,9 +2244,9 @@ function mergeCanonicalEdits(
       const expected = rendered.model!.recorded;
       // The effort field is the alias's unless an extras model skips the
       // alias or the extras set that field themselves.
-      const field = agentEffortField(tool);
+      const field = agentEffortField(format);
 
-      const effortField = expected.step !== 'extras' && field !== undefined && toolExtrasFor(canonical, tool)?.[field] === undefined
+      const effortField = expected.step !== 'extras' && field !== undefined && toolExtrasFor(canonical, format)?.[field] === undefined
         ? field
         : undefined;
 
@@ -1972,7 +2274,7 @@ function mergeCanonicalEdits(
         }
       } else {
         drift.push(modelDrift({
-          tool, file: context.files.get(tool) ?? tool, alias: canonical.model!, relPath: context.relPath,
+          tool, format, file: context.files.get(tool) ?? tool, alias: canonical.model!, relPath: context.relPath,
           deployed, expected, effortField,
         }));
       }
@@ -1996,20 +2298,20 @@ function mergeCanonicalEdits(
         .filter((key) => !(key in after) && (!ROOT_AGENT_FIELDS.some((field) => field === key) || (key === 'model' && modelPin)));
 
       if (base && removed.length) {
-        conflicts.push({ field: `tool_extras.${tool}`, values: { inheritedFrom: `tool_extras.${base}`, removed } });
+        conflicts.push({ field: `tool_extras.${format}`, values: { inheritedFrom: `tool_extras.${base}`, removed } });
         continue;
       }
 
-      const ownBefore = canonical.tool_extras?.[tool] ?? {};
+      const ownBefore = canonical.tool_extras?.[format] ?? {};
 
       const own = Object.fromEntries(Object.entries(after).filter(([key, value]) =>
         !isDeepStrictEqual(inherited[key], value) || (key in ownBefore && isDeepStrictEqual(before[key], value))));
 
       // A model pin the copy does not carry (a Trae project file) cannot have been edited there.
       if (baseline.spec.model === undefined && ownBefore['model'] !== undefined) own['model'] = ownBefore['model'];
-      propose(`tool_extras.${tool}`, own, () => {
-        if (Object.keys(own).length) extras[tool] = own;
-        else delete extras[tool];
+      propose(`tool_extras.${format}`, own, () => {
+        if (Object.keys(own).length) extras[format] = own;
+        else delete extras[format];
       });
     }
   }
@@ -2034,8 +2336,7 @@ function mergeCanonicalEdits(
  * Why a copy's model or effort is not pushed, and where the member can make
  * that change instead: the step that produced the model decides.
  */
-function modelDrift({ tool, file, alias, relPath, deployed, expected, effortField }: {
-  tool: ToolName;
+function modelDrift({ tool, format, file, alias, relPath, deployed, expected, effortField }: AgentTool & {
   file: string;
   alias: string;
   relPath: string;
@@ -2051,17 +2352,18 @@ function modelDrift({ tool, file, alias, relPath, deployed, expected, effortFiel
 
   const local = localAliasesPath();
   const team = expected.source ?? TEAM_ALIASES_FILE;
-  const entry = `${alias}.${tool}`;
+  // An instance takes the aliases entry, the model switch and the extras of the tool it extends.
+  const entry = `${alias}.${format}`;
 
   const [source, hint] = ((): [string, string] => {
     switch (expected.step) {
       case 'switched':
-        return [`, because ${tool} is switched to a model profile`,
-          `Run \`teamai models restore --agent ${tool}\` to take ${tool} off the profile, or switch it to another one.`];
+        return [`, because ${format} is switched to a model profile`,
+          `Run \`teamai models restore --agent ${format}\` to take ${format} off the profile, or switch it to another one.`];
       case 'local':
         return [` from your ${local}`, `To use it, change ${entry} in ${local}.`];
       case 'extras':
-        return [` from tool_extras.${tool}.model in ${relPath}`, `To pin another model, change tool_extras.${tool}.model in ${relPath}.`];
+        return [` from tool_extras.${format}.model in ${relPath}`, `To pin another model, change tool_extras.${format}.model in ${relPath}.`];
       case 'team':
         return [` from the team's ${team}`,
           `To use it on this machine, map ${entry} in ${local}; for the whole team, change ${entry} in ${team}.`];
@@ -2073,6 +2375,17 @@ function modelDrift({ tool, file, alias, relPath, deployed, expected, effortFiel
 
   return `its ${tool} copy (${file}) sets ${describe(deployed)}, but model: ${alias} gives ${tool} ${describe(expected)}${source}. `
     + `Push never writes a concrete model over a model alias, so this change stays on this machine. ${hint}`;
+}
+
+/** A tool that receives agents: its name, and the format it takes, an instance's the format of the tool it extends. */
+export interface AgentTool {
+  readonly tool: string;
+  readonly format: ToolName;
+}
+
+/** Whether `spec` reaches `target`: no `targets`, or a list that names it or the tool it extends. */
+export function targetsTool(spec: AgentSpec, { tool, format }: AgentTool): boolean {
+  return spec.targets === undefined || spec.targets.some((name) => name === tool || name === format);
 }
 
 /** A copy the "Already synced" pull writes, and why: see `AgentsHandler.agentsToRedeploy`. */
@@ -2107,34 +2420,38 @@ const PRE_830_EXTRAS_TOOL: Readonly<Partial<Record<ToolName, ToolName>>> = {
  * as an older CLI rendered it: the spec's `model` as written (before aliases),
  * and before #830 another tool's extras (`PRE_830_EXTRAS_TOOL`).
  */
-export function agentOrigin(repoPath: string, stem: string, tool: ToolName, aliases: ModelAliases, scope: Scope): CopyOrigin {
+export function agentOrigin(teamConfig: Pick<TeamaiConfig, 'toolPaths'>, localConfig: LocalConfig, stem: string, target: AgentTool, aliases: ModelAliases): CopyOrigin {
+  const { scope } = localConfig;
+  const { tool, format } = target;
+
   const specOf = (content: Buffer, version: { path: string }): AgentSpec | null => {
     const file = path.posix.basename(version.path);
 
     if (file !== `${stem}.yaml`) return null;
     const parsed = parseAgentYaml(content.toString('utf-8'), file);
 
-    if (!parsed.ok || (parsed.spec.targets && !parsed.spec.targets.includes(tool))) return null;
+    if (!parsed.ok || !targetsTool(parsed.spec, target)) return null;
 
     return parsed.spec;
   };
 
-  const extrasTool = PRE_830_EXTRAS_TOOL[tool];
+  const extrasTool = PRE_830_EXTRAS_TOOL[format];
 
-  return {
-    repoPath,
+  const origin: CopyOrigin = {
+    repoPath: localConfig.repo.localPath,
     pathspec: `:(glob)agents/**/${stem}.*`,
+    alternatives: [AgentFolders.origin(localConfig, stem, tool)],
     renders: [
       (content, version) => {
         const spec = specOf(content, version);
-        const resolved = spec && renderResolved(spec, tool, aliases, scope);
+        const resolved = spec && renderResolved(spec, target, aliases, deliveryPlaceOf(teamConfig, localConfig));
 
         return resolved?.ok ? resolved.render.content : null;
       },
       (content, version) => {
         const spec = specOf(content, version);
 
-        return spec && renderForTool(spec, tool, undefined, scope).content;
+        return spec && renderForTool(spec, format, undefined, scope).content;
       },
       ...extrasTool ? [(content: Buffer, version: { path: string }) => {
         const spec = specOf(content, version);
@@ -2143,14 +2460,25 @@ export function agentOrigin(repoPath: string, stem: string, tool: ToolName, alia
       }] : [],
     ],
   };
+
+  if (BUILTIN_AGENT_NAMES.has(stem)) {
+    origin.builtin = true;
+    const shipped = shippedAgentRender(stem, format, scope);
+
+    if (shipped) origin.shipped = shipped.content;
+  }
+
+  return origin;
 }
 
 /** `agentOrigin` for a copy of a removed agent; for a tool teamai renders no agents for, the team agents verbatim. */
-export async function removedAgentOrigin(localConfig: LocalConfig, stem: string, tool: string): Promise<CopyOrigin> {
+export async function removedAgentOrigin(teamConfig: Pick<TeamaiConfig, 'toolPaths'>, localConfig: LocalConfig, stem: string, tool: string): Promise<CopyOrigin> {
   // A tool teamai renders no agents for still gets a proof: the team agents' own bytes, verbatim (#993).
-  if (!isAgentToolId(tool)) return { repoPath: localConfig.repo.localPath, pathspec: `:(glob)agents/**/${stem}.*` };
+  const format = agentFormatOf(tool);
 
-  return agentOrigin(localConfig.repo.localPath, stem, tool, await loadModelAliases(localConfig), localConfig.scope);
+  if (format === undefined) return { repoPath: localConfig.repo.localPath, pathspec: `:(glob)agents/**/${stem}.*`, alternatives: [AgentFolders.origin(localConfig, stem, tool)] };
+
+  return agentOrigin(teamConfig, localConfig, stem, { tool, format }, await loadModelAliases(localConfig));
 }
 
 /**
@@ -2158,17 +2486,17 @@ export async function removedAgentOrigin(localConfig: LocalConfig, stem: string,
  * teamai's to delete in a command the member ran (`teamai remove`,
  * `uninstall`; #993): a built-in's name, on `previous`, the checkout's
  * record, edited since or not, or a version of a team agent of that stem by
- * the team history, verbatim or as teamai rendered it for `tool`. Read-only.
+ * the team history, verbatim or as teamai rendered it for `tool`, an agent
+ * folder's `AGENT.md` included. Read-only.
  */
 export async function ownsAgentCopy(
-  localConfig: LocalConfig, file: string, stem: string, tool: string, previous: DeliveredHashes | undefined,
+  teamConfig: Pick<TeamaiConfig, 'toolPaths'>, localConfig: LocalConfig, file: string, stem: string, tool: string, previous: DeliveredHashes | undefined,
 ): Promise<boolean> {
   if (await isLink(file)) return false;
 
   if (BUILTIN_AGENT_NAMES.has(stem) || previous?.[file] !== undefined) return true;
-  const origin = await removedAgentOrigin(localConfig, stem, tool);
 
-  return isTeamaiCopy(file, origin);
+  return isTeamaiCopy(file, await removedAgentOrigin(teamConfig, localConfig, stem, tool));
 }
 
 /**
@@ -2178,16 +2506,17 @@ export async function ownsAgentCopy(
  */
 function renderResolved(
   spec: AgentSpec,
-  tool: ToolName,
+  target: AgentTool,
   aliases: ModelAliases,
-  scope: Scope,
+  place: DeliveryPlace,
 ): { ok: true; render: AgentRender } | { ok: false; reason: string } {
-  const resolution = resolveAgentModel(aliases, spec, tool);
+  const { scope } = place;
+  const resolution = resolveAgentModel(aliases, spec, target.tool, place);
 
   if (!resolution.ok) return resolution;
   const { ok: _ok, ...resolved } = resolution;
 
-  return { ok: true, render: renderWithModel(spec, tool, resolved, scope) };
+  return { ok: true, render: renderWithModel(spec, target.format, resolved, scope) };
 }
 
 /**
@@ -2247,7 +2576,7 @@ async function deliveredAndOutdated(ledger: DeliveryLedger, dest: string, conten
  * Record what `tool`'s copy of `stem` received. A legacy `.md` carries no
  * resolved model, so writing one over a YAML agent's copy drops that record.
  */
-function recordAgentModel(records: AgentModelRecords, stem: string, tool: ToolName, recorded: RecordedAgentModel | undefined): void {
+function recordAgentModel(records: AgentModelRecords, stem: string, tool: string, recorded: RecordedAgentModel | undefined): void {
   if (recorded) {
     records[stem] = { ...records[stem], [tool]: recorded };
 
@@ -2270,7 +2599,7 @@ function recordAgentModel(records: AgentModelRecords, stem: string, tool: ToolNa
 function warnAliasGone(
   item: ResourceItem,
   specModel: string,
-  renders: readonly { tool: ToolName; render: AgentRender }[],
+  renders: readonly { tool: string; render: AgentRender }[],
   records: Record<string, RecordedAgentModel> | undefined,
 ): void {
   if (!records) return;
@@ -2358,7 +2687,9 @@ function isLegacyAgent(item: AgentResourceItem): boolean {
  * different on-disk format (TOML), making a raw byte comparison always differ.
  */
 async function agentContentEqual(tool: string, localPath: string, teamPath: string, scope: Scope): Promise<boolean> {
-  if (!teamPath.endsWith('.yaml') || !isAgentToolId(tool)) {
+  const format = agentFormatOf(tool);
+
+  if (!teamPath.endsWith('.yaml') || format === undefined) {
     return fileContentEqual(localPath, teamPath);
   }
 
@@ -2371,6 +2702,6 @@ async function agentContentEqual(tool: string, localPath: string, teamPath: stri
 
   if (!parsed.ok) return false;
 
-  return localContent === renderForTool(parsed.spec, tool, undefined, scope).content;
+  return localContent === renderForTool(parsed.spec, format, undefined, scope).content;
 }
 

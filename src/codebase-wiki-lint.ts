@@ -1,11 +1,12 @@
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
+import { readRegularFile } from '@teamai/shared/regular-file';
 import path from 'node:path';
 
 import chalk from 'chalk';
 import { z } from 'zod';
 
 import { pathExists } from './utils/fs.js';
-import type { LintAssetGraph } from './lint-asset-graph.js';
+import type { LintResourceGraph } from './lint-resource-graph.js';
 
 /** The parts of graph-index.json the lint counts; a field of the wrong type reads as absent. */
 const LintedGraphSchema = z.object({
@@ -44,10 +45,10 @@ export interface WikiLintReport {
     connectivity: number;
   } | null;
   /**
-   * The member's asset-relation counts (#1562). Absent with standalone
-   * `--output` or when there is no member: then there is no asset data.
+   * The member's resource-relation counts (#1562). Absent with standalone
+   * `--output` or when there is no member: then there is no resource data.
    */
-  assetGraph?: LintAssetGraph;
+  resourceGraph?: LintResourceGraph;
 }
 
 export async function lintTeamwiki(opts: {
@@ -80,7 +81,7 @@ export async function lintTeamwiki(opts: {
     });
   } else {
     try {
-      const raw = await readFile(graphPath, 'utf-8');
+      const raw = await readRegularFile(graphPath, 'utf-8');
       graph = LintedGraphSchema.parse(JSON.parse(raw));
     } catch {
       addIssue({
@@ -163,7 +164,7 @@ export async function lintTeamwiki(opts: {
     });
   } else {
     try {
-      const raw = await readFile(manifestPath, 'utf-8');
+      const raw = await readRegularFile(manifestPath, 'utf-8');
       const manifest = JSON.parse(raw);
 
       if (manifest.lastScan) {
@@ -288,14 +289,14 @@ export function formatWikiLintReport(report: WikiLintReport): string {
     lines.push(`Total: ${report.summary.high} high, ${report.summary.medium} medium, ${report.summary.low} low, ${report.summary.info} info`);
   }
 
-  if (report.assetGraph) {
-    lines.push(formatAssetGraphLine(report.assetGraph));
+  if (report.resourceGraph) {
+    lines.push(formatResourceGraphLine(report.resourceGraph));
   }
 
   return lines.join('\n');
 }
 
-/** The one asset-count line `--lint` prints after the report (#1562). */
-export function formatAssetGraphLine(graph: LintAssetGraph): string {
-  return `Assets: ${graph.assetCount}, relations: ${graph.relationCount}, without a relation: ${graph.withoutRelation.length}, unresolved: ${graph.unresolved.length}`;
+/** The one resource-count line `--lint` prints after the report (#1562). */
+export function formatResourceGraphLine(graph: LintResourceGraph): string {
+  return `Resources: ${graph.resourceCount}, relations: ${graph.relationCount}, without a relation: ${graph.withoutRelation.length}, unresolved: ${graph.unresolved.length}`;
 }

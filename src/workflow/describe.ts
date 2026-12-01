@@ -1,18 +1,16 @@
 import { z } from 'zod';
 import { sameEnvName } from '../resources/env-key.js';
-import { mergeRequirements, negotiate, requiredEnvKeys, type Allow, type DriverCan, type EnvFacts, type InEffect, type Missing, type Setup } from './requirements.js';
+import { DefaultWorkflows } from '../default-workflows.js';
+import { isPinnedToHost, mergeRequirements, negotiate, requiredEnvKeys, type Allow, type DriverCan, type EnvFacts, type InEffect, type Missing, type Setup } from './requirements.js';
 import { stepWorkflow, workflowRunBy, type Invoke, type OutputSchema, type WorkflowDefinition, type WorkflowSource, type WorkflowStep } from './types.js';
-import { copyOf, opensCopy, resolveMode, roleLevelOf, runsInCheckout, writtenRole, type RoleLevel } from './workspace.js';
+import { confinedOf, copyOf, isRunLevel, levelsInside, opensCopy, roleLevelOf, runLevels, runsInCheckout, writesBranch, writtenRole, type RoleLevel } from './workspace.js';
 
 /**
- * Why a driver cannot run a workflow to its end: a step it takes works in the workspace copy `opener` opened, and a
- * later step it is held from for `missing` works in that copy too, which only the driver that took it may continue.
+ * Why a driver cannot run a workflow to its end: a step it takes works in a workspace copy, the one the run opened
+ * (`copy: 'run'`) or the one step `opener` opened (`copy: 'step'`), and a later step it is held from for `missing`
+ * works in that copy too, which only the driver that took it may continue.
  */
-export interface LocalRoute {
-  opener: string;
-  held: string;
-  missing: 'env' | 'tokens';
-}
+export type LocalRoute = { held: string; missing: 'env' | 'tokens' } & ({ copy: 'run' } | { copy: 'step'; opener: string });
 
 /** What a gated step does once its question is answered. */
 export type GateGuards =
@@ -42,7 +40,7 @@ function guardsOf(step: WorkflowStep, steps: WorkflowStep[], prefix: string): Ga
 
   if (step.interactive) return { kind: 'interactive' };
 
-  if (step.prompt !== undefined || step.promptFile !== undefined) return { kind: 'prompt' };
+  if (step.prompt !== undefined || step.promptFile !== undefined || step.answer !== undefined) return { kind: 'prompt' };
   const child = stepWorkflow(step);
 
   if (child) return child.kind === 'named' ? { kind: 'workflow', name: child.name } : { kind: 'workflow' };
@@ -50,6 +48,22 @@ function guardsOf(step: WorkflowStep, steps: WorkflowStep[], prefix: string): Ga
   if (step.end !== undefined) return prefix !== '' ? { kind: 'end', end: step.end, workflow: prefix.slice(0, -1) } : { kind: 'end', end: step.end };
 
   return { kind: 'none', waiting: steps.flatMap((other) => (other.needs?.includes(step.id) ? [`${prefix}${other.id}`] : [])) };
+}
+
+/**
+ * Whether a run described by `facts` needs an AI tool: a prompt, interactive or answer step, a scored step, or a step
+ * that runs a workflow another step produces, which may hold any of them. One that needs none runs on the host slot
+ * alone, as the built-in `host` driver does.
+ */
+export function needsAiTool(facts: Pick<WorkflowDescription['facts'], 'prompts' | 'scored' | 'produced'>): boolean {
+  return facts.prompts.length > 0 || facts.scored.length > 0 || facts.produced.length > 0;
+}
+
+/** Whether a run of `definition`, which runs the workflows in `workflows` by name, needs an AI tool, as `needsAiTool` says. */
+export function definitionNeedsAiTool(definition: WorkflowDefinition, workflows: Record<string, WorkflowDefinition>): boolean {
+  const none = new Set<string>();
+
+  return needsAiTool(describeWorkflow({ definition, source: 'team', workflows, ceiling: 1, can: {}, allow: {}, env: { declared: none, secrets: none, present: none } }).facts);
 }
 
 /** What a workflow will do, read from its definition before any run, as far as choosing how to start it needs. */
@@ -80,6 +94,10 @@ export interface WorkflowDescription {
     inWorkspace: string[];
     /** Steps whose succeeded passes a scorer judges, by path, with the scorers it lists. */
     scored: Array<{ step: string; scorers: string[] }>;
+    /** Prompt steps confined to a directory, by path, which only a confined tool or a fresh child answers. */
+    confined: string[];
+    /** `workflow: { from }` steps, by path: each runs a workflow an earlier step produces, whose steps nobody sees before the run. */
+    produced: string[];
     /**
      * Steps that open a pull request once they succeed, by path. `onto`: the delivering step whose branch the step's
      * own starts from, whose pull request it targets; without it, the pull request targets `base`.
@@ -95,9 +113,11 @@ export interface WorkflowDescription {
     budgets: Array<{ step?: string; tokens: number }>;
     /**
      * Each step that runs a command or a prompt, by path, with what the machine that runs it needs: the `requires.env`
-     * keys of the step and its setup, and the agent and `tool` of a prompt step, from which the driver picks its tool.
+     * keys of the step and its setup, its `requires.labels`, and the agent and `tool` of a prompt step, from which the
+     * driver picks its tool. `answer`: the step is an answer step, which the local driver runs on the member's AI tool.
+     * `host`: the step runs only on this machine (`isPinnedToHost`), as its `requires.host` or teamai's own pins keep it.
      */
-    runs: Array<{ step: string; executor: 'command' | 'prompt'; env: string[]; agent?: string; tool?: string }>;
+    runs: Array<{ step: string; executor: 'command' | 'prompt'; env: string[]; labels?: string[]; agent?: string; tool?: string; answer?: true; host?: true }>;
     /** Steps the describing driver is held from, by path, with what it lacks, and the `requires.env` keys they need. */
     held: Array<{ step: string; missing: Missing[]; env: string[] }>;
     localRoute?: LocalRoute;
@@ -111,33 +131,30 @@ type Gate = Facts['gates'][number];
 /** What the steps of one workflow in the tree run under, as the engine's scopes give it. */
 interface Scope {
   prefix: string;
-  /** The workflow steps around it, outermost first. */
-  ancestors: WorkflowStep[];
+  /** The workflow its steps belong to, as the engine's scope names it: an inline workflow's is the one around it. */
+  workflow: string;
   requires: InEffect;
   budgeted: boolean;
   setup?: Setup;
-  /** The step that opened the copy its steps work in, by path. */
-  copy?: string;
+  /** Who opened the copy its steps work in. */
+  copy?: CopyOpener;
   /** The `defaults.model` in effect, as the engine's scope keeps it. */
   defaultModel?: string;
-  /** The steps around it as the engine resolves a step's role from them, outermost first, and the `defaults.role` in effect. */
-  roleLevels: RoleLevel[];
+  /**
+   * The levels around its steps, outermost first, the run's own copy included (`runLevels`), as the engine places a
+   * step and resolves its role from them, and the `defaults.role` in effect.
+   */
+  around: RoleLevel[];
   defaultRole?: string;
 }
 
-/** Whether `step` leaves commits on a branch: it writes in a copy, or a step of the workflow it runs does. */
-function writes(step: WorkflowStep, ancestors: WorkflowStep[], childOf: (step: WorkflowStep) => { steps: WorkflowStep[] } | undefined): boolean {
-  const child = childOf(step);
-
-  if (child) return child.steps.some((inner) => writes(inner, [...ancestors, step], childOf));
-
-  return (step.prompt !== undefined || step.promptFile !== undefined || (step.workspace !== undefined && step.workspace !== 'read-only')) && resolveMode(step, ancestors) !== 'read-only';
-}
+/** The step that opened a copy, by path, or the run, as its workflow's header says `workspace: new`. */
+type CopyOpener = { kind: 'run' } | { kind: 'step'; path: string };
 
 /**
  * Describes `definition`, which runs the workflows in `workflows` by name, for a driver that declares `can`, under the
- * member's `allow` and this machine's `env`. A `for_each` with no `max_parallel` counts as `ceiling` wide, and so does a
- * run wider than it.
+ * member's `allow` and this machine's `env`. A `for_each` with no `max_parallel`, or a template one its inputs decide at
+ * start, counts as `ceiling` wide, and so does a run wider than it.
  */
 export function describeWorkflow(input: {
   definition: WorkflowDefinition; source: WorkflowSource; workflows: Record<string, WorkflowDefinition>; ceiling: number; can: DriverCan; allow: Allow; env: EnvFacts; base?: string;
@@ -152,7 +169,7 @@ export function describeWorkflow(input: {
   if (definition.timeout !== undefined) limit.timeout = definition.timeout;
 
   const facts: Facts = {
-    prompts: [], interactive: [], modeled: [], width: 0, gates: [], inWorkspace: [], scored: [], deliver: [], ...branch,
+    prompts: [], interactive: [], modeled: [], width: 0, gates: [], inWorkspace: [], scored: [], confined: [], produced: [], deliver: [], ...branch,
     requiresEnv: {
       keys: [...runEnvKeys],
       missingHere: [...runEnvKeys].filter((key) => sameEnvName(env.present, key) === undefined),
@@ -164,25 +181,35 @@ export function describeWorkflow(input: {
     held: [],
   };
 
-  /** By the step that opened each copy: whether the driver takes a step in it, and the first step in it the driver is held from. */
-  const copies = new Map<string, { taken: boolean; held?: { step: string; missing: LocalRoute['missing'] } }>();
+  /**
+   * By the opener of each copy, the one object every scope in that copy shares: whether the driver takes a step in it,
+   * and the first step in it the driver is held from.
+   */
+  const copies = new Map<CopyOpener, { taken: boolean; held?: { step: string; missing: LocalRoute['missing'] } }>();
   // Before a run, a `from` step's workflow does not exist yet.
-  const childOf = (step: WorkflowStep): { steps: WorkflowStep[] } | undefined => workflowRunBy({ workflows }, step, '');
+  const childOf = (step: WorkflowStep) => workflowRunBy({ workflows }, step, '');
 
   /** As the engine's `offerTerms` asks `negotiate`, so describe holds exactly what `next` would hold. */
   const offer = (step: WorkflowStep, path: string, scope: Scope): void => {
-    const hasContract = !runsInCheckout(step, scope.ancestors);
+    const hasContract = step.answer === undefined && !runsInCheckout(step, scope.around.map((level) => level.step));
     const requires = mergeRequirements(scope.requires, step.requires);
     const executor = step.command !== undefined ? 'command' : 'prompt';
     // The role of the copy it runs in, as the engine's `stepRoleOf` finds it; a role template stands for its item's role.
-    const runsWith = copyOf([...scope.roleLevels, roleLevelOf(step, scope.defaultRole)])?.runsWith;
+    const runsWith = copyOf([...scope.around, roleLevelOf(step, scope.defaultRole)])?.runsWith;
     const role = runsWith?.kind === 'role' ? writtenRole(runsWith.role) : undefined;
     const setupEnv = hasContract ? scope.setup?.requires?.env ?? [] : [];
     const run: Facts['runs'][number] = { step: path, executor, env: [...new Set([...requires.env ?? [], ...setupEnv])] };
 
+    if (requires.labels !== undefined) run.labels = requires.labels;
+
     if (executor === 'prompt' && step.agent !== undefined) run.agent = step.agent;
 
     if (executor === 'prompt' && step.tool !== undefined) run.tool = step.tool;
+
+    if (step.answer !== undefined) run.answer = true;
+    const pinned = isPinnedToHost({ step, executor, inShippedWorkflow: DefaultWorkflows.isShipped(scope.workflow), requires });
+
+    if (pinned) run.host = true;
     facts.runs.push(run);
 
     const negotiation = negotiate({
@@ -193,6 +220,8 @@ export function describeWorkflow(input: {
       maxTurns: step.maxTurns, setup: hasContract ? scope.setup : undefined,
       tool: step.tool,
       unattended: step.permissions === 'unattended',
+      answer: step.answer !== undefined,
+      pinned,
     }, can, allow, env);
 
     if (negotiation.kind === 'hold') facts.held.push({ step: path, missing: negotiation.missing, env: requires.env ?? [] });
@@ -219,7 +248,7 @@ export function describeWorkflow(input: {
 
         if (!found || seen.has(need)) continue;
         seen.add(need);
-        const writer = writes(found, scope.ancestors, childOf) ? found : startsFrom(found, seen);
+        const writer = writesBranch(found, scope.around, childOf) ? found : startsFrom(found, seen);
 
         if (writer) return writer;
       }
@@ -248,15 +277,17 @@ export function describeWorkflow(input: {
         }
       }
 
-      if (!child && step.end === undefined && !runsInCheckout(step, scope.ancestors)) facts.inWorkspace.push(path);
+      if (!child && step.end === undefined && step.answer === undefined && !runsInCheckout(step, scope.around.map((level) => level.step))) facts.inWorkspace.push(path);
 
-      if (step.prompt !== undefined || step.promptFile !== undefined) facts.prompts.push(path);
+      if (step.prompt !== undefined || step.promptFile !== undefined || step.answer !== undefined) facts.prompts.push(path);
 
       if (step.interactive) facts.interactive.push(path);
 
       if ((step.prompt !== undefined || step.promptFile !== undefined) && (z.string().safeParse(step.model).success || (step.model === undefined && step.agent === undefined && scope.defaultModel !== undefined))) facts.modeled.push(path);
 
       if (step.scorers && step.scorers.names.length > 0) facts.scored.push({ step: path, scorers: step.scorers.names });
+
+      if (confinedOf(step) !== undefined) facts.confined.push(path);
 
       if (step.deliver === 'pr') {
         const seen = new Set<string>();
@@ -280,20 +311,24 @@ export function describeWorkflow(input: {
         const limits = [step.forEach ? undefined : step.budget, named?.budget].flatMap((budget) => (budget ? [budget.tokens] : []));
 
         if (limits.length > 0) facts.budgets.push({ step: path, tokens: Math.min(...limits) });
+        const around = levelsInside(scope.around, roleLevelOf(step, scope.defaultRole), child);
+        const placed = around.at(-1)?.step;
         own = visit(child.steps, {
-          prefix: `${path}.`, ancestors: [...scope.ancestors, step],
+          prefix: `${path}.`,
+          workflow: named?.name ?? scope.workflow,
           requires: mergeRequirements(scope.requires, step.requires, named?.defaults?.requires),
           budgeted: scope.budgeted || step.budget !== undefined || named?.budget !== undefined,
           setup,
-          copy: opensCopy(step) ? path : scope.copy,
+          copy: placed && opensCopy(placed) ? { kind: 'step', path } : scope.copy,
           defaultModel,
-          roleLevels: [...scope.roleLevels, roleLevelOf(step, scope.defaultRole)],
+          around,
           defaultRole,
         });
-      } else if (step.command !== undefined || step.prompt !== undefined || step.promptFile !== undefined) {
+      } else if (step.command !== undefined || step.prompt !== undefined || step.promptFile !== undefined || step.answer !== undefined) {
         own = 1;
         offer(step, path, scope);
       } else if (stepWorkflow(step)?.kind === 'from') {
+        facts.produced.push(path);
         // Its workflow does not exist yet, but every step of it inherits what this one requires: a driver that lacks
         // that is held from the step itself, as from a step that runs in a copy of its own.
         const requires = mergeRequirements(scope.requires, step.requires);
@@ -308,25 +343,46 @@ export function describeWorkflow(input: {
 
       const level = Math.max(-1, ...(step.needs ?? []).map((need) => levels.get(need) ?? -1)) + 1;
       levels.set(step.id, level);
-      widths[level] = (widths[level] ?? 0) + (step.forEach ? (step.forEach.maxParallel ?? ceiling) * own : own);
+      const declared = step.forEach?.maxParallel;
+      const itemWidth = declared === undefined || declared instanceof Object ? ceiling : declared;
+      widths[level] = (widths[level] ?? 0) + (step.forEach ? itemWidth * own : own);
     }
 
     return Math.max(0, ...widths.map((width) => width ?? 0));
   };
 
   const top: Scope = {
-    prefix: '', ancestors: [], requires: mergeRequirements(definition.defaults?.requires), budgeted: definition.budget !== undefined,
+    prefix: '', workflow: definition.name, requires: mergeRequirements(definition.defaults?.requires), budgeted: definition.budget !== undefined,
     setup: definition.setup,
     defaultModel: definition.defaults?.model,
-    roleLevels: [],
+    around: runLevels(definition).map((step) => roleLevelOf(step, definition.defaults?.role)),
     defaultRole: definition.defaults?.role,
   };
+
+  if (top.around.some((level) => isRunLevel(level.step))) top.copy = { kind: 'run' };
 
   // The finally steps run under the same scope once the steps settled, never beside them.
   facts.width = Math.min(ceiling, Math.max(visit(definition.steps, top), visit(definition.finally ?? [], top)));
   const route = [...copies].find(([, copy]) => copy.taken && copy.held);
 
-  if (route?.[1].held) facts.localRoute = { opener: route[0], held: route[1].held.step, missing: route[1].held.missing };
+  if (route?.[1].held) {
+    const [opener, { held }] = route;
+
+    switch (opener.kind) {
+      case 'run':
+        facts.localRoute = { copy: 'run', held: held.step, missing: held.missing };
+        break;
+      case 'step':
+        facts.localRoute = { copy: 'step', opener: opener.path, held: held.step, missing: held.missing };
+        break;
+      default: {
+        const unhandled: never = opener;
+
+        return unhandled;
+      }
+    }
+  }
+
   const { name, description, alias, invoke, inputs } = definition;
 
   const aliased: Pick<WorkflowDescription, 'alias'> = {};

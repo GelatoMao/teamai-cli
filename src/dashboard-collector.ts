@@ -4,50 +4,29 @@ import path from 'node:path';
 import { toolHome } from './tool-home.js';
 import readline from 'node:readline';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { log } from './utils/logger.js';
+import { log } from '@teamai/shared/log';
 import { deriveDispatchSessionId } from './utils/session-id.js';
 import { resolveHookCwd } from './utils/hook-cwd.js';
 import { ensureDir } from './utils/fs.js';
 import { repoKeys, repoLabel } from './utils/repo-attribution.js';
 import { isProcessAlive, resolveMonitorPid } from './pid-monitor.js';
-import { normalizeToolName } from './utils/tool-names.js';
-import { redactWithEnv } from './utils/redact.js';
+import { isCodexTool, normalizeToolName } from './utils/tool-names.js';
+import { redactWithEnv } from '@teamai/shared/redact';
+import { openRegularFile, readRegularFile } from '@teamai/shared/regular-file';
 import { acquireLock, releaseLock } from './update.js';
-import {
-  DASHBOARD_COMPACTION_THRESHOLD,
-  DASHBOARD_IDLE_TIMEOUT_MS,
-  DASHBOARD_STALE_TIMEOUT_MS,
-  DASHBOARD_STOPPED_DISPLAY_MS,
-  CORRECTION_WINDOW_MS,
-  CORRECTION_KEYWORDS,
-  INTERVENTION_SCAN_MAX_BYTES,
-  TRANSCRIPT_INTERRUPT_PREFIX,
-  TRANSCRIPT_SYSTEM_PREFIXES,
-  stripInjectedPrompt,
-  TRANSCRIPT_REJECT_MARKERS,
-  COPILOT_TOOL_ID,
-  getDataHome,
-  emptyTokenUsage,
-  addTokenUsage,
-  totalTokens,
-  type DashboardEvent,
-  type DashboardEventType,
-  type DashboardSession,
-  type TokenUsage,
-  type SessionMetrics,
-  type RequestCostMetrics,
-  type LocalConfig,
-  type JsonValue,
-} from './types.js';
-import { getUserHome } from './utils/home.js';
+import { DASHBOARD_COMPACTION_THRESHOLD, DASHBOARD_IDLE_TIMEOUT_MS, DASHBOARD_STALE_TIMEOUT_MS, DASHBOARD_STOPPED_DISPLAY_MS, CORRECTION_WINDOW_MS, CORRECTION_KEYWORDS, TRANSCRIPT_INTERRUPT_PREFIX, TRANSCRIPT_SYSTEM_PREFIXES, stripInjectedPrompt, TRANSCRIPT_REJECT_MARKERS, TRANSCRIPT_HOST_BLOCK_MARKERS, COPILOT_TOOL_ID, getDataHome, getMachineDashboardDir, type DashboardEvent, type DashboardEventType, type DashboardSession, type SessionMetrics, type RequestCostMetrics, type LocalConfig } from './types.js';
+import type { JsonValue } from '@teamai/shared/json';
+import { INTERVENTION_SCAN_MAX_BYTES, emptyTokenUsage, addTokenUsage, totalTokens, type TokenUsage } from '@teamai/tool-core/tokens';
+import { getUserHome } from '@teamai/shared/home';
 import type { HeadState } from './utils/git.js';
 import type { SessionRun } from './launch-context.js';
 import { SessionOutcomeEventSchema, uniqueOutcomes, type SessionOutcomeEvent, type WorkOutcome } from './outcomes.js';
 import { readCopilotShutdown } from './token-usage/formats/copilot-shutdown.js';
-import { isTokenFormatId, readTokenUsage, type TokenRequest } from './token-usage/index.js';
+import { type TokenRequest } from '@teamai/tool-core/tokens';
 import { priceTokens } from './token-usage/pricing.js';
-import { isToolId, TOOLS, type ToolDescriptor } from './tools.js';
+import { descriptorOf, toolOf } from './tool-registry.js';
 import { HookStdinSchema, type HookStdin } from './hook-dispatch.js';
+import type { ShippedDescriptor } from './tools.js';
 
 // ─── Event collection data flow ─────────────────────────
 //
@@ -107,7 +86,7 @@ export async function readLastAssistantOutput(transcriptPath: string): Promise<s
     const readSize = Math.min(fileSize, TRANSCRIPT_TAIL_BYTES);
     const offset = Math.max(0, fileSize - readSize);
 
-    const fh = await fs.promises.open(transcriptPath, 'r');
+    const fh = await openRegularFile(transcriptPath);
 
     try {
       const buffer = Buffer.alloc(readSize);
@@ -209,14 +188,14 @@ type PricedRequestRecord = Extract<LocalRequestRecord, { costMicros: number }>;
 const isPriced = (record: LocalRequestRecord): record is PricedRequestRecord => record.costMicros !== null;
 
 /**
- * Where the dashboard reads `tool`'s token usage: its TOOLS entry's `tokens`.
- * A tool TOOLS does not list is read as a Claude transcript, as every Stop
- * transcript was before tools named their format.
+ * Where the dashboard reads `tool`'s token usage: its TOOLS entry's `tokens`, or for an instance the entry of the tool
+ * it extends. A tool TOOLS does not list is read as a Claude transcript, as every Stop transcript was before tools named
+ * their format.
  */
-function tokenSourceOf(tool: string): ToolDescriptor['tokens'] {
-  const id = tool.toLowerCase();
+function tokenSourceOf(tool: string): ShippedDescriptor['tokens'] {
+  const base = toolOf(tool.toLowerCase())?.base;
 
-  return isToolId(id) ? TOOLS[id].tokens : 'claude-jsonl';
+  return base === undefined ? 'claude-jsonl' : descriptorOf(base).tokens;
 }
 
 /** A request's catalog cost with its cache reads billed as input, less its catalog cost. */
@@ -305,7 +284,7 @@ async function recordTokenRequests(
 /**
  * Scan a full transcript once at Stop time and collect cumulative, idempotent
  * snapshots of:
- * - interrupt:  user message whose text starts with "[Request interrupted by user"
+ * - interrupt:  Claude user interrupt markers or Cursor user-aborted turn_ended records
  * - toolReject: tool_result with is_error=true marked as a user rejection
  * - prompts:    genuine human prompt turns (user entries with real text, excluding
  *               interrupts, tool_results, and meta/sidechain entries).
@@ -385,6 +364,12 @@ export function isHumanPromptEntry(entry: TranscriptEntry): boolean {
   });
 }
 
+const StopTranscriptEntrySchema = TranscriptEntrySchema.extend({
+  role: z.string().optional().catch(undefined),
+  status: z.string().optional().catch(undefined),
+  error: z.string().optional().catch(undefined),
+});
+
 async function scanJsonlTranscriptOnce(transcriptPath: string): Promise<TranscriptScanResult> {
   let interrupt = 0;
   let toolReject = 0;
@@ -403,20 +388,20 @@ async function scanJsonlTranscriptOnce(transcriptPath: string): Promise<Transcri
     }
 
     const rl = readline.createInterface({
-      input: fs.createReadStream(transcriptPath, { encoding: 'utf-8' }),
+      input: (await openRegularFile(transcriptPath)).createReadStream({ encoding: 'utf-8' }),
       crlfDelay: Infinity,
     });
 
     for await (const line of rl) {
       const trimmed = line.trim();
 
-      // Cheap pre-filter: friction and prompts are on user records only.
-      if (!trimmed || !trimmed.includes('"user"')) continue;
+      // Cursor puts aborts on turn_ended records, not user messages.
+      if (!trimmed || (!trimmed.includes('"user"') && !trimmed.includes('"turn_ended"'))) continue;
 
-      let entry: TranscriptEntry;
+      let entry: z.infer<typeof StopTranscriptEntrySchema>;
 
       try {
-        const parsed = TranscriptEntrySchema.safeParse(JSON.parse(trimmed));
+        const parsed = StopTranscriptEntrySchema.safeParse(JSON.parse(trimmed));
 
         if (!parsed.success) continue;
         entry = parsed.data;
@@ -424,9 +409,18 @@ async function scanJsonlTranscriptOnce(transcriptPath: string): Promise<Transcri
         continue;
       }
 
-      if (entry.type !== 'user') continue;
+      if (entry.type === 'turn_ended') {
+        if (entry.status === 'aborted'
+          || (entry.status === 'error' && (entry.error === 'User aborted request' || entry.error === 'user_stopped_generation'))) interrupt++;
 
-      if (isHumanPromptEntry(entry)) prompts++;
+        continue;
+      }
+
+      const entryType = entry.type ?? entry.role;
+
+      if (entryType !== 'user') continue;
+
+      if (isHumanPromptEntry({ ...entry, type: entryType })) prompts++;
       const content = entry.message?.content;
 
       if (!Array.isArray(content)) continue;
@@ -440,6 +434,12 @@ async function scanJsonlTranscriptOnce(transcriptPath: string): Promise<Transcri
             : Array.isArray(item.content)
               ? item.content.map((c) => c.text ?? '').join(' ')
               : item.content;
+
+          // A call the host blocked before it ran is neither the member
+          // rejecting it nor the AI failing at it, so it counts as neither:
+          // Claude Code's auto-mode classifier timing out is the host's
+          // problem, not friction the member can document (#1821).
+          if (TRANSCRIPT_HOST_BLOCK_MARKERS.some((m) => text.includes(m))) continue;
 
           if (TRANSCRIPT_REJECT_MARKERS.some((m) => text.includes(m))) {
             toolReject++;
@@ -456,10 +456,6 @@ async function scanJsonlTranscriptOnce(transcriptPath: string): Promise<Transcri
   }
 
   return { interrupt, toolReject, toolError, prompts };
-}
-
-function isCodexTool(tool: string | undefined): boolean {
-  return tool !== undefined && tool.toLowerCase().includes('codex');
 }
 
 const COPILOT_USAGE_TAIL_BYTES = 256 * 1024;
@@ -520,7 +516,7 @@ async function readLatestCopilotUsageFromTail(
     if (stat.size === 0) return { shutdownObserved: false };
     const readSize = Math.min(stat.size, COPILOT_USAGE_TAIL_BYTES);
     const offset = stat.size - readSize;
-    const fh = await fs.promises.open(transcriptPath, 'r');
+    const fh = await openRegularFile(transcriptPath);
 
     try {
       const buffer = Buffer.alloc(readSize);
@@ -616,7 +612,7 @@ async function findCopilotRunMarkerAfter(
 
     const readSize = stat.size - startOffset;
     const offset = startOffset;
-    const fh = await fs.promises.open(transcriptPath, 'r');
+    const fh = await openRegularFile(transcriptPath);
 
     try {
       const buffer = Buffer.alloc(readSize);
@@ -678,7 +674,7 @@ async function readCopilotUsageForRun(
     // totals are safer than rereading an unbounded log on every retry.
     if (stat.size - marker.offset > COPILOT_RUN_SCAN_BYTES) return latest;
 
-    const stream = fs.createReadStream(transcriptPath, {
+    const stream = (await openRegularFile(transcriptPath)).createReadStream({
       start: marker.offset, encoding: 'utf-8',
     });
 
@@ -771,7 +767,7 @@ async function readCodebuddyIndexPrompts(transcriptPath: string): Promise<number
     const stat = await fs.promises.stat(transcriptPath);
 
     if (stat.size === 0 || stat.size > INTERVENTION_SCAN_MAX_BYTES) return null;
-    const index = CodebuddyIndex.safeParse(JSON.parse(await fs.promises.readFile(transcriptPath, 'utf-8')));
+    const index = CodebuddyIndex.safeParse(JSON.parse(await readRegularFile(transcriptPath, 'utf-8')));
 
     return index.success ? index.data.messages.filter((m) => m.role === 'user').length : null;
   } catch (e) {
@@ -869,7 +865,7 @@ async function scanCodebuddyBlobs(
 
       if (stat.size === 0 || stat.size > INTERVENTION_SCAN_MAX_BYTES) continue;
 
-      const raw = await fs.promises.readFile(blobPath, 'utf-8');
+      const raw = await readRegularFile(blobPath, 'utf-8');
 
       const blob = CodebuddyBlobSchema.safeParse(JSON.parse(raw));
 
@@ -1214,8 +1210,11 @@ export async function parseHookEvent(
   // Token usage, in the format the tool's TOOLS entry names.
   const tokenSource = tokenSourceOf(tool);
 
-  if (eventType === 'stop' && options?.readUsage !== false && isTokenFormatId(tokenSource)) {
-    const reading = await readTokenUsage(tokenSource, { transcriptPath: stopTranscript, sessionId });
+  // The token readers load every tool family, so they load here, at a Stop, not in each hook that loads this module.
+  const tokenReaders = eventType === 'stop' && options?.readUsage !== false ? await import('./token-usage/index.js') : undefined;
+
+  if (tokenReaders?.isTokenFormatId(tokenSource)) {
+    const reading = await tokenReaders.readTokenUsage(tokenSource, { transcriptPath: stopTranscript, sessionId });
 
     if (totalTokens(reading.tokens) > 0) {
       event.tokens = reading.tokens;
@@ -1244,7 +1243,7 @@ export async function parseHookEvent(
         if (boundary > 0) {
           const tailSize = Math.min(boundary, COPILOT_USAGE_TAIL_BYTES);
           const tail = Buffer.alloc(tailSize);
-          const fh = await fs.promises.open(transcriptPath, 'r');
+          const fh = await openRegularFile(transcriptPath);
 
           try {
             await fh.read(tail, 0, tailSize, boundary - tailSize);
@@ -1372,13 +1371,13 @@ export async function parseHookEvent(
 
 // ─── JSONL persistence ──────────────────────────────────
 
-/** Get events path (evaluated at call time). */
-function getEventsPath(): string {
-  return path.join(getUserHome(), '.teamai', 'dashboard', 'events.jsonl');
+/** Events log path (evaluated at call time). */
+export function getEventsPath(): string {
+  return path.join(getMachineDashboardDir(), 'events.jsonl');
 }
 
 function getRequestsPath(): string {
-  return path.join(getUserHome(), '.teamai', 'dashboard', 'requests.jsonl');
+  return path.join(getMachineDashboardDir(), 'requests.jsonl');
 }
 
 /** A request log line, or undefined for a partial or malformed one. */
@@ -1399,7 +1398,7 @@ export async function readLocalRequestRecords(): Promise<Map<string, LocalReques
   const records = new Map<string, LocalRequestRecord>();
 
   try {
-    const content = await fs.promises.readFile(getRequestsPath(), 'utf-8');
+    const content = await readRegularFile(getRequestsPath(), 'utf-8');
 
     for (const line of content.split('\n')) {
       const record = parseRequestLine(line);
@@ -1464,7 +1463,7 @@ export async function reconcileRequestLog(
     let existing = '';
 
     try {
-      existing = await fs.promises.readFile(requestsPath, 'utf-8');
+      existing = await readRegularFile(requestsPath, 'utf-8');
     } catch {
       // First write.
     }
@@ -1590,7 +1589,7 @@ async function foldPendingEvents(eventsPath: string): Promise<void> {
     const pendingPath = path.join(dir, name);
 
     try {
-      const content = await fs.promises.readFile(pendingPath, 'utf-8');
+      const content = await readRegularFile(pendingPath, 'utf-8');
 
       if (!content.endsWith('\n')) continue;
       const timestamp = Date.parse(pendingTimestampOf(content));
@@ -1607,7 +1606,7 @@ async function foldPendingEvents(eventsPath: string): Promise<void> {
     try {
       const id = pendingIdOf(content);
       folded ??= new Set(
-        (await fs.promises.readFile(eventsPath, 'utf-8').catch(() => '')).split('\n').map(pendingIdOf).filter((i) => i !== undefined),
+        (await readRegularFile(eventsPath, 'utf-8').catch(() => '')).split('\n').map(pendingIdOf).filter((i) => i !== undefined),
       );
 
       if (id === undefined || !folded.has(id)) {
@@ -1729,7 +1728,7 @@ async function readEventsRaw(filePath: string): Promise<DashboardEvent[]> {
 async function readLogRaw(filePath: string): Promise<{ events: DashboardEvent[]; outcomes: Array<{ timestamp: string; line: string }> }> {
   const events: DashboardEvent[] = [];
   const outcomes: Array<{ timestamp: string; line: string }> = [];
-  const content = await fs.promises.readFile(filePath, 'utf-8').catch(() => '');
+  const content = await readRegularFile(filePath, 'utf-8').catch(() => '');
 
   for (const line of content.split('\n')) {
     const trimmed = line.trim();
@@ -1753,12 +1752,12 @@ async function readLogRaw(filePath: string): Promise<{ events: DashboardEvent[];
   return { events, outcomes };
 }
 
-/** How long compaction keeps a session outcome line: past the 6 hours a session takes to finish, and the dashboard's month. */
+/** How long compaction keeps a session outcome line: past the idle a session takes to finish, 7 days at most, and the dashboard's month. */
 export const SESSION_OUTCOME_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** The session outcome events of the log at `eventsPath` (the default log when absent), in file order. */
 export async function readSessionOutcomes(eventsPath?: string): Promise<SessionOutcomeEvent[]> {
-  const content = await fs.promises.readFile(eventsPath ?? getEventsPath(), 'utf-8').catch(() => '');
+  const content = await readRegularFile(eventsPath ?? getEventsPath(), 'utf-8').catch(() => '');
   const outcomes: SessionOutcomeEvent[] = [];
 
   for (const line of content.split('\n')) {
@@ -2165,7 +2164,7 @@ export function aggregateSessionMetrics(
       lastTranscript.set(event.sessionId, event.transcriptPath);
     }
 
-    if (event.tokenScope === 'transcript' || (isCodexTool(event.tool) && event.transcriptPath !== undefined)) {
+    if (event.tokenScope === 'transcript' || (event.tool !== undefined && isCodexTool(event.tool) && event.transcriptPath !== undefined)) {
       rolloutSessions.add(event.sessionId);
     }
 
@@ -2380,7 +2379,7 @@ export async function compactEvents(eventsPath?: string): Promise<void> {
     // no side files to fold it must not create the lock at all — the state it
     // would lock may be a sandbox another test (or a rolling state dir) is
     // deleting concurrently.
-    const pre = await fs.promises.readFile(filePath, 'utf-8').catch(() => null);
+    const pre = await readRegularFile(filePath, 'utf-8').catch(() => null);
 
     if (pre === null) return;
     const preLines = pre.split('\n').filter(l => l.trim());
@@ -2396,7 +2395,7 @@ export async function compactEvents(eventsPath?: string): Promise<void> {
       // Replace the file itself, not a symlink to it.
       const target = await fs.promises.realpath(filePath).catch(() => filePath);
       await removeOrphanTemps(target);
-      const content = await fs.promises.readFile(target, 'utf-8');
+      const content = await readRegularFile(target, 'utf-8');
       const lines = content.split('\n').filter(l => l.trim());
 
       if (lines.length < DASHBOARD_COMPACTION_THRESHOLD) return;
@@ -2479,8 +2478,8 @@ interface RecordedScope {
   cwd?: string;
   /** The last event's data home key, with the `projectAnchor` of that same event. */
   scope?: { key: string; anchor: string | undefined };
-  /** The last `projectAnchor` the session recorded (#809's attribution rule). */
-  projectAnchor?: string;
+  /** The last `repoAnchor` the session recorded (#809's attribution rule). */
+  repoAnchor?: string;
 }
 
 const recordedScopes = new Map<string, Promise<RecordedScope>>();
@@ -2504,7 +2503,7 @@ function recordedScope(sessionId: string, cwd: string): Promise<RecordedScope> {
       return {
         cwd: scoped?.cwd ?? own.find((e) => e.cwd)?.cwd,
         scope: scoped?.dataHomeKey ? { key: scoped.dataHomeKey, anchor: scoped.projectAnchor } : undefined,
-        projectAnchor: (here.find((e) => e.projectAnchor) ?? own.find((e) => e.projectAnchor))?.projectAnchor,
+        repoAnchor: (here.find((e) => e.projectAnchor) ?? own.find((e) => e.projectAnchor))?.projectAnchor,
       };
     });
     recordedScopes.set(key, known);
@@ -2629,9 +2628,9 @@ async function checkoutOf(anchor: string): Promise<string | undefined> {
   if (!fs.existsSync(anchor)) return undefined;
 
   if (fs.existsSync(path.join(anchor, '.git'))) return anchor;
-  const { checkoutForProjectAnchor } = await import('./utils/git.js');
+  const { checkoutForRepoAnchor } = await import('./utils/git.js');
 
-  return await checkoutForProjectAnchor(anchor) ?? undefined;
+  return await checkoutForRepoAnchor(anchor) ?? undefined;
 }
 
 /**
@@ -2642,13 +2641,13 @@ async function checkoutOf(anchor: string): Promise<string | undefined> {
  * to open, it is the last anchor the session recorded there, else anywhere
  * (#810). Both event writers go through here.
  */
-export async function eventProjectAnchor(cwd: string | undefined, sessionId: string): Promise<string | undefined> {
+export async function eventRepoAnchor(cwd: string | undefined, sessionId: string): Promise<string | undefined> {
   if (!cwd) return undefined;
 
-  if (!fs.existsSync(cwd)) return (await recordedScope(sessionId, cwd)).projectAnchor;
+  if (!fs.existsSync(cwd)) return (await recordedScope(sessionId, cwd)).repoAnchor;
   const { resolveAnchors } = await import('./utils/git.js');
 
-  return (await resolveAnchors(cwd))?.projectAnchor;
+  return (await resolveAnchors(cwd))?.repoAnchor;
 }
 
 /** How long a session start waits for `git status` before recording no git state. */
@@ -2704,14 +2703,57 @@ export async function addGitStateAtStart(event: DashboardEvent, known?: HeadStat
 }
 
 /**
+ * The hook payload field in which a Stop's background pass hands its readers, the session's end record and this event,
+ * the one git status it ran: a state with its branch (null on a detached HEAD), or null when it found none.
+ */
+export const GIT_AT_STOP_PAYLOAD_KEY = 'teamai_git_at_stop';
+
+const GitAtStopPayloadSchema = z.object({ head: z.string(), dirty: z.boolean(), branch: z.string().nullable() });
+
+/** The git state a Stop's background pass read once for its readers. */
+export type GitStateAtStop = z.infer<typeof GitAtStopPayloadSchema>;
+
+/** The git state `payload` carries from its Stop's one read: a state, null for none, undefined when it carries none. */
+export function gitStateAtStopIn(payload: HookStdin): GitStateAtStop | null | undefined {
+  if (!(GIT_AT_STOP_PAYLOAD_KEY in payload)) return undefined;
+  const state = GitAtStopPayloadSchema.safeParse(payload[GIT_AT_STOP_PAYLOAD_KEY]);
+
+  return state.success ? state.data : null;
+}
+
+/**
+ * The commit `cwd` has checked out at a Stop, whether tracked files have changes, and the branch, from one `git status`,
+ * or null when it has no commit, git fails (a bare repository), or it takes longer than its time cap.
+ */
+export async function readGitStateAtStop(cwd: string): Promise<GitStateAtStop | null> {
+  const { getHeadAndBranch } = await import('./utils/git.js');
+  const abort = AbortSignal.timeout(GIT_STATE_TIMEOUT_MS);
+  // A git killed at the cap is still waited for while a child of it holds the pipe, so the cap ends the wait itself.
+  const capped = new Promise<null>((resolve) => abort.addEventListener('abort', () => resolve(null), { once: true }));
+  const read = await Promise.race([getHeadAndBranch(cwd, abort).catch(() => null), capped]);
+
+  return read && { ...read.state, branch: read.branch };
+}
+
+/**
  * Add to a `stop` event the commit its `cwd` has checked out, and the branch, so the commits a session made are the
  * range from its start's `gitAtStart` to its last Stop's `gitHead`, and its pull request that of the last branch a Stop
  * recorded, known without reading the checkout as it is when the session is folded (#1387). Other events, events with
  * no cwd, and a cwd with no commit or whose git fails or times out are left as they are; a detached HEAD records no
  * branch.
  */
-export async function addGitHeadAtStop(event: DashboardEvent): Promise<void> {
+export async function addGitHeadAtStop(event: DashboardEvent, known?: GitStateAtStop | null): Promise<void> {
   if (event.type !== 'stop' || !event.cwd) return;
+
+  if (known) {
+    event.gitHead = known.head;
+
+    if (known.branch) event.gitBranch = known.branch;
+
+    return;
+  }
+
+  // Nothing handed over, or a status that failed (a bare repository) or passed its cap (a very large checkout).
   const { getCurrentBranch, getHeadCommit } = await import('./utils/git.js');
   const abort = AbortSignal.timeout(GIT_STATE_TIMEOUT_MS);
   // A git killed at the cap is still waited for while a child of it holds the pipe (a wrapper's), so the cap ends the
@@ -2772,13 +2814,13 @@ export async function dashboardReport(toolArg?: string): Promise<void> {
 
   event.dataHomeKey = scopeKey;
 
-  const [projectAnchor] = await Promise.all([
-    eventProjectAnchor(event.cwd, event.sessionId),
+  const [repoAnchor] = await Promise.all([
+    eventRepoAnchor(event.cwd, event.sessionId),
     addGitStateAtStart(event, gitStateIn(hookData)),
-    addGitHeadAtStop(event),
+    addGitHeadAtStop(event, gitStateAtStopIn(hookData)),
   ]);
 
-  event.projectAnchor = projectAnchor;
+  event.projectAnchor = repoAnchor;
   const { sessionRun } = await import('./launch-context.js');
   Object.assign(event, sessionRun(process.env));
   await appendEvent(event);

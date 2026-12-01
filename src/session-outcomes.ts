@@ -2,7 +2,7 @@
  * What the member's finished sessions delivered, folded into the usage report once each (#1387).
  *
  *   report ─ fold(): each member session of the scope's log → its facts in reported-outcomes.json, until it is
- *            │       finished (6 hours idle, or unattended at a drain); a finished one gets its outcomes (learnings recorded for it, commits
+ *            │       finished (idle for teamai-finished-sessions's idle, or unattended at a drain); a finished one gets its outcomes (learnings recorded for it, commits
  *            │       its member made, the open pull request holding one, as a report found it) and adds to its
  *            │       (run mode, kind) rows
  *            └ push confirmed ─ markReported(): flagged reported, and a `counted` session outcome event written
@@ -18,15 +18,15 @@ import { RunModeSchema } from './launch-context.js';
 import { appendEvent, dataHomeKey, readSessionOutcomes, SESSION_OUTCOME_RETENTION_MS, sessionRuns } from './dashboard-collector.js';
 import { addCounts, uniqueOutcomes, type SessionOutcomeEvent, type SessionUsage, type WorkOutcome } from './outcomes.js';
 import { interventionsEntry, promptTokensEntry, snapshotPathIn, type ReportedInterventions, type ReportedPromptTokens } from './session-owners.js';
-import { FINISHED_AFTER_MS } from './session-flow/session-work.js';
+import { SessionCaptures } from './session-flow/captures.js';
 import { getDataHome, type DashboardEvent, type LocalConfig, type UserOutcomeStats } from './types.js';
 import { pathExists, readJson, writeJson } from './utils/fs.js';
-import { checkoutForProjectAnchor, getCurrentBranch, getDefaultBranch, getHeadCommit } from './utils/git.js';
-import { log } from './utils/logger.js';
+import { checkoutForRepoAnchor, getCurrentBranch, getDefaultBranch, getHeadCommit } from './utils/git.js';
+import { log } from '@teamai/shared/log';
 import { CommitIdSchema } from './workflow/delivery-schema.js';
 import { findDelivered } from './workflow/pr-delivery.js';
 import { PrUrlSchema } from './workflow/pr-url.js';
-import { git } from './workflow/worktree.js';
+import { git, gitAnswer } from './workflow/worktree.js';
 
 const GIT_TIMEOUT_MS = 10_000;
 
@@ -36,7 +36,7 @@ const FactsSchema = z.object({
   tool: z.string().optional(),
   runMode: RunModeSchema.optional(),
   cwd: z.string().optional(),
-  /** The repository `cwd` is in (`projectAnchor`), whose other checkouts still hold its commits once `cwd` is removed. */
+  /** The repository `cwd` is in (`repoAnchor`), whose other checkouts still hold its commits once `cwd` is removed. */
   anchor: z.string().optional(),
   /** Its first start, and the head that start saw: none in a repository with no commit yet, or when git failed. */
   startedAt: z.string().optional(),
@@ -105,13 +105,13 @@ async function readBaseline(config: LocalConfig): Promise<Record<string, Entry> 
   return parsed.success ? parsed.data : undefined;
 }
 
-function isIdle(facts: Facts, now: number): boolean {
-  return Date.parse(facts.activeAt) + FINISHED_AFTER_MS <= now;
+function isIdle(facts: Facts, now: number, idleMs: number): boolean {
+  return Date.parse(facts.activeAt) + idleMs <= now;
 }
 
-/** Idle for 6 hours, or unattended at a drain: an ephemeral runner's sessions are counted before the job ends. */
-function isFinished(facts: Facts, { now, drain }: Pick<FoldInput, 'now' | 'drain'>): boolean {
-  return isIdle(facts, now) || (drain !== undefined && facts.runMode === 'unattended');
+/** Idle for `idleMs`, or unattended at a drain: an ephemeral runner's sessions are counted before the job ends. */
+function isFinished(facts: Facts, { now, drain }: Pick<FoldInput, 'now' | 'drain'>, idleMs: number): boolean {
+  return isIdle(facts, now, idleMs) || (drain !== undefined && facts.runMode === 'unattended');
 }
 
 /** The facts the scope's member events give each session, merged over what an earlier report kept. */
@@ -189,7 +189,7 @@ async function scopeOutcomes(input: FoldInput): Promise<SessionOutcomeEvent[]> {
 async function checkoutOf(facts: Facts): Promise<string | undefined> {
   if (facts.cwd && await pathExists(facts.cwd)) return facts.cwd;
 
-  return facts.anchor ? await checkoutForProjectAnchor(facts.anchor) ?? undefined : undefined;
+  return facts.anchor ? await checkoutForRepoAnchor(facts.anchor) ?? undefined : undefined;
 }
 
 /** `facts` with the head and branch `cwd` has checked out now, as its Stop would record them. */
@@ -248,9 +248,10 @@ async function lookUpPr({ cwd, branch, commits }: { cwd: string; branch: string;
   if (branch === target) return undefined;
 
   const pushed = await Promise.all(commits.map(async (sha) =>
-    (await git(cwd, ['merge-base', '--is-ancestor', sha, `refs/remotes/origin/${branch}`], { timeoutMs: GIT_TIMEOUT_MS })).code === 0));
+    gitAnswer(await git(cwd, ['merge-base', '--is-ancestor', sha, `refs/remotes/origin/${branch}`], { timeoutMs: GIT_TIMEOUT_MS })).said));
 
-  if (!pushed.includes(true)) return undefined;
+  // A git that did not start gave no answer, so nothing is cached.
+  if (!pushed.includes('yes') || pushed.includes('nothing')) return undefined;
   const found = await findDelivered(cwd, { branch, target });
 
   switch (found.kind) {
@@ -273,6 +274,7 @@ async function lookUpPr({ cwd, branch, commits }: { cwd: string; branch: string;
 async function fold(input: FoldInput): Promise<OutcomeFold> {
   const outcomes = await scopeOutcomes(input);
   const kept = await readBaseline(input.config);
+  const { ms: idleMs } = await SessionCaptures.finishedAfter(input.config);
   const baseline = kept ?? {};
   // Written on the first report even with no session, so a later one never takes its sessions for an earlier release's.
   let changed = kept === undefined;
@@ -284,7 +286,7 @@ async function fold(input: FoldInput): Promise<OutcomeFold> {
     const facts = merged(entry?.facts, seen);
 
     // A drain's first report is an ephemeral runner's every report, so only idle sessions are an earlier release's.
-    if (kept === undefined && isIdle(facts, input.now)) {
+    if (kept === undefined && isIdle(facts, input.now, idleMs)) {
       baseline[sessionId] = { reported: true };
     } else if (JSON.stringify(facts) !== JSON.stringify(entry?.facts)) {
       baseline[sessionId] = { reported: false, facts };
@@ -295,7 +297,7 @@ async function fold(input: FoldInput): Promise<OutcomeFold> {
   if (changed) await writeJson(baselinePath(input.config), baseline);
 
   const pending = Object.entries(baseline).flatMap(([sessionId, entry]) =>
-    (entry.reported ? [] : [{ sessionId, facts: entry.facts, isDue: isFinished(entry.facts, input) }]));
+    (entry.reported ? [] : [{ sessionId, facts: entry.facts, isDue: isFinished(entry.facts, input, idleMs) }]));
 
   // A session's pull request is looked up at each report until one is found, so one merged before the session is
   // finished still counts, and once more when it is; the answer is kept for a report whose push fails.

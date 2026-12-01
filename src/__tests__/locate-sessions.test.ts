@@ -2,15 +2,16 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { installOf, locate, sessionStoreDir } from '../locate.js';
 import type { Host } from '../tool-home.js';
-import { describeLocateMatrix, type FilesRow, type OtherRow } from './helpers/locate-matrix.js';
+import { describeLocateMatrix, type FilesRow, type OtherRow, type Spot } from './helpers/locate-matrix.js';
 
 const CODEBUDDY_SOURCE = '@tencent-ai/codebuddy-code 2.176.0 dist/codebuddy.js: resolveCliHomeDir() is CODEBUDDY_CONFIG_DIR, else ~/.codebuddy; getHomeProjectsDir() joins "projects", "all project transcripts (.jsonl)"';
 const OPENCODE_SOURCE = 'opencode v2.1.2 binary, Global.Path: data = (XDG_DATA_HOME || ~/.local/share)/opencode';
 const PI_SOURCE = 'Pi 1.4.0: v3 JSONL under PI_CODING_AGENT_SESSION_DIR, else the resolved agent home/sessions';
 const OMP_SOURCE = 'Oh My Pi 18.12.6: Pi v3 JSONL under PI_CODING_AGENT_SESSION_DIR, else the resolved profile agent home/sessions';
+const HERMES_SOURCE = 'Hermes Agent 0.1.0: state.db in the resolved Hermes home (hermes_state_common.py and session_export.py)';
 const IGNORED_ROOT = 'toolRoots takes claude, codex, cursor-data and cursor-config only (RELOCATABLE_TOOLS): an entry for an internal build is ignored for its store as for its other files';
 
-const store = (tool: string, at: `~/${string}` | `/${string}`, rest: Omit<Partial<FilesRow>, 'tool' | 'writes' | 'reads'> = {}): FilesRow => ({
+const store = (tool: string, at: Spot, rest: Omit<Partial<FilesRow>, 'tool' | 'writes' | 'reads'> = {}): FilesRow => ({
   tool, scope: 'user', existingDirs: [], installed: null, gates: 'none',
   writes: [at], reads: [{ at, when: 'always' }],
   source: 'issue #1221 matrix, Sessions column',
@@ -20,6 +21,7 @@ const store = (tool: string, at: `~/${string}` | `/${string}`, rest: Omit<Partia
 const ROWS: readonly (FilesRow | OtherRow)[] = [
   store('claude', '~/.claude/projects'),
   store('claude', '~/.claude-work/projects', { toolRoots: { claude: '~/.claude-work' }, source: 'CLAUDE_CONFIG_DIR recorded by teamai init (RELOCATABLE_TOOLS)' }),
+  store('claude', '/opt/claude-config/projects', { toolRoots: { claude: '/opt/claude-config' }, source: 'CLAUDE_CONFIG_DIR outside HOME, recorded by teamai init: Claude Code keeps its sessions in the projects directory of its config dir wherever that is' }),
   store('claude', '~/.claude-work/projects', { scope: 'project', userToolRoots: { claude: '~/.claude-work' }, source: 'a project config that records no toolRoots follows the user config (resolveMemberToolRoots)' }),
   store('claude-internal', '~/.claude-internal/projects'),
   store('claude-internal', '~/.claude-internal/projects', { toolRoots: { 'claude-internal': '~/.ci-work' }, source: IGNORED_ROOT }),
@@ -46,11 +48,13 @@ const ROWS: readonly (FilesRow | OtherRow)[] = [
   store('qoder-cn', '/qodercn-cli/.qoder-cn/projects', { env: { QODERCN_CLI_HOME: '/qodercn-cli' }, source: 'Qoder CN: QODERCN_CLI_HOME supplies the parent of .qoder-cn' }),
   store('qoder-cn', '/qodercn/projects', { scope: 'project', env: { QODERCN_CONFIG_DIR: '/qodercn' }, source: 'Qoder CN: project sessions use the user-view store' }),
   store('qoder-cn', '/qodercn-cli/.qoder-cn/projects', { scope: 'project', env: { QODERCN_CLI_HOME: '/qodercn-cli' }, source: 'Qoder CN: project sessions use the user-view store under QODERCN_CLI_HOME/.qoder-cn' }),
-  store('workbuddy', '~/.workbuddy/projects', { source: 'WorkBuddy: <uuid>.jsonl and <uuid>.meta.json under ~/.workbuddy/projects (session-flow/adapters/workbuddy.ts)' }),
+  store('workbuddy', '~/.workbuddy/projects', { source: 'WorkBuddy: <uuid>.jsonl and <uuid>.meta.json under ~/.workbuddy/projects (packages/tool-codebuddy/src/workbuddy-adapter.ts)' }),
   store('opencode', '~/.local/share/opencode', { source: OPENCODE_SOURCE }),
   store('opencode', '/data/opencode', { env: { XDG_DATA_HOME: '/data' }, source: OPENCODE_SOURCE }),
   store('opencode', '~/.local/share/opencode', { env: { XDG_CONFIG_HOME: '/xdg' }, source: `${OPENCODE_SOURCE}: the config home does not move the data directory` }),
-  { tool: 'copilot', scope: 'user', channel: 'none', existingDirs: [], installed: null, gates: 'none', source: 'issue #1221 matrix: Copilot keeps sessions teamai reads none of (+s)' },
+  store('copilot', '~/.copilot/session-state', { source: 'Copilot CLI 1.0.107: <COPILOT_HOME or ~/.copilot>/session-state/<id>/events.jsonl' }),
+  store('copilot', '/copilot/session-state', { env: { COPILOT_HOME: '/copilot' }, source: 'Copilot CLI 1.0.107: COPILOT_HOME moves the session-state store' }),
+  store('copilot', '/copilot/session-state', { scope: 'project', env: { COPILOT_HOME: '/copilot' }, source: 'Copilot CLI 1.0.107: project sessions use the user-view store under COPILOT_HOME' }),
   store('pi', '~/.pi/agent/sessions', { source: PI_SOURCE }),
   store('pi', '/pi-agent/sessions', { env: { PI_CODING_AGENT_DIR: '/pi-agent' }, source: PI_SOURCE }),
   store('pi', '/pi-agent/sessions', { scope: 'project', env: { PI_CODING_AGENT_DIR: '/pi-agent' }, source: `${PI_SOURCE}; project sessions use the user-view store` }),
@@ -65,7 +69,19 @@ const ROWS: readonly (FilesRow | OtherRow)[] = [
   store('omp', '~/.omp-alt/profiles/work/agent/sessions', { scope: 'project', envLiterals: { PI_CONFIG_DIR: '.omp-alt', PI_PROFILE: 'work' }, source: `${OMP_SOURCE}; project sessions use the user-view store` }),
   store('omp', '/omp-sessions', { env: { PI_CODING_AGENT_SESSION_DIR: '/omp-sessions' }, source: OMP_SOURCE }),
   store('omp', '/omp-sessions', { scope: 'project', env: { PI_CODING_AGENT_SESSION_DIR: '/omp-sessions' }, source: `${OMP_SOURCE}; project sessions use the user-view store` }),
-  store('joycode', '~/.joycode/sessions', { source: 'JoyCode: rollout JSONL under ~/.joycode/sessions (session-flow/adapters/codex.ts)' }),
+  store('hermes', '~/.hermes', { platforms: ['darwin', 'linux'], source: HERMES_SOURCE }),
+  store('hermes', '~/.hermes', { scope: 'project', platforms: ['darwin', 'linux'], source: `${HERMES_SOURCE}; project sessions use the user-view store` }),
+  store('hermes', '$LOCALAPPDATA/hermes', { platforms: ['win32'], source: HERMES_SOURCE }),
+  store('hermes', '$LOCALAPPDATA/hermes', { scope: 'project', platforms: ['win32'], source: `${HERMES_SOURCE}; project sessions use the user-view store` }),
+  store('hermes', '/moved', { env: { HERMES_HOME: '/moved' }, source: HERMES_SOURCE }),
+  store('hermes', '/moved', { scope: 'project', env: { HERMES_HOME: '/moved' }, source: `${HERMES_SOURCE}; project sessions use the user-view store` }),
+  store('hermes', '~/.hermes-moved', { platforms: ['darwin', 'linux'], envLiterals: { HERMES_DATA_DIR_SUFFIX: '-moved' }, source: HERMES_SOURCE }),
+  store('hermes', '~/.hermes-moved', { scope: 'project', platforms: ['darwin', 'linux'], envLiterals: { HERMES_DATA_DIR_SUFFIX: '-moved' }, source: `${HERMES_SOURCE}; project sessions use the user-view store` }),
+  store('hermes', '$LOCALAPPDATA/hermes-moved', { platforms: ['win32'], envLiterals: { HERMES_DATA_DIR_SUFFIX: '-moved' }, source: HERMES_SOURCE }),
+  store('hermes', '$LOCALAPPDATA/hermes-moved', { scope: 'project', platforms: ['win32'], envLiterals: { HERMES_DATA_DIR_SUFFIX: '-moved' }, source: `${HERMES_SOURCE}; project sessions use the user-view store` }),
+  store('hermes', '/moved/hermes', { platforms: ['win32'], env: { LOCALAPPDATA: '/moved' }, source: HERMES_SOURCE }),
+  store('hermes', '/moved/hermes', { scope: 'project', platforms: ['win32'], env: { LOCALAPPDATA: '/moved' }, source: `${HERMES_SOURCE}; project sessions use the user-view store` }),
+  store('joycode', '~/.joycode/sessions', { source: 'JoyCode: rollout JSONL under ~/.joycode/sessions (packages/tool-core/src/formats/codex.ts)' }),
   store('joycode', '/joycode/sessions', { env: { JOYCODE_HOME: '/joycode' }, source: 'JoyCode Desktop: JOYCODE_HOME moves the rollout store' }),
   store('joycode', '/joycode/sessions', { scope: 'project', env: { JOYCODE_HOME: '/joycode' }, source: 'JoyCode Desktop: project sessions use the user-view store under JOYCODE_HOME' }),
   { tool: 'my-tool', scope: 'user', channel: 'unknown', existingDirs: [], installed: null, gates: 'none', source: 'a custom tool id has no descriptor' },
@@ -76,7 +92,7 @@ describeLocateMatrix('sessions', ROWS);
 describe('a session store on Windows when HOME is not the profile home', () => {
   const host: Host = {
     platform: 'win32', path: path.win32, home: 'D:\\member', profileHome: 'C:\\Users\\member', env: {}, toolHomes: { kind: 'missing' },
-    cwd: () => 'D:\\repo', exists: async () => false, readJson: async () => ({ kind: 'missing' }),
+    cwd: () => 'D:\\repo', exists: async () => false, readOpenclawConfig: async () => ({ kind: 'missing' }),
     realpath: async (file) => file, readText: async () => null, existsNow: () => false, readTextNow: () => null, userToolRoots: async () => undefined,
   };
   const at = (toolRoots: Record<string, string>) => installOf({ toolPaths: {} }, { scope: 'user', repo: {}, toolRoots });
@@ -85,7 +101,7 @@ describe('a session store on Windows when HOME is not the profile home', () => {
     const located = await locate('cursor', 'sessions', at({}), host);
 
     expect(located.channel === 'files' && located.own?.path).toBe('C:\\Users\\member\\.cursor\\projects');
-    expect(sessionStoreDir('cursor', {}, host)).toBe('C:\\Users\\member\\.cursor\\projects');
+    expect(sessionStoreDir('cursor', { kind: 'recorded', toolRoots: {} }, host)).toBe('C:\\Users\\member\\.cursor\\projects');
   });
 
   it('keeps a recorded root, which teamai init accepted under HOME', async () => {

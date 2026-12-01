@@ -1,6 +1,7 @@
 import { z } from 'zod';
-import { type JsonValue, type MRData, type MRFetchOptions, type MRThread } from '../../types.js';
-import { log } from '../../utils/logger.js';
+import { type MRData, type MRFetchOptions, type MRThread } from '../../types.js';
+import type { JsonValue } from '@teamai/shared/json';
+import { log } from '@teamai/shared/log';
 import { pruneThreads } from '../mr-threads.js';
 import { getGitLabToken, gitlabBaseUrl } from './gitlab-api.js';
 import { resolveGitLabHost } from './repo-url.js';
@@ -92,7 +93,20 @@ function normalizeHost(host: string): string {
 function hostMatchesConfigured(urlHost: string): boolean {
   // Resolved lazily so a changed GITLAB_URL / TEAMAI_GITLAB_HOST (or a test
   // stubbing it) takes effect without re-importing this module.
-  return normalizeHost(urlHost) === normalizeHost(resolveGitLabHost());
+  const normalized = normalizeHost(urlHost);
+
+  if (normalized === normalizeHost(resolveGitLabHost())) return true;
+
+  // A bare TEAMAI_GITLAB_HOST override (e.g. `gitlab.corp`) is a documented,
+  // valid pairing with a ported GITLAB_URL (e.g. `https://gitlab.corp:8443`).
+  // gitlabBaseUrl() already asserts the two name the same host, so accepting
+  // the GITLAB_URL host here keeps the SSRF guard intact while allowing the
+  // MR URL to carry that port.
+  try {
+    return normalized === normalizeHost(new URL(gitlabBaseUrl()).host);
+  } catch {
+    return false;
+  }
 }
 
 const GitLabUserSchema = z.object({ username: z.string() });
@@ -173,7 +187,6 @@ async function fetchGitLabDiscussions(
   enc: string,
   mrIid: string,
   headers: Record<string, string>,
-  commentMarker?: string,
 ): Promise<MRThread[]> {
   const threads: MRThread[] = [];
 
@@ -193,7 +206,7 @@ async function fetchGitLabDiscussions(
     if (!resp.headers.get('x-next-page')) break;
   }
 
-  return pruneThreads(threads, commentMarker);
+  return pruneThreads(threads);
 }
 
 /**
@@ -296,7 +309,7 @@ export async function fetchGitLabMR(url: string, opts: MRFetchOptions = {}): Pro
 
   if (opts.discussions !== false) {
     try {
-      discussions = await fetchGitLabDiscussions(apiBase, enc, mrIid, headers, opts.commentMarker);
+      discussions = await fetchGitLabDiscussions(apiBase, enc, mrIid, headers);
     } catch (err) {
       log.warn(`Review threads not read (${err instanceof Error ? err.message : String(err)}); the learning is extracted without them`);
     }

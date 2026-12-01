@@ -4,7 +4,7 @@ import os from 'node:os';
 import fse from 'fs-extra';
 
 const mockWarn = vi.fn();
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: (...args: unknown[]) => mockWarn(...args), error: vi.fn(), success: vi.fn() },
 }));
 const mockRemoteBranchExists = vi.fn();
@@ -285,7 +285,7 @@ describe('reconcilePlacementRecords', () => {
     });
 
     it('reads the default branch through a ref when the checkout is somewhere else', async () => {
-      // A single-repo member on a feature branch cut before the placement merged.
+      // A member in self mode on a feature branch cut before the placement merged.
       git(['init', '-q', '-b', 'main']);
       await commitFile('README.md', 'seed\n', 'seed');
       git(['checkout', '-q', '-b', 'feature']);

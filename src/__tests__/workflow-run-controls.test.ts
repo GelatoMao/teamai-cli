@@ -1,17 +1,56 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { log } from '../utils/logger.js';
-import type { LocalConfig } from '../types.js';
-import { syncWorkflowDefinitions } from '../workflow/cache.js';
+import { spawn } from 'node:child_process';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { syncScorersThenWorkflows } from '../scorers/team-sync.js';
+import { log } from '@teamai/shared/log';
+import { getDataHome, type LocalConfig } from '../types.js';
 import { leaseNext, parseNextPayload, parseReport, reportAttempt, startRun, type NextOptions } from '../workflow/engine.js';
-import { callerProvenance, cancelRun, respondProvenance, respondToHitl, retryStep } from '../workflow/run-controls.js';
+import { callerProvenance, cancelRun, endRunsPartOf, respondProvenance, respondToHitl, retryStep } from '../workflow/run-controls.js';
 import { pendingRecords } from '../workflow/records.js';
 import { projectRun } from '../workflow/snapshot.js';
-import { readRun, runFilePath } from '../workflow/store.js';
+import { attemptDir, AttemptIdSchema, readRun, RunIdSchema, runFilePath, runsRemovalLockIn, runScratchDir, takeRunLock, withRunnerLock } from '../workflow/store.js';
+import { recordGroup, signalGroup } from '@teamai/shared/process-group';
+import { attemptRun } from '../workflow/runtimes/attempt.js';
+import type { DriverCan } from '../workflow/requirements.js';
+import type { StepRuntime } from '@teamai/runtime-protocol/step-runtime';
+import { soleEntry } from './helpers/runtime-entry.js';
 import type { RunState, WorkflowEnvelope } from '../workflow/types.js';
 import { knownSecrets } from '../env-resolution.js';
+import { acquireLock, releaseLock } from '../update.js';
+
+/** A stop of what an attempt left on a step runtime, which a test may answer in place of the runtime's driver. */
+const stopLeft = vi.hoisted(() => ({ instead: undefined as undefined | (() => Promise<string | undefined>) }));
+
+vi.mock('../workflow/runtimes/cancelled.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../workflow/runtimes/cancelled.js')>();
+
+  return { ...actual, stopLeftAttempt: async (...args: Parameters<typeof actual.stopLeftAttempt>) => (stopLeft.instead ? stopLeft.instead() : actual.stopLeftAttempt(...args)) };
+});
+
+/** Opens a place for `attempt` of `run` on a step runtime of driver "remote", as a driver does before the step runs there. */
+async function openOnRemote(config: LocalConfig, run: string, attempt: string): Promise<void> {
+  const runtime: StepRuntime<DriverCan> = {
+    name: 'remote',
+    init: async () => ({ ok: true, can: {}, launchesAgents: false }),
+    open: async (_request, onAccepted) => {
+      await onAccepted('h-1');
+
+      return { kind: 'ready', handle: 'h-1' };
+    },
+    exec: async () => ({ kind: 'exited', code: 1, stdout: '' }),
+    prompt: async () => ({ kind: 'cancelled' }),
+    cancel: async () => {},
+    collect: async () => ({ ok: true }),
+    reattach: async () => ({ kind: 'alive', ops: [] }),
+    close: async () => ({ ok: true }),
+    dispose: async () => {},
+  };
+  const opened = await attemptRun({ config, run: RunIdSchema.parse(run), attempt: AttemptIdSchema.parse(attempt), runtime, entry: soleEntry(runtime), driver: 'remote' }).open({ worktree: '/work', readonly: [], result: '/work/out', runDir: '/work/scratch', toolHome: {} });
+
+  expect(opened).toEqual({ ok: true, handle: 'h-1' });
+}
 
 const roots: string[] = [];
 const driver = { kind: 'test', machine: 'test', workspace: '/work' };
@@ -38,7 +77,7 @@ async function fixture(steps: string, header = '') {
   const config: LocalConfig = { repo: { localPath: path.join(root, 'repo'), remote: 'local', kind: 'self' }, username: 'tester', scope: 'project', additionalRoles: [], projectRoot: root, dataHome: path.join(root, 'data') };
   fs.mkdirSync(path.join(config.repo.localPath, 'workflows'), { recursive: true });
   fs.writeFileSync(path.join(config.repo.localPath, 'workflows/build.yaml'), `schemaVersion: v1alpha1\nname: build\ndescription: Run controls.\n${header}steps:\n${steps}\n`);
-  const synced = await syncWorkflowDefinitions(config);
+  const synced = await syncScorersThenWorkflows(config);
   expect(synced.invalid).toEqual([]);
   const started = await startRun(config, 'build', header.includes('after:') ? { items: [{ id: 'one', after: [] }, { id: 'two', after: ['one'] }] } : header.includes('inputs:') ? { items: [{ name: 'one' }] } : {}, { secrets: await knownSecrets(config) });
   if ('error' in started) throw new Error(started.error.message);
@@ -92,7 +131,7 @@ describe('workflow HITL', () => {
     expect(lease.step).toBe('work');
     expect(data(await f.next({ ...hitl, running: [lease.attempt], canTakeLease: false } as NextOptions)).hitl.step).toBe('finish');
     await f.respond('finish', 'no');
-    expect((await f.state()).steps[0]?.status).toBe('skipped');
+    expect((await f.state()).steps[0]).toMatchObject({ status: 'skipped', message: 'Step "finish" was skipped: its approval was answered no.' });
     await f.report(lease);
     expect(data(await f.next()).done).toMatchObject({ run: f.id, outcome: 'succeeded' });
   });
@@ -119,6 +158,35 @@ describe('workflow HITL', () => {
     expect(state.status).toBe(status);
     expect(state.answer).toEqual(choice ? { choice, channel, agent: false, at: expect.any(String) } : undefined);
     if (state.status === 'failed') expect(state.failure?.code).toBe('hitl_required');
+  });
+
+  it.each([
+    ['approve: { message: Go?, required: true }', true],
+    ['choose: { message: Pick, options: [one, two] }', true],
+    ['choose: { message: Pick, options: [one, two], default: one }', false],
+  ])('keeps %s waiting for a person for a driver without HITL that hands runs to a person (auto_approve=%s), held for hitl', async (hitlSpec, auto) => {
+    const f = await fixture(`  - id: ask\n    ${hitlSpec}`);
+    const next = data(await leaseNext(f.config, f.id, driver, { handoff: { kind: 'offers' }, autoApprove: auto })) as unknown as { wait: { held: unknown[] } };
+    expect(next.wait.held).toEqual([{ step: 'ask', reason: 'step "ask" needs hitl, which this driver does not declare', missing: ['hitl'] }]);
+    expect((await f.state()).steps[0]).toMatchObject({ status: 'waiting' });
+  });
+
+  it('holds an interactive step for hitl from a driver that hands runs to a person, and fails it hitl_required once the driver could not offer the run to a person', async () => {
+    const f = await fixture('  - id: pair\n    interactive: true\n    prompt: Pair on it.');
+    const held = data(await leaseNext(f.config, f.id, driver, { handoff: { kind: 'offers' } })) as unknown as { wait: { held: Array<{ step: string; missing: string[] }> } };
+    expect(held.wait.held).toEqual([expect.objectContaining({ step: 'pair', missing: expect.arrayContaining(['hitl']) })]);
+    expect(data(await leaseNext(f.config, f.id, driver, { handoff: { kind: 'unoffered', reason: 'its team repo has no teamai-reports' } }))).toHaveProperty('done');
+    expect((await f.state()).steps[0]).toMatchObject({ status: 'failed', failure: { code: 'hitl_required', message: expect.stringContaining(`Step "pair" needs a person, and run ${f.id} could not be offered to one: its team repo has no teamai-reports.`) } });
+  });
+
+  it('fails a step that waits for a person with hitl_required once the driver could not offer the run to one, saying why and how to continue it', async () => {
+    const f = await fixture('  - id: ask\n    approve: { message: Go?, required: true }');
+    await leaseNext(f.config, f.id, driver, { handoff: { kind: 'offers' } });
+    expect(data(await leaseNext(f.config, f.id, driver, { handoff: { kind: 'unoffered', reason: 'teamai-reports could not be reached' } }))).toHaveProperty('done');
+    expect((await f.state()).steps[0]).toMatchObject({ status: 'failed', failure: {
+      code: 'hitl_required',
+      message: `Step "ask" needs a person, and run ${f.id} could not be offered to one: teamai-reports could not be reached. Its state is on this machine. Retry the step here, then resume the run where a person answers: teamai workflow retry ${f.id} ask; then teamai workflow resume ${f.id}`,
+    } });
   });
 
   it('requires a terminal answer for a required HITL request, and validates choice and pass', async () => {
@@ -215,6 +283,7 @@ describe('workflow cancellation', () => {
     const cancelled = data(await cancelRun(f.config, f.id, await knownSecrets(f.config), 'nested'));
     expect(cancelled.cancelled.attempts).toEqual([lease.attempt]);
     expect((await f.state()).steps.map((s) => s.status)).toEqual(['cancelled', 'cancelled', 'skipped']);
+    expect((await f.state()).steps[2]).toMatchObject({ message: 'Step "nested.pending" was skipped before it started: Cancelled by teamai workflow cancel' });
     expect(await f.report(lease)).toMatchObject({ error: { code: 'lease_cancelled' } });
   });
 
@@ -228,8 +297,132 @@ describe('workflow cancellation', () => {
   });
 });
 
+describe('a run part of a step', () => {
+  it('is cancelled once its step ended while teamai removes runs on this machine', async () => {
+    const outer = await fixture('  - id: work\n    command: echo work');
+    const lease = data(await outer.next()).lease;
+    const partOf = { run: RunIdSchema.parse(outer.id), attempt: AttemptIdSchema.parse(lease.attempt) };
+    fs.mkdirSync(attemptDir(outer.config, partOf.run, partOf.attempt), { recursive: true });
+    const secrets = await knownSecrets(outer.config);
+    const started = await startRun(outer.config, 'build', {}, { secrets, partOf });
+    if ('error' in started) throw new Error(started.error.message);
+    await cancelRun(outer.config, outer.id, secrets, 'work');
+    const removal = runsRemovalLockIn(getDataHome(outer.config));
+    expect(await acquireLock(removal)).toBe(true);
+
+    try {
+      await endRunsPartOf(outer.config, partOf);
+    } finally {
+      await releaseLock(removal);
+    }
+
+    expect(await readRun(outer.config, String(started.data.run))).toMatchObject({ status: 'cancelled' });
+  }, 30_000);
+
+  it('is left to a warning that names the step when the runs part of it cannot be listed, so the step\'s own stop goes on', async () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const outer = await fixture('  - id: work\n    command: echo work');
+    const lease = data(await outer.next()).lease;
+    const partOf = { run: RunIdSchema.parse(outer.id), attempt: AttemptIdSchema.parse(lease.attempt) };
+    fs.mkdirSync(attemptDir(outer.config, partOf.run, partOf.attempt), { recursive: true });
+    fs.writeFileSync(path.join(attemptDir(outer.config, partOf.run, partOf.attempt), 'parts'), '');
+
+    await endRunsPartOf(outer.config, partOf);
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(`The runs part of attempt ${partOf.attempt} of run ${partOf.run} could not be listed, so none was ended (`));
+  });
+});
 
 describe('workflow retry', () => {
+  it.skipIf(process.platform === 'win32')('stops the process a cancelled attempt left before opening its next pass', async () => {
+    const f = await fixture('  - id: work\n    command: echo work');
+    const lease = data(await f.next()).lease;
+    const directory = attemptDir(f.config, RunIdSchema.parse(f.id), AttemptIdSchema.parse(lease.attempt));
+    fs.mkdirSync(directory, { recursive: true });
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore', windowsHide: true });
+    const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+    onTestFinished(async () => {
+      if (child.pid !== undefined) child.kill('SIGKILL');
+      await closed;
+    });
+    await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+    const pid = child.pid;
+    if (pid === undefined) throw new Error('The detached command has no pid.');
+    recordGroup(child, directory);
+    const group = path.join(directory, `group-${pid}.json`);
+    expect(JSON.parse(fs.readFileSync(group, 'utf8'))).toMatchObject({ pid });
+    await cancelRun(f.config, f.id, {}, 'work');
+    expect(signalGroup(pid, 0)).toBe('sent');
+
+    expect(data(await retryStep(f.config, f.id, {}, 'work')).retried.pass).toBe(2);
+    expect(signalGroup(pid, 0)).toBe('gone');
+    expect(fs.existsSync(group)).toBe(false);
+  });
+
+  it.each(['leased', 'cancelled', 'timed out'])('does not replace a %s attempt while its recorded process may still run', async (status) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const now = Date.now();
+    const f = await fixture('  - id: work\n    command: echo work\n    timeout: 1s');
+    const lease = data(await f.next()).lease;
+    const directory = attemptDir(f.config, RunIdSchema.parse(f.id), AttemptIdSchema.parse(lease.attempt));
+    fs.mkdirSync(directory, { recursive: true });
+    const group = path.join(directory, 'group-424242.json');
+    // A different pid namespace gives this machine no way to confirm the old process stopped.
+    fs.writeFileSync(group, JSON.stringify({ pid: 424242, spawnedAt: now, pidNamespace: 'pid:[1]' }));
+
+    if (status === 'cancelled') await cancelRun(f.config, f.id, {}, 'work');
+    else if (status === 'timed out') {
+      vi.setSystemTime(now + 2000);
+      await f.next();
+    }
+
+    const before = await f.state();
+    expect(await retryStep(f.config, f.id, {}, 'work')).toMatchObject({
+      error: { code: 'not_retryable', message: expect.stringContaining('could not confirm that process 424242') },
+    });
+    expect(await f.state()).toEqual(before);
+    expect(fs.existsSync(group)).toBe(true);
+
+    fs.rmSync(group);
+    expect(data(await retryStep(f.config, f.id, {}, 'work')).retried.pass).toBe(2);
+  });
+
+  it('does not reset the dependency cone while a dependent attempt may still run', async () => {
+    const f = await fixture("  - id: work\n    command: echo work\n  - id: later\n    needs: [work]\n    if: steps.work.outcome == 'failed'\n    command: echo later");
+    await f.report(data(await f.next()).lease, 'failed');
+    const lease = data(await f.next()).lease;
+    expect(lease.step).toBe('later');
+    const directory = attemptDir(f.config, RunIdSchema.parse(f.id), AttemptIdSchema.parse(lease.attempt));
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, 'group-424242.json'), JSON.stringify({ pid: 424242, spawnedAt: Date.now(), pidNamespace: 'pid:[1]' }));
+    const before = await f.state();
+
+    expect(await retryStep(f.config, f.id, {}, 'work')).toMatchObject({
+      error: { code: 'not_retryable', message: expect.stringContaining('Step "later" cannot run again yet') },
+    });
+    expect(await f.state()).toEqual(before);
+  });
+
+  it.each(['driver', 'runner'])('leaves the process of an attempt with a live %s to its owner to stop', async (owner) => {
+    const f = await fixture('  - id: work\n    command: echo work');
+    const lease = data(await f.next()).lease;
+    const run = RunIdSchema.parse(f.id);
+    const attempt = AttemptIdSchema.parse(lease.attempt);
+    const directory = attemptDir(f.config, run, attempt);
+    fs.mkdirSync(directory, { recursive: true });
+    const group = path.join(directory, 'group-424242.json');
+    fs.writeFileSync(group, JSON.stringify({ pid: 424242, spawnedAt: Date.now(), pidNamespace: 'pid:[1]' }));
+    const retry = async () => {
+      expect(data(await retryStep(f.config, f.id, {}, 'work')).retried.pass).toBe(2);
+      expect((await f.state()).cancelledAttempts).toContain(lease.attempt);
+      expect(fs.existsSync(group)).toBe(true);
+    };
+
+    if (owner === 'driver') expect(await takeRunLock(f.config, run, retry, { waitMs: 0 })).toMatchObject({ kind: 'held' });
+    else await withRunnerLock(f.config, run, attempt, retry);
+  });
+
   it.each(['cancelled', 'failed', 'succeeded'])('points to resume after reopening a %s run', async (outcome) => {
     const f = await fixture(outcome === 'succeeded'
       ? '  - id: work\n    choose: { message: Go?, options: [go, stop] }'
@@ -355,6 +548,42 @@ describe('workflow retry', () => {
     expect(data(await f.next()).lease.step).toBe('work');
   });
 
+  it('does not run a failed step again while the driver that runs the run has not closed the place its attempt holds on a step runtime', async () => {
+    const f = await fixture('  - id: work\n    command: echo work');
+    const lease = data(await f.next()).lease;
+    const run = RunIdSchema.parse(f.id);
+    const attempt = AttemptIdSchema.parse(lease.attempt);
+    await openOnRemote(f.config, f.id, attempt);
+    await f.report(lease, 'failed');
+    const before = await f.state();
+
+    // The live driver holds the run's lock while it closes the place after its report.
+    const retried = await takeRunLock(f.config, run, async () => retryStep(f.config, f.id, await knownSecrets(f.config), 'work'), { waitMs: 0 });
+
+    expect(retried).toMatchObject({ kind: 'held', value: { error: { code: 'not_retryable', message: expect.stringContaining(`Step "work" cannot run again yet: what attempt ${attempt} ran on its step runtime may still run there: the driver that runs run ${run} on this machine has not closed its place yet.`) } } });
+    expect(await f.state()).toEqual(before);
+  });
+
+  it('retries nothing when the run moves while the retry stops what the steps it replaces left on a step runtime', async () => {
+    const f = await fixture("  - id: work\n    command: echo work\n  - id: later\n    needs: [work]\n    if: steps.work.outcome == 'failed'\n    command: echo later");
+    const lease = data(await f.next()).lease;
+    await openOnRemote(f.config, f.id, lease.attempt);
+    await f.report(lease, 'failed');
+    let leased = '';
+    // While the retry stops work's place, a driver leases later, which the retry also replaces.
+    stopLeft.instead = async () => {
+      leased = data(await f.next()).lease.attempt;
+
+      return undefined;
+    };
+    onTestFinished(() => { stopLeft.instead = undefined; });
+
+    const retried = await retryStep(f.config, f.id, await knownSecrets(f.config), 'work');
+
+    expect(retried).toMatchObject({ error: { code: 'not_retryable', message: expect.stringContaining(`step "later" now holds attempt ${leased}, which it did not check, so nothing was retried.`) } });
+    expect((await f.state()).steps).toMatchObject([{ id: 'work', status: 'failed', attempt: lease.attempt }, { id: 'later', status: 'leased', attempt: leased }]);
+  });
+
   it('rejects retry beneath an independent standing end without changing passes', async () => {
     const f = await fixture('  - id: work\n    command: echo work\n  - id: finish\n    needs: []\n    approve: Finish?\n    end: shipped', 'ends: { shipped: succeeded }\n');
     await f.next();
@@ -385,6 +614,113 @@ describe('workflow retry', () => {
     await retryStep(f.config, f.id, await knownSecrets(f.config), 'work');
     expect((await f.state()).steps.map((s) => s.status)).toEqual(['pending', 'pending', 'pending', 'pending']);
     expect(await f.report(parallel)).toMatchObject({ error: { code: 'lease_cancelled' } });
+  });
+});
+
+describe('retry after the run dir was removed', () => {
+  /** Runs `evidence`, which reports `dir` from the run dir path, then fails `label` and lets the run end. */
+  async function endedAfterLabel(label: string, dir: (runDir: string, root: string) => string) {
+    const f = await fixture(`  - id: evidence\n    command: echo evidence\n    output: { dir: string }\n  - id: label\n    needs: [evidence]\n    command: echo label\n${label}`);
+    const evidence = data(await f.next()).lease;
+    const outputs = { dir: dir(runScratchDir(f.config, f.id), f.config.projectRoot ?? '') };
+    data(await reportAttempt(f.config, f.id, { attempt: evidence.attempt, revision: evidence.revision, driver, outcome: 'success', outputs }));
+    await f.report(data(await f.next()).lease, 'failed');
+    expect(data(await f.next()).done.outcome).toBe('failed');
+    return f;
+  }
+
+  it('runs again the step whose output a retried step reads in a template when it holds a path inside the run dir', async () => {
+    const f = await endedAfterLabel('    env: { DIR: "{{ steps.evidence.outputs.dir }}" }', (runDir) => path.join(runDir, 'group'));
+    expect(data(await retryStep(f.config, f.id, await knownSecrets(f.config), 'label'))).toMatchObject({ retried: { step: 'label', pass: 2, runsAgain: ['evidence'] }, reopened: true });
+    expect((await f.state()).steps).toMatchObject([{ id: 'evidence', status: 'pending', pass: 2 }, { id: 'label', status: 'pending', pass: 2 }]);
+    expect(data(await f.next()).lease).toMatchObject({ step: 'evidence' });
+  });
+
+  it('runs again the fan-out whose results a retried step reads in a template when they hold a path inside the run dir', async () => {
+    const f = await fixture(`  - id: make
+    for_each: inputs.items
+    command: echo make
+    output: { file: string }
+  - id: use
+    needs: [make]
+    command: echo use
+    env: { MADE: "{{ steps.make.results }}" }`, 'inputs: { items: [{ name: string }] }\n');
+    const made = data(await f.next()).lease;
+    data(await reportAttempt(f.config, f.id, { attempt: made.attempt, revision: made.revision, driver, outcome: 'success', outputs: { file: path.join(runScratchDir(f.config, f.id), 'one.md') } }));
+    await f.report(data(await f.next()).lease, 'failed');
+    expect(data(await f.next()).done.outcome).toBe('failed');
+
+    expect(data(await retryStep(f.config, f.id, await knownSecrets(f.config), 'use'))).toMatchObject({ retried: { step: 'use', runsAgain: ['make'] }, reopened: true });
+    expect(data(await f.next()).lease).toMatchObject({ step: 'make[0]' });
+  });
+
+  it('runs again what a second retried step reads in the run dir when the first retry reopened the run and a step ran since', async () => {
+    const pair = (n: number) => `  - id: evidence${n}\n    needs: []\n    command: echo evidence\n    output: { dir: string }\n  - id: label${n}\n    needs: [evidence${n}]\n    command: echo label\n    env: { DIR: "{{ steps.evidence${n}.outputs.dir }}" }\n`;
+    const f = await fixture(`${pair(1)}${pair(2)}`.trimEnd());
+    const runDir = runScratchDir(f.config, f.id);
+    const first = data(await f.next()).lease;
+    const second = data(await leaseNext(f.config, f.id, driver, { ...hitl, running: [first.attempt] })).lease;
+
+    for (const [lease, group] of [[first, 'one'], [second, 'two']] as const) {
+      data(await reportAttempt(f.config, f.id, { attempt: lease.attempt, revision: lease.revision, driver, outcome: 'success', outputs: { dir: path.join(runDir, group) } }));
+    }
+    const label1 = data(await f.next()).lease;
+    const label2 = data(await leaseNext(f.config, f.id, driver, { ...hitl, running: [label1.attempt] })).lease;
+    await f.report(label1, 'failed');
+    await f.report(label2, 'failed');
+    expect(data(await f.next()).done.outcome).toBe('failed');
+
+    expect(data(await retryStep(f.config, f.id, await knownSecrets(f.config), 'label1'))).toMatchObject({ retried: { runsAgain: ['evidence1'] }, reopened: true });
+    const again = data(await f.next()).lease;
+    fs.mkdirSync(path.join(runDir, 'one'), { recursive: true });
+    data(await reportAttempt(f.config, f.id, { attempt: again.attempt, revision: again.revision, driver, outcome: 'success', outputs: { dir: path.join(runDir, 'one') } }));
+
+    expect(data(await retryStep(f.config, f.id, await knownSecrets(f.config), 'label2'))).toMatchObject({ retried: { runsAgain: ['evidence2'] }, reopened: false });
+  });
+
+  it('runs again the enclosing workflow\'s step whose output a retried step of an inline workflow reads in the run dir', async () => {
+    const f = await fixture(`  - id: prep\n    command: echo prep\n    output: { dir: string }\n  - id: inner\n    needs: [prep]\n    workflow:\n      steps:\n        - id: use\n          command: echo use\n          env: { DIR: "{{ steps.prep.outputs.dir }}" }`);
+    const prep = data(await f.next()).lease;
+    data(await reportAttempt(f.config, f.id, { attempt: prep.attempt, revision: prep.revision, driver, outcome: 'success', outputs: { dir: path.join(runScratchDir(f.config, f.id), 'prep') } }));
+    await f.report(data(await f.next()).lease, 'failed');
+    expect(data(await f.next()).done.outcome).toBe('failed');
+
+    expect(data(await retryStep(f.config, f.id, await knownSecrets(f.config), 'inner.use'))).toMatchObject({ retried: { step: 'inner.use', runsAgain: ['prep', 'inner'] }, reopened: true });
+    const again = data(await f.next()).lease;
+    expect(again).toMatchObject({ step: 'prep' });
+    expect(data(await leaseNext(f.config, f.id, driver, { ...hitl, running: [again.attempt] }))).not.toHaveProperty('lease');
+    const rewritten = path.join(runScratchDir(f.config, f.id), 'prep-again');
+    data(await reportAttempt(f.config, f.id, { attempt: again.attempt, revision: again.revision, driver, outcome: 'success', outputs: { dir: rewritten } }));
+    expect(data(await f.next()).lease).toMatchObject({ step: 'inner.use', env: { DIR: rewritten } });
+  });
+
+  it('runs again the enclosing workflow\'s step whose gone run-dir output a retried step reads while the inline workflow still runs', async () => {
+    const f = await fixture(`  - id: prep\n    command: echo prep\n    output: { dir: string }\n  - id: inner\n    needs: [prep]\n    workflow:\n      steps:\n        - id: use\n          command: echo use\n          env: { DIR: "{{ steps.prep.outputs.dir }}" }\n        - id: slow\n          needs: []\n          command: echo slow`);
+    const prep = data(await f.next()).lease;
+    data(await reportAttempt(f.config, f.id, { attempt: prep.attempt, revision: prep.revision, driver, outcome: 'success', outputs: { dir: path.join(runScratchDir(f.config, f.id), 'prep') } }));
+    const use = data(await f.next()).lease;
+    data(await leaseNext(f.config, f.id, driver, { ...hitl, running: [use.attempt] }));
+    await f.report(use, 'failed');
+    expect((await f.state()).steps.find((step) => step.id === 'inner')).toMatchObject({ status: 'running' });
+
+    expect(data(await retryStep(f.config, f.id, await knownSecrets(f.config), 'inner.use'))).toMatchObject({ retried: { step: 'inner.use', runsAgain: ['prep', 'inner'] }, reopened: false });
+    const again = data(await f.next()).lease;
+    expect(again).toMatchObject({ step: 'prep' });
+    expect(data(await leaseNext(f.config, f.id, driver, { ...hitl, running: [again.attempt] }))).not.toHaveProperty('lease');
+    const rewritten = path.join(runScratchDir(f.config, f.id), 'prep-again');
+    data(await reportAttempt(f.config, f.id, { attempt: again.attempt, revision: again.revision, driver, outcome: 'success', outputs: { dir: rewritten } }));
+    expect(data(await f.next()).lease).toMatchObject({ step: 'inner.use', env: { DIR: rewritten } });
+  });
+
+  it.each([
+    ['reads that path only in if', '    if: steps.evidence.outputs.dir != \'\'', (runDir: string) => path.join(runDir, 'group')],
+    ['reads a path outside the run dir', '    env: { DIR: "{{ steps.evidence.outputs.dir }}" }', (_runDir: string, root: string) => path.join(root, 'group')],
+    ['reads a path beside the run dir that shares its prefix', '    env: { DIR: "{{ steps.evidence.outputs.dir }}" }', (runDir: string) => `${runDir}-old${path.sep}group`],
+  ])('runs again only the retried step when it %s', async (_case, label, dir) => {
+    const f = await endedAfterLabel(label, dir);
+    expect(data(await retryStep(f.config, f.id, await knownSecrets(f.config), 'label'))).toMatchObject({ retried: { step: 'label', pass: 2, runsAgain: [] }, reopened: true });
+    expect((await f.state()).steps).toMatchObject([{ id: 'evidence', status: 'succeeded' }, { id: 'label', status: 'pending', pass: 2 }]);
+    expect(data(await f.next()).lease).toMatchObject({ step: 'label' });
   });
 });
 
